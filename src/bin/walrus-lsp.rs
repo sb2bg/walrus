@@ -25,8 +25,8 @@ use walrus::span::Span;
 
 const KEYWORDS: &[&str] = &[
     "let", "fn", "struct", "return", "if", "else", "while", "for", "in", "break", "continue",
-    "import", "as", "true", "false", "void", "try", "catch", "throw", "free", "defer", "extern",
-    "async", "await", "and", "or", "not", "start", "end", "print", "println",
+    "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await", "and",
+    "or", "not", "start", "end", "print", "println",
 ];
 
 struct BuiltinInfo {
@@ -689,9 +689,6 @@ fn keyword_docs(keyword: &str) -> Option<&'static str> {
         "try" => Some("Starts an exception handling block."),
         "catch" => Some("Handles a thrown value from `try`."),
         "throw" => Some("Raises an exception value."),
-        "defer" => Some("Defers expression execution until scope exit."),
-        "free" => Some("Manually frees heap-managed memory."),
-        "extern" => Some("Declares an external function signature."),
         "and" => Some("Logical AND operator."),
         "or" => Some("Logical OR operator."),
         "not" => Some("Logical NOT operator."),

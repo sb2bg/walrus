@@ -306,13 +306,26 @@ fn check_case_output(case: &Case, mode: RunMode) -> Result<(), String> {
                 stderr
             ));
         }
-    } else if matches!(case.expectation, Expectation::Stdout(_)) && !output.status.success() {
-        return Err(format!(
-            "{}: expected successful exit, got {}\n\nstderr:\n{}",
-            name,
-            format_exit_code(actual_exit),
-            stderr
-        ));
+    } else {
+        match case.expectation {
+            Expectation::Stdout(_) if !output.status.success() => {
+                return Err(format!(
+                    "{}: expected successful exit, got {}\n\nstderr:\n{}",
+                    name,
+                    format_exit_code(actual_exit),
+                    stderr
+                ));
+            }
+            Expectation::StderrContains(_) if output.status.success() => {
+                return Err(format!(
+                    "{}: expected a failing exit code, got {}\n\nstderr:\n{}",
+                    name,
+                    format_exit_code(actual_exit),
+                    stderr
+                ));
+            }
+            _ => {}
+        }
     }
 
     match &case.expectation {

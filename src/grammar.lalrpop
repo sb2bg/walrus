@@ -54,9 +54,6 @@ Statement: Node = {
     <RawSp<Throw>> ";",
     RawSp<Try>,
     <RawSp<Try>> ";",
-    <RawSp<Free>> ";",
-    <RawSp<Defer>> ";",
-    <RawSp<Extern>> ";",
 };
 
 BinOp<Op, Next>: NodeKind = {
@@ -225,10 +222,6 @@ Void: NodeKind = {
     "void" => NodeKind::Void,
 };
 
-Extern: NodeKind = {
-    "extern fn" <n: IdentStr> ":" <a: Comma<IdentStr>> => NodeKind::ExternFunctionDefinition(n, a),
-};
-
 Assign: NodeKind = {
     "let" <n: IdentStr> "=" <e: SpExpr> => NodeKind::Assign(n, e),
     <n: StrSp<IdentStr>> "=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Equal),
@@ -278,14 +271,6 @@ Throw: NodeKind = {
 
 Try: NodeKind = {
     "try" <b: SpBlock> "catch" <c: IdentStr> <e: SpBlock> => NodeKind::Try(b, c, e),
-};
-
-Free: NodeKind = {
-    "free" <SpExpr> => NodeKind::Free(<>),
-};
-
-Defer: NodeKind = {
-    "defer" <SpExpr> => NodeKind::Defer(<>),
 };
 
 TestBlock: NodeKind = {

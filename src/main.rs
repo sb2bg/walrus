@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::{backtrace, panic};
 
 use clap::Parser as ClapParser;
@@ -89,7 +90,7 @@ struct Args {
 
 type WalrusResult<T> = Result<T, WalrusError>;
 
-fn main() {
+fn main() -> ExitCode {
     panic::set_hook(Box::new(|err| {
         eprintln!(
             "{}",
@@ -104,11 +105,15 @@ fn main() {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
-    if let Err(err) = try_main() {
-        eprintln!();
-        err.write_cli(std::io::stderr().lock())
-            .unwrap_or_else(|_| eprintln!("[ERROR] Fatal exception during execution -> {err}"));
-        eprintln!();
+    match try_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!();
+            err.write_cli(std::io::stderr().lock())
+                .unwrap_or_else(|_| eprintln!("[ERROR] Fatal exception during execution -> {err}"));
+            eprintln!();
+            ExitCode::FAILURE
+        }
     }
 }
 
