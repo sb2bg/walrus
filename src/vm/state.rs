@@ -27,6 +27,7 @@ impl<'a> VM<'a> {
             return_override: None,
             module_binding: None,
             awaiting_task: None,
+            upvalues: Vec::new(),
         };
 
         let (io_wakeup_tx, io_wakeup_rx) = mpsc::channel();
@@ -176,6 +177,7 @@ impl<'a> VM<'a> {
                 if let Some(task_key) = frame.awaiting_task {
                     roots.push(Value::Task(task_key));
                 }
+                roots.extend(frame.upvalues.iter().copied().map(Value::Cell));
             }
         }
 
@@ -234,6 +236,75 @@ impl<'a> VM<'a> {
     /// Stringify a value using the global heap
     pub(super) fn stringify_value(&self, value: Value) -> WalrusResult<String> {
         self.get_heap().stringify(value)
+    }
+
+    #[inline]
+    pub(super) fn read_local(&self, index: u32) -> WalrusResult<Value> {
+        let value = self.locals[self.frame_pointer() + index as usize];
+        match value {
+            Value::Cell(key) => Ok(*self
+                .get_heap()
+                .get_list(key)?
+                .first()
+                .unwrap_or(&Value::Void)),
+            value => Ok(value),
+        }
+    }
+
+    pub(super) fn write_local(&mut self, index: u32, value: Value) -> WalrusResult<()> {
+        let absolute = self.frame_pointer() + index as usize;
+        while self.locals.len() <= absolute {
+            self.locals.push(Value::Void);
+        }
+        if let Value::Cell(key) = self.locals[absolute] {
+            let cell = self.get_heap_mut().get_mut_list(key)?;
+            if cell.is_empty() {
+                cell.push(value);
+            } else {
+                cell[0] = value;
+            }
+        } else {
+            self.locals[absolute] = value;
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture_local(&mut self, index: u32) -> WalrusResult<crate::arenas::ListKey> {
+        let absolute = self.frame_pointer() + index as usize;
+        while self.locals.len() <= absolute {
+            self.locals.push(Value::Void);
+        }
+        if let Value::Cell(key) = self.locals[absolute] {
+            return Ok(key);
+        }
+        let value = self.locals[absolute];
+        let allocated = self.get_heap_mut().push(HeapValue::List(vec![value]));
+        let Value::List(key) = allocated else {
+            unreachable!("list allocation returned a non-list value")
+        };
+        self.locals[absolute] = Value::Cell(key);
+        Ok(key)
+    }
+
+    #[inline]
+    pub(super) fn read_upvalue(&self, index: u32) -> WalrusResult<Value> {
+        let key = self.current_frame().upvalues[index as usize];
+        Ok(*self
+            .get_heap()
+            .get_list(key)?
+            .first()
+            .unwrap_or(&Value::Void))
+    }
+
+    pub(super) fn write_upvalue(&mut self, index: u32, value: Value) -> WalrusResult<()> {
+        let key = self.current_frame().upvalues[index as usize];
+        let cell = self.get_heap_mut().get_mut_list(key)?;
+        if cell.is_empty() {
+            cell.push(value);
+        } else {
+            cell[0] = value;
+        }
+        Ok(())
     }
 
     /// Call a native stdlib function

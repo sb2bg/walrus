@@ -1,4 +1,4 @@
-use crate::arenas::DictKey;
+use crate::arenas::{DictKey, ListKey};
 use crate::source_ref::SourceMap;
 use crate::span::FileId;
 use crate::value::Value;
@@ -24,6 +24,18 @@ pub struct VmFunction {
     pub is_async: bool,
     pub code: Rc<InstructionSet>,
     pub module_binding: Option<Rc<VmModuleBinding>>,
+    /// How to obtain this function's closed-over cells from its defining frame.
+    pub captures: Vec<CaptureSource>,
+    /// Runtime cells captured by this particular closure instance.
+    pub upvalues: Vec<ListKey>,
+    /// Receiver captured when an instance method is extracted as a value.
+    pub bound_receiver: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSource {
+    Local(u32),
+    Upvalue(u32),
 }
 
 impl VmFunction {
@@ -42,7 +54,28 @@ impl VmFunction {
             is_async,
             code: Rc::new(code),
             module_binding: None,
+            captures: Vec::new(),
+            upvalues: Vec::new(),
+            bound_receiver: None,
         }
+    }
+
+    pub fn with_captures(mut self, captures: Vec<CaptureSource>) -> Self {
+        self.captures = captures;
+        self
+    }
+
+    pub fn call_arity(&self) -> usize {
+        if self.bound_receiver.is_some() {
+            self.arity.saturating_sub(1)
+        } else {
+            self.arity
+        }
+    }
+
+    pub fn bind(mut self, receiver: Value) -> Self {
+        self.bound_receiver = Some(receiver);
+        self
     }
 }
 
@@ -57,6 +90,7 @@ pub enum WalrusFunction {
 pub enum NativeFunction {
     // Core
     CoreLen,
+    CoreIter,
     CoreStr,
     CoreType,
     CoreInput,

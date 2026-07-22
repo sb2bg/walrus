@@ -1,0 +1,5 @@
+let text = "é🙂";
+
+println(core.len(text));
+println(text.len());
+println(text[core.len(text) - 1]);

@@ -88,8 +88,12 @@ fn fold_binary_op(left: Value, op: Opcode, right: Value) -> Option<Value> {
         (Value::Int(a), Opcode::Add, Value::Int(b)) => Some(Value::Int(a.wrapping_add(b))),
         (Value::Int(a), Opcode::Subtract, Value::Int(b)) => Some(Value::Int(a.wrapping_sub(b))),
         (Value::Int(a), Opcode::Multiply, Value::Int(b)) => Some(Value::Int(a.wrapping_mul(b))),
-        (Value::Int(a), Opcode::Divide, Value::Int(b)) if b != 0 => Some(Value::Int(a / b)),
-        (Value::Int(a), Opcode::Modulo, Value::Int(b)) if b != 0 => Some(Value::Int(a % b)),
+        (Value::Int(a), Opcode::Divide, Value::Int(b)) if b != 0 => {
+            Some(Value::Int(a.wrapping_div(b)))
+        }
+        (Value::Int(a), Opcode::Modulo, Value::Int(b)) if b != 0 => {
+            Some(Value::Int(a.wrapping_rem(b)))
+        }
         (Value::Int(a), Opcode::Power, Value::Int(b)) if b >= 0 => {
             Some(Value::Int(a.wrapping_pow(b as u32)))
         }
@@ -185,7 +189,7 @@ pub fn try_get_constant(node: &Node) -> Option<Value> {
 
         // Fold unary operations
         NodeKind::UnaryOp(Opcode::Negate, inner) => match try_get_constant(inner)? {
-            Value::Int(v) => Some(Value::Int(-v)),
+            Value::Int(v) => Some(Value::Int(v.wrapping_neg())),
             Value::Float(FloatOrd(v)) => Some(Value::Float(FloatOrd(-v))),
             _ => None,
         },
@@ -203,7 +207,7 @@ pub fn try_fold_unary(op: Opcode, operand: &Node) -> Option<Value> {
     let val = try_get_constant(operand)?;
 
     match (op, val) {
-        (Opcode::Negate, Value::Int(v)) => Some(Value::Int(-v)),
+        (Opcode::Negate, Value::Int(v)) => Some(Value::Int(v.wrapping_neg())),
         (Opcode::Negate, Value::Float(FloatOrd(v))) => Some(Value::Float(FloatOrd(-v))),
         (Opcode::Not, Value::Bool(v)) => Some(Value::Bool(!v)),
         _ => None,

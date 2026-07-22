@@ -603,17 +603,6 @@ impl<'a> Analyzer<'a> {
                     });
                 });
             }
-            NodeKind::ExternFunctionDefinition(name, args) => {
-                self.add_definition(
-                    name,
-                    *node.span(),
-                    SymbolKind::Function,
-                    true,
-                    Some(extern_signature(name, args)),
-                    node.span().0,
-                    args.clone(),
-                );
-            }
             NodeKind::Assign(name, value) => {
                 self.walk(value);
                 self.add_definition(
@@ -692,8 +681,6 @@ impl<'a> Analyzer<'a> {
             | NodeKind::Print(value)
             | NodeKind::Println(value)
             | NodeKind::Throw(value)
-            | NodeKind::Free(value)
-            | NodeKind::Defer(value)
             | NodeKind::ExpressionStatement(value)
             | NodeKind::UnaryOp(_, value)
             | NodeKind::Await(value) => {
@@ -747,7 +734,7 @@ impl<'a> Analyzer<'a> {
             NodeKind::MemberAccess(target, _member) => {
                 self.walk(target);
             }
-            NodeKind::List(items) => {
+            NodeKind::List(items) | NodeKind::Tuple(items) => {
                 for item in items {
                     self.walk(item);
                 }
@@ -827,14 +814,6 @@ fn method_signature(name: &str, args: &[String]) -> String {
         format!("fn {name}")
     } else {
         format!("fn {name} : {}", args.join(", "))
-    }
-}
-
-fn extern_signature(name: &str, args: &[String]) -> String {
-    if args.is_empty() {
-        format!("extern fn {name}")
-    } else {
-        format!("extern fn {name} : {}", args.join(", "))
     }
 }
 

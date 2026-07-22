@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use float_ord::FloatOrd;
 use log::debug;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{DenseSlotMap, new_key_type};
 
 use crate::WalrusResult;
@@ -99,6 +99,12 @@ impl ValueHolder {
                         self.mark(value);
                     }
                 }
+                for cell in vm_fn.upvalues {
+                    self.mark(Value::Cell(cell));
+                }
+                if let Some(receiver) = vm_fn.bound_receiver {
+                    self.mark(receiver);
+                }
             }
             WalrusFunction::Native(_) => {}
         }
@@ -117,28 +123,6 @@ impl ValueHolder {
             struct_defs: DenseSlotMap::with_key(),
             struct_instances: DenseSlotMap::with_key(),
             gc: GcState::new(),
-        }
-    }
-
-    pub fn free(&mut self, key: Value) -> bool {
-        match key {
-            Value::Dict(key) => self.dicts.remove(key).is_some(),
-            Value::Module(key) => self.dicts.remove(key).is_some(),
-            Value::List(key) => self.lists.remove(key).is_some(),
-            Value::String(key) => {
-                // Also remove from intern table
-                if let Some(s) = self.strings.get(key) {
-                    self.string_intern.remove(s);
-                }
-                self.strings.remove(key).is_some()
-            }
-            Value::Function(key) => self.functions.remove(key).is_some(),
-            Value::Tuple(key) => self.tuples.remove(key).is_some(),
-            Value::Iter(key) => self.iterators.remove(key).is_some(),
-            Value::Task(key) => self.tasks.remove(key).is_some(),
-            Value::StructDef(key) => self.struct_defs.remove(key).is_some(),
-            Value::StructInst(key) => self.struct_instances.remove(key).is_some(),
-            _ => false,
         }
     }
 
@@ -224,7 +208,7 @@ impl ValueHolder {
     /// Trace and mark all values contained within a heap object
     fn trace(&mut self, value: Value) {
         match value {
-            Value::List(key) => {
+            Value::List(key) | Value::Cell(key) => {
                 if let Some(list) = self.lists.get(key) {
                     // Clone to avoid borrow issues
                     let items: Vec<Value> = list.clone();
@@ -530,6 +514,9 @@ impl ValueHolder {
             Value::Float(f) => f != FloatOrd(0.0),
             Value::String(s) => !self.get_string(s)?.is_empty(),
             Value::List(l) => !self.get_list(l)?.is_empty(),
+            Value::Cell(cell) => {
+                self.is_truthy(*self.get_list(cell)?.first().unwrap_or(&Value::Void))?
+            }
             Value::Dict(d) => !self.get_dict(d)?.is_empty(),
             Value::Module(d) => !self.get_module(d)?.is_empty(),
             Value::Tuple(t) => !self.get_tuple(t)?.is_empty(),
@@ -541,6 +528,93 @@ impl ValueHolder {
             Value::StructInst(_) => true,
             Value::Void => false,
         })
+    }
+
+    pub fn values_equal(&self, left: Value, right: Value) -> WalrusResult<bool> {
+        self.values_equal_inner(left, right, &mut FxHashSet::default())
+    }
+
+    fn values_equal_inner(
+        &self,
+        left: Value,
+        right: Value,
+        seen: &mut FxHashSet<(Value, Value)>,
+    ) -> WalrusResult<bool> {
+        match (left, right) {
+            (Value::Cell(left), right) => {
+                let left = *self.get_list(left)?.first().unwrap_or(&Value::Void);
+                self.values_equal_inner(left, right, seen)
+            }
+            (left, Value::Cell(right)) => {
+                let right = *self.get_list(right)?.first().unwrap_or(&Value::Void);
+                self.values_equal_inner(left, right, seen)
+            }
+            (Value::List(left_key), Value::List(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_items = self.get_list(left_key)?;
+                let right_items = self.get_list(right_key)?;
+                if left_items.len() != right_items.len() {
+                    return Ok(false);
+                }
+                for (&left_item, &right_item) in left_items.iter().zip(right_items) {
+                    if !self.values_equal_inner(left_item, right_item, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Tuple(left_key), Value::Tuple(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_items = self.get_tuple(left_key)?;
+                let right_items = self.get_tuple(right_key)?;
+                if left_items.len() != right_items.len() {
+                    return Ok(false);
+                }
+                for (&left_item, &right_item) in left_items.iter().zip(right_items) {
+                    if !self.values_equal_inner(left_item, right_item, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Dict(left_key), Value::Dict(right_key))
+            | (Value::Module(left_key), Value::Module(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_entries = self.get_dict(left_key)?;
+                let right_entries = self.get_dict(right_key)?;
+                if left_entries.len() != right_entries.len() {
+                    return Ok(false);
+                }
+                for (key, left_value) in left_entries {
+                    let Some(right_value) = right_entries.get(key) else {
+                        return Ok(false);
+                    };
+                    if !self.values_equal_inner(*left_value, *right_value, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(left == right),
+        }
     }
 
     pub fn push_ident(&mut self, ident: &str) -> StringKey {
@@ -680,6 +754,9 @@ impl ValueHolder {
 
                 s.push(']');
                 s
+            }
+            Value::Cell(cell) => {
+                self.stringify(*self.get_list(cell)?.first().unwrap_or(&Value::Void))?
             }
             Value::Tuple(t) => {
                 let tuple = self.get_tuple(t)?;

@@ -1,0 +1,14 @@
+try {
+    let zero = 0;
+    println(10 / zero);
+} catch err {
+    println(err);
+}
+
+try {
+    println([1][4]);
+} catch err {
+    println(err);
+}
+
+println("continued");

@@ -14,7 +14,7 @@ use instruction_set::InstructionSet;
 use crate::WalrusResult;
 use crate::arenas::{DictKey, FuncKey, HeapValue};
 use crate::error::WalrusError;
-use crate::function::{VmModuleBinding, WalrusFunction};
+use crate::function::{CaptureSource, VmModuleBinding, WalrusFunction};
 use crate::iter::ValueIterator;
 use crate::jit::{HotSpotDetector, TypeProfile, WalrusType};
 use crate::range::RangeValue;
@@ -63,6 +63,8 @@ struct CallFrame {
     module_binding: Option<Rc<VmModuleBinding>>,
     /// The task that this frame is currently resolving via `await`, if any.
     awaiting_task: Option<crate::arenas::TaskKey>,
+    /// Closed-over cells available to this invocation.
+    upvalues: Vec<crate::arenas::ListKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,7 +198,7 @@ impl<'a> VM<'a> {
     /// Run the VM and add stack trace information to any errors
     pub fn run(&mut self) -> WalrusResult<Value> {
         loop {
-            match self.run_inner() {
+            match self.run_until_signal() {
                 Ok(RunSignal::Returned(value)) => return Ok(value),
                 Ok(RunSignal::Suspended(waiting_on)) => {
                     self.suspended_main = Some(SuspendedExecution {
@@ -229,6 +231,21 @@ impl<'a> VM<'a> {
                         })
                     };
                 }
+            }
+        }
+    }
+
+    /// Execute until the current context returns or suspends, translating runtime
+    /// failures into catchable string values when a lexical handler is active.
+    fn run_until_signal(&mut self) -> WalrusResult<RunSignal> {
+        loop {
+            match self.run_inner() {
+                Err(err) if !self.exception_handlers.is_empty() => {
+                    let message = err.to_string();
+                    let value = self.get_heap_mut().push(HeapValue::String(&message));
+                    self.throw_value(value, self.current_span)?;
+                }
+                outcome => return outcome,
             }
         }
     }
@@ -302,40 +319,66 @@ impl<'a> VM<'a> {
                 Opcode::LoadConst1 => {
                     self.push(self.current_frame().instructions.get_constant(1));
                 }
+                Opcode::Closure(index) => {
+                    let template = self.current_frame().instructions.get_constant(index);
+                    let Value::Function(key) = template else {
+                        return Err(WalrusError::NotCallable {
+                            value: template.get_type().to_string(),
+                            context: self.source_ref.error_context(span),
+                        });
+                    };
+                    let WalrusFunction::Vm(mut function) =
+                        self.get_heap().get_function(key)?.clone()
+                    else {
+                        self.push(template);
+                        continue;
+                    };
+
+                    let mut upvalues = Vec::with_capacity(function.captures.len());
+                    for capture in function.captures.iter().copied() {
+                        let cell = match capture {
+                            CaptureSource::Local(index) => self.capture_local(index)?,
+                            CaptureSource::Upvalue(index) => {
+                                self.current_frame().upvalues[index as usize]
+                            }
+                        };
+                        upvalues.push(cell);
+                    }
+                    function.upvalues = upvalues;
+                    let closure = self
+                        .get_heap_mut()
+                        .push(HeapValue::Function(WalrusFunction::Vm(function)));
+                    self.push(closure);
+                }
                 Opcode::Load(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    self.push(unsafe { *self.locals.get_unchecked(idx) });
+                    let value = self.read_local(index)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal0 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal0 only when local 0 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp) });
+                    let value = self.read_local(0)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal1 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal1 only when local 1 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 1) });
+                    let value = self.read_local(1)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal2 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal2 only when local 2 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 2) });
+                    let value = self.read_local(2)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal3 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal3 only when local 3 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 3) });
+                    let value = self.read_local(3)?;
+                    self.push(value);
+                }
+                Opcode::LoadUpvalue(index) => {
+                    let value = self.read_upvalue(index)?;
+                    self.push(value);
                 }
                 // Specialized increment/decrement for loop counters (hot path)
                 Opcode::IncrementLocal(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    let local = unsafe { self.locals.get_unchecked_mut(idx) };
-                    if let Value::Int(v) = *local {
-                        *local = Value::Int(v + 1);
+                    let local = self.read_local(index)?;
+                    if let Value::Int(v) = local {
+                        self.write_local(index, Value::Int(v.wrapping_add(1)))?;
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -345,12 +388,9 @@ impl<'a> VM<'a> {
                     }
                 }
                 Opcode::DecrementLocal(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    let local = unsafe { self.locals.get_unchecked_mut(idx) };
-                    if let Value::Int(v) = *local {
-                        *local = Value::Int(v - 1);
+                    let local = self.read_local(index)?;
+                    if let Value::Int(v) = local {
+                        self.write_local(index, Value::Int(v.wrapping_sub(1)))?;
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -407,7 +447,8 @@ impl<'a> VM<'a> {
                             self.push(Value::Int(current));
                             // SAFETY: idx is valid (see above).
                             unsafe {
-                                *self.locals.get_unchecked_mut(idx) = Value::Int(current + 1);
+                                *self.locals.get_unchecked_mut(idx) =
+                                    Value::Int(current.wrapping_add(1));
                             }
                         } else {
                             self.ip = jump_target as usize;
@@ -452,17 +493,7 @@ impl<'a> VM<'a> {
                 Opcode::StoreAt(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to store.
                     let value = self.pop_unchecked();
-                    let fp = self.frame_pointer();
-                    let abs_index = fp + index as usize;
-
-                    if abs_index == self.locals.len() {
-                        self.locals.push(value);
-                    } else {
-                        // SAFETY: compiler guarantees local index is valid when not appending.
-                        unsafe {
-                            *self.locals.get_unchecked_mut(abs_index) = value;
-                        }
-                    }
+                    self.write_local(index, value)?;
                 }
                 Opcode::StoreGlobal(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to store.
@@ -472,12 +503,11 @@ impl<'a> VM<'a> {
                 Opcode::Reassign(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to assign.
                     let value = self.pop_unchecked();
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees reassigned local exists.
-                    unsafe {
-                        *self.locals.get_unchecked_mut(idx) = value;
-                    }
+                    self.write_local(index, value)?;
+                }
+                Opcode::StoreUpvalue(index) => {
+                    let value = self.pop_unchecked();
+                    self.write_upvalue(index, value)?;
                 }
                 Opcode::ReassignGlobal(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to assign.
@@ -504,6 +534,21 @@ impl<'a> VM<'a> {
                     let value = self.get_heap_mut().push(HeapValue::List(list));
                     self.push(value);
                 }
+                Opcode::Tuple(cap) => {
+                    let cap = cap as usize;
+                    if self.stack.len() < cap {
+                        return Err(WalrusError::StackUnderflow {
+                            op: opcode,
+                            context: self.source_ref.error_context(span),
+                        });
+                    }
+
+                    let split_at = self.stack.len() - cap;
+                    self.stack_origins.truncate(split_at);
+                    let items = self.stack.split_off(split_at);
+                    let value = self.get_heap_mut().push(HeapValue::Tuple(&items));
+                    self.push(value);
+                }
                 Opcode::Dict(cap) => {
                     let cap = cap as usize;
                     let mut dict = FxHashMap::with_capacity_and_hasher(cap, Default::default());
@@ -511,6 +556,13 @@ impl<'a> VM<'a> {
                     for _ in 0..cap {
                         let value = self.pop(opcode, span)?;
                         let key = self.pop(opcode, span)?;
+
+                        if !key.is_hashable_key() {
+                            return Err(WalrusError::UnhashableKey {
+                                type_name: key.get_type().to_string(),
+                                context: self.source_ref.error_context(span),
+                            });
+                        }
 
                         dict.insert(key, value);
                     }
@@ -595,14 +647,13 @@ impl<'a> VM<'a> {
                     let value = self.pop(opcode, span)?;
                     match value {
                         Value::StructInst(inst_key) => {
-                            let (struct_name, iter_method, has_next) = {
+                            let (struct_name, iter_method) = {
                                 let heap = self.get_heap();
                                 let inst = heap.get_struct_inst(inst_key)?;
                                 let struct_def = heap.get_struct_def(inst.struct_def())?;
                                 (
                                     struct_def.name().to_string(),
                                     struct_def.get_method("iter").cloned(),
-                                    struct_def.get_method("next").is_some(),
                                 )
                             };
 
@@ -626,6 +677,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -636,9 +688,6 @@ impl<'a> VM<'a> {
                                 return Err(WalrusError::StructMethodMustBeVmFunction {
                                     context: self.source_ref.error_context(span),
                                 });
-                            } else if has_next {
-                                // Iterator object: no separate iter() needed.
-                                self.push(Value::StructInst(inst_key));
                             } else {
                                 return Err(WalrusError::NotIterable {
                                     type_name: struct_name,
@@ -753,10 +802,11 @@ impl<'a> VM<'a> {
 
                             match func {
                                 WalrusFunction::Vm(func) => {
-                                    if arg_count != func.arity {
+                                    let expected = func.call_arity();
+                                    if arg_count != expected {
                                         return Err(WalrusError::InvalidArgCount {
                                             name: func.name.clone(),
-                                            expected: func.arity,
+                                            expected,
                                             got: arg_count,
                                             context: self.source_ref.error_context(span),
                                         });
@@ -768,6 +818,7 @@ impl<'a> VM<'a> {
                                         self.push(task);
                                         continue;
                                     }
+                                    let bound_receiver = func.bound_receiver;
 
                                     // Create a new call frame instead of a child VM
                                     let new_frame = CallFrame {
@@ -779,6 +830,7 @@ impl<'a> VM<'a> {
                                         return_override: None,
                                         module_binding: func.module_binding.clone(),
                                         awaiting_task: None,
+                                        upvalues: func.upvalues.clone(),
                                     };
 
                                     // Push the new frame
@@ -787,6 +839,9 @@ impl<'a> VM<'a> {
                                     // Move arguments directly from operand stack to locals.
                                     let args_start = self.stack.len() - arg_count;
                                     self.stack_origins.drain(args_start..);
+                                    if let Some(receiver) = bound_receiver {
+                                        self.locals.push(receiver);
+                                    }
                                     self.locals.extend(self.stack.drain(args_start..));
 
                                     // Start execution at the beginning of the new function
@@ -837,6 +892,7 @@ impl<'a> VM<'a> {
                                         return_override: Some(instance_value),
                                         module_binding: init_func.module_binding.clone(),
                                         awaiting_task: None,
+                                        upvalues: init_func.upvalues.clone(),
                                     };
 
                                     self.call_stack.push(new_frame);
@@ -927,10 +983,11 @@ impl<'a> VM<'a> {
                                     self.push(result);
                                 }
                                 WalrusFunction::Vm(func) => {
-                                    if arg_count != func.arity {
+                                    let expected = func.call_arity();
+                                    if arg_count != expected {
                                         return Err(WalrusError::InvalidArgCount {
                                             name: func.name.clone(),
-                                            expected: func.arity,
+                                            expected,
                                             got: arg_count,
                                             context: self.source_ref.error_context(span),
                                         });
@@ -964,6 +1021,8 @@ impl<'a> VM<'a> {
                                     let new_instructions = Rc::clone(&func.code);
                                     let new_name = String::new();
                                     let new_module_binding = func.module_binding.clone();
+                                    let new_upvalues = func.upvalues.clone();
+                                    let bound_receiver = func.bound_receiver;
                                     let frame_index = self.current_frame_index();
                                     self.clear_exception_handlers_from_frame(frame_index);
 
@@ -976,6 +1035,9 @@ impl<'a> VM<'a> {
                                     // Move the new arguments from operand stack to locals.
                                     let args_start = self.stack.len() - arg_count;
                                     self.stack_origins.drain(args_start..);
+                                    if let Some(receiver) = bound_receiver {
+                                        self.locals.push(receiver);
+                                    }
                                     self.locals.extend(self.stack.drain(args_start..));
 
                                     // Update the current frame in place (reuse it)
@@ -985,6 +1047,7 @@ impl<'a> VM<'a> {
                                         current_frame.function_name = new_name;
                                         current_frame.return_override = None;
                                         current_frame.module_binding = new_module_binding;
+                                        current_frame.upvalues = new_upvalues;
                                     }
 
                                     // Reset IP to start of the new function
@@ -1125,7 +1188,7 @@ impl<'a> VM<'a> {
                     let (b, b_span) = self.pop_unchecked_with_origin();
                     let (a, a_span) = self.pop_unchecked_with_origin();
                     if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a + b));
+                        self.push(Value::Int(a.wrapping_add(b)));
                     } else {
                         // Fallback for safety (shouldn't happen with correct compilation)
                         return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
@@ -1135,7 +1198,7 @@ impl<'a> VM<'a> {
                     let (b, b_span) = self.pop_unchecked_with_origin();
                     let (a, a_span) = self.pop_unchecked_with_origin();
                     if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a - b));
+                        self.push(Value::Int(a.wrapping_sub(b)));
                     } else {
                         return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
                     }
@@ -1164,7 +1227,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a + b));
+                            self.push(Value::Int(a.wrapping_add(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a + b)));
@@ -1219,7 +1282,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a - b));
+                            self.push(Value::Int(a.wrapping_sub(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a - b)));
@@ -1247,7 +1310,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a * b));
+                            self.push(Value::Int(a.wrapping_mul(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a * b)));
@@ -1302,7 +1365,7 @@ impl<'a> VM<'a> {
                                     context: self.source_ref.error_context(span),
                                 });
                             }
-                            self.push(Value::Int(a / b));
+                            self.push(Value::Int(a.wrapping_div(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a / b)));
@@ -1335,7 +1398,7 @@ impl<'a> VM<'a> {
                                 let result = (a as f64).powf(b as f64);
                                 self.push(Value::Float(FloatOrd(result)));
                             } else {
-                                self.push(Value::Int(a.pow(b as u32)));
+                                self.push(Value::Int(a.wrapping_pow(b as u32)));
                             }
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
@@ -1369,7 +1432,7 @@ impl<'a> VM<'a> {
                                     context: self.source_ref.error_context(span),
                                 });
                             }
-                            self.push(Value::Int(a % b));
+                            self.push(Value::Int(a.wrapping_rem(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a % b)));
@@ -1396,7 +1459,7 @@ impl<'a> VM<'a> {
 
                     match a {
                         Value::Int(a) => {
-                            self.push(Value::Int(-a));
+                            self.push(Value::Int(a.wrapping_neg()));
                         }
                         Value::Float(FloatOrd(a)) => {
                             self.push(Value::Float(FloatOrd(-a)));
@@ -1425,78 +1488,14 @@ impl<'a> VM<'a> {
                 Opcode::Equal => {
                     let b = self.pop(opcode, span)?;
                     let a = self.pop(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::List(a), Value::List(b)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let b = self.get_heap().get_list(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Dict(a), Value::Dict(b)) => {
-                            let a = self.get_heap().get_dict(a)?;
-                            let b = self.get_heap().get_dict(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Module(a), Value::Module(b)) => {
-                            let a = self.get_heap().get_module(a)?;
-                            let b = self.get_heap().get_module(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Function(a), Value::Function(b)) => {
-                            let a_func = self.get_heap().get_function(a)?;
-                            let b_func = self.get_heap().get_function(b)?;
-
-                            self.push(Value::Bool(a_func == b_func));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a as f64 == b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a == b as f64));
-                        }
-                        _ => self.push(Value::Bool(a == b)),
-                    }
+                    let equal = self.get_heap().values_equal(a, b)?;
+                    self.push(Value::Bool(equal));
                 }
                 Opcode::NotEqual => {
                     let b = self.pop(opcode, span)?;
                     let a = self.pop(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::List(a), Value::List(b)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let b = self.get_heap().get_list(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Dict(a), Value::Dict(b)) => {
-                            let a = self.get_heap().get_dict(a)?;
-                            let b = self.get_heap().get_dict(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Module(a), Value::Module(b)) => {
-                            let a = self.get_heap().get_module(a)?;
-                            let b = self.get_heap().get_module(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Function(a), Value::Function(b)) => {
-                            let a_func = self.get_heap().get_function(a)?;
-                            let b_func = self.get_heap().get_function(b)?;
-
-                            self.push(Value::Bool(a_func != b_func));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a as f64 != b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a != b as f64));
-                        }
-                        _ => self.push(Value::Bool(a != b)),
-                    }
+                    let equal = self.get_heap().values_equal(a, b)?;
+                    self.push(Value::Bool(!equal));
                 }
                 Opcode::Greater => {
                     let (b, b_span) = self.pop_unchecked_with_origin();
@@ -1675,7 +1674,26 @@ impl<'a> VM<'a> {
 
                             self.push(value);
                         }
+                        (Value::Tuple(tuple_key), Value::Int(index)) => {
+                            let tuple = self.get_heap().get_tuple(tuple_key)?;
+                            let original = index;
+                            let Some(index) = Self::normalize_index(index, tuple.len()) else {
+                                return Err(WalrusError::IndexOutOfBounds {
+                                    index: original,
+                                    len: tuple.len(),
+                                    index_span: Some(b_span),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            };
+                            self.push(tuple[index]);
+                        }
                         (Value::Dict(a), b) => {
+                            if !b.is_hashable_key() {
+                                return Err(WalrusError::UnhashableKey {
+                                    type_name: b.get_type().to_string(),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            }
                             let a = self.get_heap().get_dict(a)?;
 
                             if let Some(value) = a.get(&b) {
@@ -1872,6 +1890,12 @@ impl<'a> VM<'a> {
                     match (object, index) {
                         (Value::List(_), Value::Int(_)) => unreachable!(),
                         (Value::Dict(dict_key), key) => {
+                            if !key.is_hashable_key() {
+                                return Err(WalrusError::UnhashableKey {
+                                    type_name: key.get_type().to_string(),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            }
                             let dict = self.get_heap_mut().get_mut_dict(dict_key)?;
                             dict.insert(key, value);
                             self.push(Value::Void);
@@ -2115,6 +2139,12 @@ impl<'a> VM<'a> {
                             match resolved {
                                 ResolvedInstanceMember::Field(value) => self.push(value),
                                 ResolvedInstanceMember::Method(method) => {
+                                    let method = match method {
+                                        WalrusFunction::Vm(function) => WalrusFunction::Vm(
+                                            function.bind(Value::StructInst(struct_inst_key)),
+                                        ),
+                                        native => native,
+                                    };
                                     let func_value =
                                         self.get_heap_mut().push(HeapValue::Function(method));
                                     self.push(func_value);
@@ -2224,6 +2254,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: method_binding,
                                     awaiting_task: None,
+                                    upvalues: Vec::new(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2310,6 +2341,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: method_binding,
                                     awaiting_task: None,
+                                    upvalues: Vec::new(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2476,6 +2508,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2527,6 +2560,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);

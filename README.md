@@ -22,9 +22,9 @@ Walrus is a dynamically-typed programming language that combines simplicity with
 
 ### Language Features
 
-- **First-Class Functions**: Functions as values with nested function support
+- **First-Class Functions**: Functions as values with mutable lexical closures
 - **Structs & Methods**: Object-oriented programming with struct definitions and static methods
-- **Comprehensive Data Types**: integers, floats, strings, booleans, lists, dictionaries, ranges
+- **Comprehensive Data Types**: integers, floats, strings, booleans, lists, tuples, dictionaries, ranges
 - **Control Flow**: if/else conditionals, while loops, for loops with iterators, break/continue
 - **Format Strings**: Embedded expressions within string literals (f-strings)
 - **Short-Circuit Evaluation**: Truthiness-based `and`/`or` operators with short-circuit semantics
@@ -60,7 +60,8 @@ Walrus is a dynamically-typed programming language that combines simplicity with
 
 | Function               | Description                                   |
 | ---------------------- | --------------------------------------------- |
-| `core.len(x)`          | Get length of string, list, dict, or module   |
+| `core.len(x)`          | Get length of string, list, tuple, dict, or module |
+| `core.iter(x)`         | Create an iterator for an iterable value      |
 | `core.str(x)`          | Convert value to string                       |
 | `core.type(x)`         | Get type name of a value                      |
 | `core.input(prompt)`   | Read user input with prompt                   |
@@ -615,11 +616,12 @@ let pi = 3.14159;
 let name = "Walrus";
 let active = true;
 let items = [1, 2, 3, 4, 5];
+let pair = ("key", 42);
 let data = {"key": "value", "count": 10};
 ```
 
-Tuple values exist at runtime (for example, dictionary iteration yields key/value pairs as tuples),
-but tuple literals are not yet part of the surface syntax.
+One-element tuples require a trailing comma: `(value,)`. Dictionary iteration yields
+`(key, value)` tuples. Dictionary keys are limited to immutable primitive values.
 
 ### Truthiness
 
@@ -682,6 +684,26 @@ let square = : x {
 
 let result = square(7);  // 49
 ```
+
+Nested named and anonymous functions close over lexical variables by reference. Captures
+remain alive after the defining function returns and can be mutated by sibling closures:
+
+```walrus
+fn make_counter : initial {
+        let value = initial;
+        return : {
+                value += 1;
+                return value;
+        };
+}
+
+let next = make_counter(10);
+println(next()); // 11
+println(next()); // 12
+```
+
+Extracting an instance method also preserves its receiver, so `let callback = value.method;`
+can be passed around and called later without supplying `self` explicitly.
 
 ### Structs
 
@@ -793,7 +815,8 @@ The Walrus VM is a stack-based bytecode interpreter with proper call frames:
 - **80+ Opcodes**: Comprehensive instruction set for all language features
 - **Call Frame Stack**: Each function call pushes a frame with return address, frame pointer, and bytecode reference
 - **Shared Locals Vector**: All frames share a single locals vector, indexed by frame pointer + local index
-- **Global Variables**: Stored in `Rc<RefCell<Vec<Value>>>` for cross-frame persistence
+- **Global Variables**: Stored in indexed module/global tables for cross-frame persistence
+- **Lexical Upvalues**: Captured locals are promoted to GC-traced mutable cells
 - **Tail Call Optimization**: Recursive tail calls reuse the current frame instead of pushing new ones
 - **Automatic GC**: Collection triggered by allocation count or memory threshold
 
@@ -819,9 +842,9 @@ The mark-and-sweep GC traces from roots and frees unreachable objects:
 ### Memory Management
 
 - **Arena-Based Heap**: Separate `DenseSlotMap` arenas for lists, tuples, dicts, functions, iterators, structs
-- **String Interning**: All strings stored once via `strena::Interner`
+- **String Interning**: Equal strings share one arena entry through a reverse lookup table
 - **Generation-Indexed Keys**: Type-safe references prevent use-after-free
-- **Copy-on-Write Semantics**: Values are small (key-based), heap data shared until modified
+- **Shared Heap Values**: Values are small generation-indexed keys; mutable collections use identity semantics
 
 ## Development
 

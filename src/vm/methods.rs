@@ -42,6 +42,17 @@ fn check_arity(
     }
 }
 
+fn check_dict_key(key: Value, span: Span, source_ref: &SourceRef<'_>) -> WalrusResult<()> {
+    if key.is_hashable_key() {
+        Ok(())
+    } else {
+        Err(WalrusError::UnhashableKey {
+            type_name: key.get_type().to_string(),
+            context: source_ref.error_context(span),
+        })
+    }
+}
+
 /// Dispatch a method call on a list.
 pub fn dispatch_list_method(
     heap: &mut ValueHolder,
@@ -86,8 +97,14 @@ pub fn dispatch_list_method(
         }
         "contains" => {
             check_arity("contains", 1, args.len(), span, source_ref)?;
-            let list = heap.get_list(key)?;
-            let found = list.contains(&args[0]);
+            let list = heap.get_list(key)?.clone();
+            let mut found = false;
+            for value in list {
+                if heap.values_equal(value, args[0])? {
+                    found = true;
+                    break;
+                }
+            }
             Ok(Value::Bool(found))
         }
         "insert" => {
@@ -165,7 +182,7 @@ pub fn dispatch_string_method(
         "len" => {
             check_arity("len", 0, args.len(), span, source_ref)?;
             let s = heap.get_string(key)?;
-            Ok(Value::Int(s.len() as i64))
+            Ok(Value::Int(s.chars().count() as i64))
         }
         "upper" => {
             check_arity("upper", 0, args.len(), span, source_ref)?;
@@ -315,12 +332,14 @@ pub fn dispatch_dict_method(
         }
         "contains" => {
             check_arity("contains", 1, args.len(), span, source_ref)?;
+            check_dict_key(args[0], span, source_ref)?;
             let dict = heap.get_dict(key)?;
             let found = dict.contains_key(&args[0]);
             Ok(Value::Bool(found))
         }
         "get" => {
             check_arity("get", 2, args.len(), span, source_ref)?;
+            check_dict_key(args[0], span, source_ref)?;
             let dict = heap.get_dict(key)?;
             match dict.get(&args[0]) {
                 Some(value) => Ok(*value),
@@ -335,6 +354,7 @@ pub fn dispatch_dict_method(
         }
         "remove" => {
             check_arity("remove", 1, args.len(), span, source_ref)?;
+            check_dict_key(args[0], span, source_ref)?;
             let dict = heap.get_mut_dict(key)?;
             match dict.remove(&args[0]) {
                 Some(value) => Ok(value),

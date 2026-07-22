@@ -851,9 +851,6 @@ pub enum WalrusError {
         context: ErrorContext,
     },
 
-    #[error("Cannot free memory not in the heap")]
-    FailedFree { context: ErrorContext },
-
     #[error("Cannot call non-function '{value}'")]
     NotCallable {
         value: String,
@@ -920,11 +917,17 @@ pub enum WalrusError {
     #[error("Invalid instruction '{op:?}'")]
     InvalidInstruction { op: Opcode, context: ErrorContext },
 
-    #[error("Cannot redefine local variable with name '{name}'")]
-    RedefinedLocal { name: String, context: ErrorContext },
+    #[error("Cannot redefine variable with name '{name}' in the same scope")]
+    RedefinedVariable { name: String, context: ErrorContext },
 
     #[error("Key '{key}' not found")]
     KeyNotFound { key: String, context: ErrorContext },
+
+    #[error("Type '{type_name}' cannot be used as a dictionary key")]
+    UnhashableKey {
+        type_name: String,
+        context: ErrorContext,
+    },
 
     #[error("Range start '{start}' must be less than or equal to range end '{end}'")]
     InvalidRange {
@@ -1156,7 +1159,6 @@ impl WalrusError {
             WalrusError::InvalidEscapeSequence { .. } => "invalid escape sequence",
             WalrusError::InvalidUnicodeEscapeSequence { .. } => "invalid unicode escape",
             WalrusError::FStringParseError { .. } => "invalid expression inside f-string",
-            WalrusError::FailedFree { .. } => "value is not heap allocated",
             WalrusError::NotCallable { value, .. } => {
                 return vec![DiagnosticLabel {
                     span: context.span(),
@@ -1236,8 +1238,9 @@ impl WalrusError {
             }
             WalrusError::StackUnderflow { .. } => "the VM stack did not contain enough values",
             WalrusError::InvalidInstruction { .. } => "invalid bytecode instruction",
-            WalrusError::RedefinedLocal { .. } => "local was already defined",
+            WalrusError::RedefinedVariable { .. } => "name was already defined in this scope",
             WalrusError::KeyNotFound { .. } => "key lookup failed here",
+            WalrusError::UnhashableKey { .. } => "dictionary key must be immutable and hashable",
             WalrusError::InvalidRange {
                 start,
                 end,
@@ -1341,7 +1344,6 @@ impl WalrusError {
             InvalidEscapeSequence,
             InvalidUnicodeEscapeSequence,
             FStringParseError,
-            FailedFree,
             NotCallable,
             InvalidArgCount,
             IndexOutOfBounds,
@@ -1353,8 +1355,9 @@ impl WalrusError {
             NoLength,
             StackUnderflow,
             InvalidInstruction,
-            RedefinedLocal,
+            RedefinedVariable,
             KeyNotFound,
+            UnhashableKey,
             InvalidRange,
             MethodNotFound,
             MemberNotFound,

@@ -173,7 +173,7 @@ impl GcState {
     /// Mark a value as reachable. Returns true if it was newly marked.
     pub fn mark(&mut self, value: Value) -> bool {
         match value {
-            Value::List(key) => self.marked_lists.insert(key),
+            Value::List(key) | Value::Cell(key) => self.marked_lists.insert(key),
             Value::Tuple(key) => self.marked_tuples.insert(key),
             Value::Dict(key) => self.marked_dicts.insert(key),
             Value::Module(key) => self.marked_dicts.insert(key),

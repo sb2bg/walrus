@@ -1,0 +1,14 @@
+let tuple = (1, "two", void);
+println(tuple);
+println(core.len(tuple));
+println(tuple[0]);
+println(tuple[-1]);
+
+let empty = ();
+println(core.len(empty));
+
+let data = {"answer": 42};
+for pair in data {
+    println(pair[0]);
+    println(pair[1]);
+}

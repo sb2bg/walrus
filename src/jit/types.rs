@@ -96,6 +96,7 @@ impl WalrusType {
             Value::Bool(_) => WalrusType::Bool,
             Value::String(_) => WalrusType::String,
             Value::List(_) => WalrusType::List(None), // Element type tracked separately
+            Value::Cell(_) => WalrusType::Unknown,
             Value::Tuple(_) => WalrusType::Tuple,
             Value::Dict(_) => WalrusType::Dict,
             Value::Module(_) => WalrusType::Dict,

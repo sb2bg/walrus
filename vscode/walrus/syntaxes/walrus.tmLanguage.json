@@ -114,11 +114,11 @@
       "patterns": [
         {
           "name": "keyword.control.walrus",
-          "match": "\\b(?:if|else|while|for|in|return|break|continue|try|catch|throw|defer)\\b"
+          "match": "\\b(?:if|else|while|for|in|return|break|continue|try|catch|throw)\\b"
         },
         {
           "name": "keyword.declaration.walrus",
-          "match": "\\b(?:let|fn|struct|import|as|extern)\\b"
+          "match": "\\b(?:let|fn|struct|import|as)\\b"
         },
         {
           "name": "keyword.operator.logical.walrus",
@@ -126,7 +126,7 @@
         },
         {
           "name": "keyword.other.walrus",
-          "match": "\\b(?:start|end|free)\\b"
+          "match": "\\b(?:start|end)\\b"
         }
       ]
     },
