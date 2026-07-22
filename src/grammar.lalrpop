@@ -121,7 +121,8 @@ Atom: NodeKind = {
 	String,
 	Bool,
 	Ident,
-	List,
+		List,
+		Tuple,
 	Dict,
 	Lambda,
 	Void,
@@ -152,6 +153,16 @@ Bool: NodeKind = {
 
 List: NodeKind = {
     Bracket<Comma<RawSp<Expr>>> => NodeKind::List(<>),
+};
+
+Tuple: NodeKind = {
+    "(" ")" => NodeKind::Tuple(Vec::new()),
+    "(" <first: RawSp<Expr>> "," <rest: Comma<RawSp<Expr>>> ")" => {
+        let mut values = Vec::with_capacity(rest.len() + 1);
+        values.push(first);
+        values.extend(rest);
+        NodeKind::Tuple(values)
+    },
 };
 
 Dict: NodeKind = {

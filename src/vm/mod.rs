@@ -520,6 +520,21 @@ impl<'a> VM<'a> {
                     let value = self.get_heap_mut().push(HeapValue::List(list));
                     self.push(value);
                 }
+                Opcode::Tuple(cap) => {
+                    let cap = cap as usize;
+                    if self.stack.len() < cap {
+                        return Err(WalrusError::StackUnderflow {
+                            op: opcode,
+                            context: self.source_ref.error_context(span),
+                        });
+                    }
+
+                    let split_at = self.stack.len() - cap;
+                    self.stack_origins.truncate(split_at);
+                    let items = self.stack.split_off(split_at);
+                    let value = self.get_heap_mut().push(HeapValue::Tuple(&items));
+                    self.push(value);
+                }
                 Opcode::Dict(cap) => {
                     let cap = cap as usize;
                     let mut dict = FxHashMap::with_capacity_and_hasher(cap, Default::default());
@@ -611,14 +626,13 @@ impl<'a> VM<'a> {
                     let value = self.pop(opcode, span)?;
                     match value {
                         Value::StructInst(inst_key) => {
-                            let (struct_name, iter_method, has_next) = {
+                            let (struct_name, iter_method) = {
                                 let heap = self.get_heap();
                                 let inst = heap.get_struct_inst(inst_key)?;
                                 let struct_def = heap.get_struct_def(inst.struct_def())?;
                                 (
                                     struct_def.name().to_string(),
                                     struct_def.get_method("iter").cloned(),
-                                    struct_def.get_method("next").is_some(),
                                 )
                             };
 
@@ -652,9 +666,6 @@ impl<'a> VM<'a> {
                                 return Err(WalrusError::StructMethodMustBeVmFunction {
                                     context: self.source_ref.error_context(span),
                                 });
-                            } else if has_next {
-                                // Iterator object: no separate iter() needed.
-                                self.push(Value::StructInst(inst_key));
                             } else {
                                 return Err(WalrusError::NotIterable {
                                     type_name: struct_name,
@@ -1690,6 +1701,19 @@ impl<'a> VM<'a> {
                             let value = self.get_heap_mut().push(HeapValue::String(&res));
 
                             self.push(value);
+                        }
+                        (Value::Tuple(tuple_key), Value::Int(index)) => {
+                            let tuple = self.get_heap().get_tuple(tuple_key)?;
+                            let original = index;
+                            let Some(index) = Self::normalize_index(index, tuple.len()) else {
+                                return Err(WalrusError::IndexOutOfBounds {
+                                    index: original,
+                                    len: tuple.len(),
+                                    index_span: Some(b_span),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            };
+                            self.push(tuple[index]);
                         }
                         (Value::Dict(a), b) => {
                             let a = self.get_heap().get_dict(a)?;

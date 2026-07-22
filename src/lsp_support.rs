@@ -734,7 +734,7 @@ impl<'a> Analyzer<'a> {
             NodeKind::MemberAccess(target, _member) => {
                 self.walk(target);
             }
-            NodeKind::List(items) => {
+            NodeKind::List(items) | NodeKind::Tuple(items) => {
                 for item in items {
                     self.walk(item);
                 }

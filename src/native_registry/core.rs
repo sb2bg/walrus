@@ -23,6 +23,14 @@ pub static SPECS: &[NativeSpec] = &[
         native_core_len,
     ),
     define_native_spec(
+        NativeFunction::CoreIter,
+        "std/core",
+        "iter",
+        &["value"],
+        "Return an iterator for an iterable value.",
+        native_core_iter,
+    ),
+    define_native_spec(
         NativeFunction::CoreStr,
         "std/core",
         "str",
@@ -90,6 +98,10 @@ fn native_core_len(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
             let list = vm.get_heap().get_list(key)?;
             Ok(Value::Int(list.len() as i64))
         }
+        Value::Tuple(key) => {
+            let tuple = vm.get_heap().get_tuple(key)?;
+            Ok(Value::Int(tuple.len() as i64))
+        }
         Value::Dict(key) => {
             let dict = vm.get_heap().get_dict(key)?;
             Ok(Value::Int(dict.len() as i64))
@@ -103,6 +115,10 @@ fn native_core_len(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
             context: vm.source_ref().error_context(span),
         }),
     }
+}
+
+fn native_core_iter(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResult<Value> {
+    vm.get_heap_mut().value_to_iter(args[0])
 }
 
 fn native_core_str(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResult<Value> {

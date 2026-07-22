@@ -9,6 +9,7 @@ pub enum Opcode {
     Load(u32),
     LoadGlobal(u32),
     List(u32),
+    Tuple(u32),
     Dict(u32),
     Reassign(u32),
     ReassignGlobal(u32),

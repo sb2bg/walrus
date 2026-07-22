@@ -1,0 +1,20 @@
+let seen = 0;
+for value in [1, void, 3] {
+    println(value);
+    seen += 1;
+}
+println(f"seen={seen}");
+
+struct Bag {
+    fn init : self {
+        self.items = [4, void, 6];
+    }
+
+    fn iter : self {
+        return core.iter(self.items);
+    }
+}
+
+for value in Bag() {
+    println(value);
+}

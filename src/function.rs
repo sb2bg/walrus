@@ -57,6 +57,7 @@ pub enum WalrusFunction {
 pub enum NativeFunction {
     // Core
     CoreLen,
+    CoreIter,
     CoreStr,
     CoreType,
     CoreInput,
