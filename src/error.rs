@@ -926,6 +926,12 @@ pub enum WalrusError {
     #[error("Key '{key}' not found")]
     KeyNotFound { key: String, context: ErrorContext },
 
+    #[error("Type '{type_name}' cannot be used as a dictionary key")]
+    UnhashableKey {
+        type_name: String,
+        context: ErrorContext,
+    },
+
     #[error("Range start '{start}' must be less than or equal to range end '{end}'")]
     InvalidRange {
         start: i64,
@@ -1238,6 +1244,7 @@ impl WalrusError {
             WalrusError::InvalidInstruction { .. } => "invalid bytecode instruction",
             WalrusError::RedefinedVariable { .. } => "name was already defined in this scope",
             WalrusError::KeyNotFound { .. } => "key lookup failed here",
+            WalrusError::UnhashableKey { .. } => "dictionary key must be immutable and hashable",
             WalrusError::InvalidRange {
                 start,
                 end,
@@ -1355,6 +1362,7 @@ impl WalrusError {
             InvalidInstruction,
             RedefinedVariable,
             KeyNotFound,
+            UnhashableKey,
             InvalidRange,
             MethodNotFound,
             MemberNotFound,

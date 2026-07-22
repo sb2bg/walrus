@@ -1,0 +1,22 @@
+println(1 == 1.0);
+
+let numeric = {1: "one"};
+println(numeric[1.0]);
+numeric[1.0] = "updated";
+println(numeric[1]);
+println(core.len(numeric));
+
+let left = [[1], (2, [3])];
+let right = [[1], (2.0, [3])];
+println(left == right);
+println(left.contains(right[0]));
+
+let first = {"nested": left};
+let second = {"nested": right};
+println(first == second);
+
+let cycle_a = [];
+cycle_a.push(cycle_a);
+let cycle_b = [];
+cycle_b.push(cycle_b);
+println(cycle_a == cycle_b);

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use float_ord::FloatOrd;
 use log::debug;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{DenseSlotMap, new_key_type};
 
 use crate::WalrusResult;
@@ -541,6 +541,85 @@ impl ValueHolder {
             Value::StructInst(_) => true,
             Value::Void => false,
         })
+    }
+
+    pub fn values_equal(&self, left: Value, right: Value) -> WalrusResult<bool> {
+        self.values_equal_inner(left, right, &mut FxHashSet::default())
+    }
+
+    fn values_equal_inner(
+        &self,
+        left: Value,
+        right: Value,
+        seen: &mut FxHashSet<(Value, Value)>,
+    ) -> WalrusResult<bool> {
+        match (left, right) {
+            (Value::List(left_key), Value::List(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_items = self.get_list(left_key)?;
+                let right_items = self.get_list(right_key)?;
+                if left_items.len() != right_items.len() {
+                    return Ok(false);
+                }
+                for (&left_item, &right_item) in left_items.iter().zip(right_items) {
+                    if !self.values_equal_inner(left_item, right_item, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Tuple(left_key), Value::Tuple(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_items = self.get_tuple(left_key)?;
+                let right_items = self.get_tuple(right_key)?;
+                if left_items.len() != right_items.len() {
+                    return Ok(false);
+                }
+                for (&left_item, &right_item) in left_items.iter().zip(right_items) {
+                    if !self.values_equal_inner(left_item, right_item, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Dict(left_key), Value::Dict(right_key))
+            | (Value::Module(left_key), Value::Module(right_key)) => {
+                if left_key == right_key {
+                    return Ok(true);
+                }
+                if !seen.insert((left, right)) {
+                    return Ok(true);
+                }
+
+                let left_entries = self.get_dict(left_key)?;
+                let right_entries = self.get_dict(right_key)?;
+                if left_entries.len() != right_entries.len() {
+                    return Ok(false);
+                }
+                for (key, left_value) in left_entries {
+                    let Some(right_value) = right_entries.get(key) else {
+                        return Ok(false);
+                    };
+                    if !self.values_equal_inner(*left_value, *right_value, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(left == right),
+        }
     }
 
     pub fn push_ident(&mut self, ident: &str) -> StringKey {

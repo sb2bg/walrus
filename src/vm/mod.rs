@@ -543,6 +543,13 @@ impl<'a> VM<'a> {
                         let value = self.pop(opcode, span)?;
                         let key = self.pop(opcode, span)?;
 
+                        if !key.is_hashable_key() {
+                            return Err(WalrusError::UnhashableKey {
+                                type_name: key.get_type().to_string(),
+                                context: self.source_ref.error_context(span),
+                            });
+                        }
+
                         dict.insert(key, value);
                     }
 
@@ -1452,78 +1459,14 @@ impl<'a> VM<'a> {
                 Opcode::Equal => {
                     let b = self.pop(opcode, span)?;
                     let a = self.pop(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::List(a), Value::List(b)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let b = self.get_heap().get_list(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Dict(a), Value::Dict(b)) => {
-                            let a = self.get_heap().get_dict(a)?;
-                            let b = self.get_heap().get_dict(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Module(a), Value::Module(b)) => {
-                            let a = self.get_heap().get_module(a)?;
-                            let b = self.get_heap().get_module(b)?;
-
-                            self.push(Value::Bool(a == b));
-                        }
-                        (Value::Function(a), Value::Function(b)) => {
-                            let a_func = self.get_heap().get_function(a)?;
-                            let b_func = self.get_heap().get_function(b)?;
-
-                            self.push(Value::Bool(a_func == b_func));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a as f64 == b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a == b as f64));
-                        }
-                        _ => self.push(Value::Bool(a == b)),
-                    }
+                    let equal = self.get_heap().values_equal(a, b)?;
+                    self.push(Value::Bool(equal));
                 }
                 Opcode::NotEqual => {
                     let b = self.pop(opcode, span)?;
                     let a = self.pop(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::List(a), Value::List(b)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let b = self.get_heap().get_list(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Dict(a), Value::Dict(b)) => {
-                            let a = self.get_heap().get_dict(a)?;
-                            let b = self.get_heap().get_dict(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Module(a), Value::Module(b)) => {
-                            let a = self.get_heap().get_module(a)?;
-                            let b = self.get_heap().get_module(b)?;
-
-                            self.push(Value::Bool(a != b));
-                        }
-                        (Value::Function(a), Value::Function(b)) => {
-                            let a_func = self.get_heap().get_function(a)?;
-                            let b_func = self.get_heap().get_function(b)?;
-
-                            self.push(Value::Bool(a_func != b_func));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a as f64 != b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a != b as f64));
-                        }
-                        _ => self.push(Value::Bool(a != b)),
-                    }
+                    let equal = self.get_heap().values_equal(a, b)?;
+                    self.push(Value::Bool(!equal));
                 }
                 Opcode::Greater => {
                     let (b, b_span) = self.pop_unchecked_with_origin();
@@ -1716,6 +1659,12 @@ impl<'a> VM<'a> {
                             self.push(tuple[index]);
                         }
                         (Value::Dict(a), b) => {
+                            if !b.is_hashable_key() {
+                                return Err(WalrusError::UnhashableKey {
+                                    type_name: b.get_type().to_string(),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            }
                             let a = self.get_heap().get_dict(a)?;
 
                             if let Some(value) = a.get(&b) {
@@ -1912,6 +1861,12 @@ impl<'a> VM<'a> {
                     match (object, index) {
                         (Value::List(_), Value::Int(_)) => unreachable!(),
                         (Value::Dict(dict_key), key) => {
+                            if !key.is_hashable_key() {
+                                return Err(WalrusError::UnhashableKey {
+                                    type_name: key.get_type().to_string(),
+                                    context: self.source_ref.error_context(span),
+                                });
+                            }
                             let dict = self.get_heap_mut().get_mut_dict(dict_key)?;
                             dict.insert(key, value);
                             self.push(Value::Void);

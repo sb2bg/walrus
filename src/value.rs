@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -131,7 +131,7 @@ pub enum AsyncTask {
     Cancelled,
 }
 
-#[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
+#[derive(Debug, Copy, Clone)]
 pub enum Value {
     // todo: consolidate ints and floats into single number type
     Int(i64),
@@ -152,6 +152,18 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn is_hashable_key(self) -> bool {
+        matches!(
+            self,
+            Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Range(_)
+                | Value::String(_)
+                | Value::Void
+        )
+    }
+
     pub fn get_type(&self) -> &str {
         match self {
             Value::Int(_) => "int",
@@ -314,6 +326,119 @@ impl Value {
             }
             Value::Void => "void".to_string(),
         })
+    }
+}
+
+fn exact_i64_from_float(value: f64) -> Option<i64> {
+    const I64_UPPER_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < i64::MIN as f64
+        || value >= I64_UPPER_EXCLUSIVE
+    {
+        return None;
+    }
+
+    let integer = value as i64;
+    (integer as f64 == value).then_some(integer)
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Value::Int(left), Value::Int(right)) => left == right,
+            (Value::Int(left), Value::Float(FloatOrd(right)))
+            | (Value::Float(FloatOrd(right)), Value::Int(left)) => {
+                exact_i64_from_float(right) == Some(left)
+            }
+            (Value::Float(left), Value::Float(right)) => left == right,
+            (Value::Bool(left), Value::Bool(right)) => left == right,
+            (Value::Range(left), Value::Range(right)) => left == right,
+            (Value::String(left), Value::String(right)) => left == right,
+            (Value::List(left), Value::List(right)) => left == right,
+            (Value::Tuple(left), Value::Tuple(right)) => left == right,
+            (Value::Dict(left), Value::Dict(right)) => left == right,
+            (Value::Module(left), Value::Module(right)) => left == right,
+            (Value::Function(left), Value::Function(right)) => left == right,
+            (Value::Iter(left), Value::Iter(right)) => left == right,
+            (Value::Task(left), Value::Task(right)) => left == right,
+            (Value::StructDef(left), Value::StructDef(right)) => left == right,
+            (Value::StructInst(left), Value::StructInst(right)) => left == right,
+            (Value::Void, Value::Void) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Value::Int(value) => {
+                0u8.hash(state);
+                value.hash(state);
+            }
+            Value::Float(FloatOrd(value)) => {
+                if let Some(integer) = exact_i64_from_float(value) {
+                    0u8.hash(state);
+                    integer.hash(state);
+                } else {
+                    1u8.hash(state);
+                    FloatOrd(value).hash(state);
+                }
+            }
+            Value::Bool(value) => {
+                2u8.hash(state);
+                value.hash(state);
+            }
+            Value::Range(value) => {
+                3u8.hash(state);
+                value.hash(state);
+            }
+            Value::String(value) => {
+                4u8.hash(state);
+                value.hash(state);
+            }
+            Value::List(value) => {
+                5u8.hash(state);
+                value.hash(state);
+            }
+            Value::Tuple(value) => {
+                6u8.hash(state);
+                value.hash(state);
+            }
+            Value::Dict(value) => {
+                7u8.hash(state);
+                value.hash(state);
+            }
+            Value::Module(value) => {
+                8u8.hash(state);
+                value.hash(state);
+            }
+            Value::Function(value) => {
+                9u8.hash(state);
+                value.hash(state);
+            }
+            Value::Iter(value) => {
+                10u8.hash(state);
+                value.hash(state);
+            }
+            Value::Task(value) => {
+                11u8.hash(state);
+                value.hash(state);
+            }
+            Value::StructDef(value) => {
+                12u8.hash(state);
+                value.hash(state);
+            }
+            Value::StructInst(value) => {
+                13u8.hash(state);
+                value.hash(state);
+            }
+            Value::Void => 14u8.hash(state),
+        }
     }
 }
 
