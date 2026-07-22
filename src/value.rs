@@ -140,6 +140,8 @@ pub enum Value {
     Range(RangeValue),
     String(StringKey),
     List(ListKey),
+    /// Internal mutable cell used to keep a captured local alive after its frame exits.
+    Cell(ListKey),
     Tuple(TupleKey),
     Dict(DictKey),
     Module(DictKey),
@@ -172,6 +174,7 @@ impl Value {
             Value::Range(_) => "range",
             Value::String(_) => "string",
             Value::List(_) => "list",
+            Value::Cell(_) => "cell",
             Value::Tuple(_) => "tuple",
             Value::Dict(_) => "dict",
             Value::Module(_) => "module",
@@ -192,6 +195,12 @@ impl Value {
             Value::Float(FloatOrd(f)) => f != 0.0,
             Value::String(s) => !s.resolve()?.is_empty(),
             Value::List(l) => !l.resolve()?.is_empty(),
+            Value::Cell(cell) => cell
+                .resolve()?
+                .first()
+                .copied()
+                .unwrap_or(Value::Void)
+                .is_truthy()?,
             Value::Tuple(t) => !t.resolve()?.is_empty(),
             Value::Dict(d) => !d.resolve()?.is_empty(),
             Value::Module(d) => !d.resolve()?.is_empty(),
@@ -227,6 +236,12 @@ impl Value {
                 s.push(']');
                 s
             }
+            Value::Cell(cell) => cell
+                .resolve()?
+                .first()
+                .copied()
+                .unwrap_or(Value::Void)
+                .stringify()?,
             Value::Tuple(t) => {
                 let tuple = t.resolve()?;
                 let mut s = String::new();
@@ -357,6 +372,7 @@ impl PartialEq for Value {
             (Value::Range(left), Value::Range(right)) => left == right,
             (Value::String(left), Value::String(right)) => left == right,
             (Value::List(left), Value::List(right)) => left == right,
+            (Value::Cell(left), Value::Cell(right)) => left == right,
             (Value::Tuple(left), Value::Tuple(right)) => left == right,
             (Value::Dict(left), Value::Dict(right)) => left == right,
             (Value::Module(left), Value::Module(right)) => left == right,
@@ -403,6 +419,10 @@ impl Hash for Value {
             }
             Value::List(value) => {
                 5u8.hash(state);
+                value.hash(state);
+            }
+            Value::Cell(value) => {
+                15u8.hash(state);
                 value.hash(state);
             }
             Value::Tuple(value) => {
@@ -452,6 +472,7 @@ impl Display for Value {
             Value::Range(range) => write!(f, "{}", range),
             Value::String(str) => write!(f, "{:?}", str),
             Value::List(list) => write!(f, "{:?}", list),
+            Value::Cell(cell) => write!(f, "<cell:{:?}>", cell),
             Value::Tuple(tuple) => write!(f, "{:?}", tuple),
             Value::Dict(dict) => write!(f, "{:?}", dict),
             Value::Module(module) => write!(f, "{:?}", module),

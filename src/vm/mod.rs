@@ -14,7 +14,7 @@ use instruction_set::InstructionSet;
 use crate::WalrusResult;
 use crate::arenas::{DictKey, FuncKey, HeapValue};
 use crate::error::WalrusError;
-use crate::function::{VmModuleBinding, WalrusFunction};
+use crate::function::{CaptureSource, VmModuleBinding, WalrusFunction};
 use crate::iter::ValueIterator;
 use crate::jit::{HotSpotDetector, TypeProfile, WalrusType};
 use crate::range::RangeValue;
@@ -63,6 +63,8 @@ struct CallFrame {
     module_binding: Option<Rc<VmModuleBinding>>,
     /// The task that this frame is currently resolving via `await`, if any.
     awaiting_task: Option<crate::arenas::TaskKey>,
+    /// Closed-over cells available to this invocation.
+    upvalues: Vec<crate::arenas::ListKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,40 +319,66 @@ impl<'a> VM<'a> {
                 Opcode::LoadConst1 => {
                     self.push(self.current_frame().instructions.get_constant(1));
                 }
+                Opcode::Closure(index) => {
+                    let template = self.current_frame().instructions.get_constant(index);
+                    let Value::Function(key) = template else {
+                        return Err(WalrusError::NotCallable {
+                            value: template.get_type().to_string(),
+                            context: self.source_ref.error_context(span),
+                        });
+                    };
+                    let WalrusFunction::Vm(mut function) =
+                        self.get_heap().get_function(key)?.clone()
+                    else {
+                        self.push(template);
+                        continue;
+                    };
+
+                    let mut upvalues = Vec::with_capacity(function.captures.len());
+                    for capture in function.captures.iter().copied() {
+                        let cell = match capture {
+                            CaptureSource::Local(index) => self.capture_local(index)?,
+                            CaptureSource::Upvalue(index) => {
+                                self.current_frame().upvalues[index as usize]
+                            }
+                        };
+                        upvalues.push(cell);
+                    }
+                    function.upvalues = upvalues;
+                    let closure = self
+                        .get_heap_mut()
+                        .push(HeapValue::Function(WalrusFunction::Vm(function)));
+                    self.push(closure);
+                }
                 Opcode::Load(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    self.push(unsafe { *self.locals.get_unchecked(idx) });
+                    let value = self.read_local(index)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal0 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal0 only when local 0 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp) });
+                    let value = self.read_local(0)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal1 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal1 only when local 1 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 1) });
+                    let value = self.read_local(1)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal2 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal2 only when local 2 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 2) });
+                    let value = self.read_local(2)?;
+                    self.push(value);
                 }
                 Opcode::LoadLocal3 => {
-                    let fp = self.frame_pointer();
-                    // SAFETY: compiler emits LoadLocal3 only when local 3 exists.
-                    self.push(unsafe { *self.locals.get_unchecked(fp + 3) });
+                    let value = self.read_local(3)?;
+                    self.push(value);
+                }
+                Opcode::LoadUpvalue(index) => {
+                    let value = self.read_upvalue(index)?;
+                    self.push(value);
                 }
                 // Specialized increment/decrement for loop counters (hot path)
                 Opcode::IncrementLocal(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    let local = unsafe { self.locals.get_unchecked_mut(idx) };
-                    if let Value::Int(v) = *local {
-                        *local = Value::Int(v.wrapping_add(1));
+                    let local = self.read_local(index)?;
+                    if let Value::Int(v) = local {
+                        self.write_local(index, Value::Int(v.wrapping_add(1)))?;
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -360,12 +388,9 @@ impl<'a> VM<'a> {
                     }
                 }
                 Opcode::DecrementLocal(index) => {
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees local indices are valid for this frame.
-                    let local = unsafe { self.locals.get_unchecked_mut(idx) };
-                    if let Value::Int(v) = *local {
-                        *local = Value::Int(v.wrapping_sub(1));
+                    let local = self.read_local(index)?;
+                    if let Value::Int(v) = local {
+                        self.write_local(index, Value::Int(v.wrapping_sub(1)))?;
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -468,17 +493,7 @@ impl<'a> VM<'a> {
                 Opcode::StoreAt(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to store.
                     let value = self.pop_unchecked();
-                    let fp = self.frame_pointer();
-                    let abs_index = fp + index as usize;
-
-                    if abs_index == self.locals.len() {
-                        self.locals.push(value);
-                    } else {
-                        // SAFETY: compiler guarantees local index is valid when not appending.
-                        unsafe {
-                            *self.locals.get_unchecked_mut(abs_index) = value;
-                        }
-                    }
+                    self.write_local(index, value)?;
                 }
                 Opcode::StoreGlobal(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to store.
@@ -488,12 +503,11 @@ impl<'a> VM<'a> {
                 Opcode::Reassign(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to assign.
                     let value = self.pop_unchecked();
-                    let fp = self.frame_pointer();
-                    let idx = fp + index as usize;
-                    // SAFETY: compiler guarantees reassigned local exists.
-                    unsafe {
-                        *self.locals.get_unchecked_mut(idx) = value;
-                    }
+                    self.write_local(index, value)?;
+                }
+                Opcode::StoreUpvalue(index) => {
+                    let value = self.pop_unchecked();
+                    self.write_upvalue(index, value)?;
                 }
                 Opcode::ReassignGlobal(index) => {
                     // SAFETY: valid bytecode guarantees stack has a value to assign.
@@ -663,6 +677,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -813,6 +828,7 @@ impl<'a> VM<'a> {
                                         return_override: None,
                                         module_binding: func.module_binding.clone(),
                                         awaiting_task: None,
+                                        upvalues: func.upvalues.clone(),
                                     };
 
                                     // Push the new frame
@@ -871,6 +887,7 @@ impl<'a> VM<'a> {
                                         return_override: Some(instance_value),
                                         module_binding: init_func.module_binding.clone(),
                                         awaiting_task: None,
+                                        upvalues: init_func.upvalues.clone(),
                                     };
 
                                     self.call_stack.push(new_frame);
@@ -998,6 +1015,7 @@ impl<'a> VM<'a> {
                                     let new_instructions = Rc::clone(&func.code);
                                     let new_name = String::new();
                                     let new_module_binding = func.module_binding.clone();
+                                    let new_upvalues = func.upvalues.clone();
                                     let frame_index = self.current_frame_index();
                                     self.clear_exception_handlers_from_frame(frame_index);
 
@@ -1019,6 +1037,7 @@ impl<'a> VM<'a> {
                                         current_frame.function_name = new_name;
                                         current_frame.return_override = None;
                                         current_frame.module_binding = new_module_binding;
+                                        current_frame.upvalues = new_upvalues;
                                     }
 
                                     // Reset IP to start of the new function
@@ -2219,6 +2238,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: method_binding,
                                     awaiting_task: None,
+                                    upvalues: Vec::new(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2305,6 +2325,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: method_binding,
                                     awaiting_task: None,
+                                    upvalues: Vec::new(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2471,6 +2492,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);
@@ -2522,6 +2544,7 @@ impl<'a> VM<'a> {
                                     return_override: None,
                                     module_binding: func.module_binding.clone(),
                                     awaiting_task: None,
+                                    upvalues: func.upvalues.clone(),
                                 };
 
                                 self.call_stack.push(new_frame);

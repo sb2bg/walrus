@@ -889,6 +889,7 @@ impl<'a> VM<'a> {
                             return_override: None,
                             module_binding: func.module_binding.clone(),
                             awaiting_task: Some(task_key),
+                            upvalues: func.upvalues.clone(),
                         }],
                         exception_handlers: Vec::new(),
                         ip: 0,
@@ -986,6 +987,7 @@ impl<'a> VM<'a> {
                     return_override: None,
                     module_binding: func.module_binding.clone(),
                     awaiting_task: None,
+                    upvalues: func.upvalues.clone(),
                 };
 
                 self.call_stack.push(new_frame);

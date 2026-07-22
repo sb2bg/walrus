@@ -1,4 +1,4 @@
-use crate::arenas::DictKey;
+use crate::arenas::{DictKey, ListKey};
 use crate::source_ref::SourceMap;
 use crate::span::FileId;
 use crate::value::Value;
@@ -24,6 +24,16 @@ pub struct VmFunction {
     pub is_async: bool,
     pub code: Rc<InstructionSet>,
     pub module_binding: Option<Rc<VmModuleBinding>>,
+    /// How to obtain this function's closed-over cells from its defining frame.
+    pub captures: Vec<CaptureSource>,
+    /// Runtime cells captured by this particular closure instance.
+    pub upvalues: Vec<ListKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSource {
+    Local(u32),
+    Upvalue(u32),
 }
 
 impl VmFunction {
@@ -42,7 +52,14 @@ impl VmFunction {
             is_async,
             code: Rc::new(code),
             module_binding: None,
+            captures: Vec::new(),
+            upvalues: Vec::new(),
         }
+    }
+
+    pub fn with_captures(mut self, captures: Vec<CaptureSource>) -> Self {
+        self.captures = captures;
+        self
     }
 }
 

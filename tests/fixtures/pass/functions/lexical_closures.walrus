@@ -1,0 +1,56 @@
+fn make_counter : initial {
+    let value = initial;
+    fn next : {
+        value += 1;
+        return value;
+    }
+    return next;
+}
+
+let first = make_counter(10);
+let second = make_counter(100);
+println(first());
+println(first());
+println(second());
+
+fn make_pair : {
+    let value = 0;
+    fn add : amount {
+        value += amount;
+        return value;
+    }
+    fn current : {
+        return value;
+    }
+    return (add, current);
+}
+
+let pair = make_pair();
+let add = pair[0];
+let current = pair[1];
+println(add(7));
+println(current());
+
+fn outer : value {
+    fn middle : {
+        fn inner : {
+            return value;
+        }
+        return inner;
+    }
+    return middle();
+}
+
+println(outer("grandparent")());
+
+fn make_factorial : {
+    fn factorial : n {
+        if n <= 1 {
+            return 1;
+        }
+        return n * factorial(n - 1);
+    }
+    return factorial;
+}
+
+println(make_factorial()(6));

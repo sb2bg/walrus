@@ -99,6 +99,9 @@ impl ValueHolder {
                         self.mark(value);
                     }
                 }
+                for cell in vm_fn.upvalues {
+                    self.mark(Value::Cell(cell));
+                }
             }
             WalrusFunction::Native(_) => {}
         }
@@ -124,7 +127,7 @@ impl ValueHolder {
         match key {
             Value::Dict(key) => self.dicts.remove(key).is_some(),
             Value::Module(key) => self.dicts.remove(key).is_some(),
-            Value::List(key) => self.lists.remove(key).is_some(),
+            Value::List(key) | Value::Cell(key) => self.lists.remove(key).is_some(),
             Value::String(key) => {
                 // Also remove from intern table
                 if let Some(s) = self.strings.get(key) {
@@ -224,7 +227,7 @@ impl ValueHolder {
     /// Trace and mark all values contained within a heap object
     fn trace(&mut self, value: Value) {
         match value {
-            Value::List(key) => {
+            Value::List(key) | Value::Cell(key) => {
                 if let Some(list) = self.lists.get(key) {
                     // Clone to avoid borrow issues
                     let items: Vec<Value> = list.clone();
@@ -530,6 +533,9 @@ impl ValueHolder {
             Value::Float(f) => f != FloatOrd(0.0),
             Value::String(s) => !self.get_string(s)?.is_empty(),
             Value::List(l) => !self.get_list(l)?.is_empty(),
+            Value::Cell(cell) => {
+                self.is_truthy(*self.get_list(cell)?.first().unwrap_or(&Value::Void))?
+            }
             Value::Dict(d) => !self.get_dict(d)?.is_empty(),
             Value::Module(d) => !self.get_module(d)?.is_empty(),
             Value::Tuple(t) => !self.get_tuple(t)?.is_empty(),
@@ -554,6 +560,14 @@ impl ValueHolder {
         seen: &mut FxHashSet<(Value, Value)>,
     ) -> WalrusResult<bool> {
         match (left, right) {
+            (Value::Cell(left), right) => {
+                let left = *self.get_list(left)?.first().unwrap_or(&Value::Void);
+                self.values_equal_inner(left, right, seen)
+            }
+            (left, Value::Cell(right)) => {
+                let right = *self.get_list(right)?.first().unwrap_or(&Value::Void);
+                self.values_equal_inner(left, right, seen)
+            }
             (Value::List(left_key), Value::List(right_key)) => {
                 if left_key == right_key {
                     return Ok(true);
@@ -759,6 +773,9 @@ impl ValueHolder {
 
                 s.push(']');
                 s
+            }
+            Value::Cell(cell) => {
+                self.stringify(*self.get_list(cell)?.first().unwrap_or(&Value::Void))?
             }
             Value::Tuple(t) => {
                 let tuple = self.get_tuple(t)?;

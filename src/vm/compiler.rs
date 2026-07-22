@@ -3,14 +3,14 @@ use crate::arenas::HeapValue;
 use crate::ast::FStringPart;
 use crate::ast::{Node, NodeKind};
 use crate::error::WalrusError;
-use crate::function::{VmFunction, WalrusFunction};
+use crate::function::{CaptureSource, VmFunction, WalrusFunction};
 use crate::source_ref::SourceRef;
 use crate::span::Span;
 use crate::value::Value;
 use crate::vm::instruction_set::InstructionSet;
 use crate::vm::opcode::{Instruction, Opcode};
 use crate::vm::optimize;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// BytecodeEmitter compiles AST nodes into VM bytecode.
 ///
@@ -27,14 +27,6 @@ use rustc_hash::FxHashSet;
 /// tables. The VM creates a child VM for each function call, which provides
 /// isolation but is less efficient than a proper call frame stack.
 ///
-/// ## Closures (LIMITATION)
-/// Currently, nested functions cannot capture variables from enclosing function
-/// scopes. Only global variables are accessible within nested functions.
-/// Implementing closures would require:
-/// 1. Tracking "upvalues" - variables captured from enclosing scopes
-/// 2. Adding LoadUpvalue/StoreUpvalue opcodes  
-/// 3. Storing captured variables with the function object
-///
 /// ## Future Improvements
 /// - Implement proper call frames with a frame pointer instead of child VMs
 /// - Add closure/upvalue support for nested function variable capture
@@ -46,6 +38,9 @@ pub struct BytecodeEmitter<'a> {
     loop_stack: Vec<LoopContext>,   // Track nested loops for break/continue
     current_struct: Option<String>, // Name of struct currently being compiled (for method access)
     current_struct_methods: Option<FxHashSet<String>>, // Known method names for current struct
+    enclosing_bindings: FxHashMap<String, CaptureSource>,
+    captures: Vec<CaptureSource>,
+    capture_lookup: FxHashMap<String, u32>,
 }
 
 struct LoopContext {
@@ -64,6 +59,9 @@ impl<'a> BytecodeEmitter<'a> {
             loop_stack: Vec::new(),
             current_struct: None,
             current_struct_methods: None,
+            enclosing_bindings: FxHashMap::default(),
+            captures: Vec::new(),
+            capture_lookup: FxHashMap::default(),
         }
     }
 
@@ -75,7 +73,27 @@ impl<'a> BytecodeEmitter<'a> {
         emitter
     }
 
-    fn new_child(&self) -> Self {
+    fn new_child(&mut self, inherit_lexical_scope: bool) -> Self {
+        let mut enclosing_bindings = FxHashMap::default();
+        if inherit_lexical_scope {
+            for (index, local) in self.instructions.locals.iter_locals().enumerate() {
+                enclosing_bindings
+                    .insert(local.name().to_string(), CaptureSource::Local(index as u32));
+            }
+
+            // Propagate outer bindings through intermediate functions. A grandchild may
+            // capture a grandparent local even when the parent never reads it itself.
+            let outer_names: Vec<String> = self.enclosing_bindings.keys().cloned().collect();
+            for name in outer_names {
+                if enclosing_bindings.contains_key(&name) {
+                    continue;
+                }
+                if let Some(index) = self.ensure_upvalue(&name) {
+                    enclosing_bindings.insert(name, CaptureSource::Upvalue(index));
+                }
+            }
+        }
+
         Self {
             instructions: InstructionSet::new_child_with_globals(self.instructions.globals.clone()),
             source_ref: self.source_ref.clone(),
@@ -83,7 +101,21 @@ impl<'a> BytecodeEmitter<'a> {
             loop_stack: Vec::new(), // Functions get their own loop stack
             current_struct: self.current_struct.clone(),
             current_struct_methods: self.current_struct_methods.clone(),
+            enclosing_bindings,
+            captures: Vec::new(),
+            capture_lookup: FxHashMap::default(),
         }
+    }
+
+    fn ensure_upvalue(&mut self, name: &str) -> Option<u32> {
+        if let Some(index) = self.capture_lookup.get(name) {
+            return Some(*index);
+        }
+        let source = *self.enclosing_bindings.get(name)?;
+        let index = self.captures.len() as u32;
+        self.captures.push(source);
+        self.capture_lookup.insert(name.to_string(), index);
+        Some(index)
     }
 
     pub fn emit(&mut self, node: Node) -> WalrusResult<()> {
@@ -587,7 +619,7 @@ impl<'a> BytecodeEmitter<'a> {
                 self.instructions.push(Instruction::new(Opcode::Pop, span));
             }
             NodeKind::Ident(name) => {
-                // Check locals first, then globals
+                // Check locals, lexical captures, then globals.
                 if let Some(index) = self.instructions.resolve_local_index(&name) {
                     let opcode = match index {
                         0 => Opcode::LoadLocal0,
@@ -597,6 +629,9 @@ impl<'a> BytecodeEmitter<'a> {
                         _ => Opcode::Load(index as u32),
                     };
                     self.instructions.push(Instruction::new(opcode, span));
+                } else if let Some(index) = self.ensure_upvalue(&name) {
+                    self.instructions
+                        .push(Instruction::new(Opcode::LoadUpvalue(index), span));
                 } else if let Some(index) = self.instructions.resolve_global_index(&name) {
                     let opcode = match index {
                         0 => Opcode::LoadGlobal0,
@@ -687,13 +722,20 @@ impl<'a> BytecodeEmitter<'a> {
                 }
             }
             NodeKind::Reassign(name, node, op) => {
-                // Check locals first, then globals
-                let (index, is_global) = if let Some(index) =
+                enum Target {
+                    Local(u32),
+                    Upvalue(u32),
+                    Global(u32),
+                }
+
+                let target = if let Some(index) =
                     self.instructions.resolve_local_index(name.value())
                 {
-                    (index as u32, false)
+                    Target::Local(index as u32)
+                } else if let Some(index) = self.ensure_upvalue(name.value()) {
+                    Target::Upvalue(index)
                 } else if let Some(index) = self.instructions.resolve_global_index(name.value()) {
-                    (index as u32, true)
+                    Target::Global(index as u32)
                 } else {
                     return Err(WalrusError::UndefinedVariable {
                         name: name.value().to_string(),
@@ -702,7 +744,7 @@ impl<'a> BytecodeEmitter<'a> {
                 };
 
                 // Optimization: use specialized increment/decrement opcodes for local variables
-                if !is_global {
+                if let Target::Local(index) = target {
                     match optimize::analyze_reassign_for_increment(name.value(), &node, op) {
                         optimize::ReassignOptimization::Increment => {
                             self.instructions
@@ -726,13 +768,12 @@ impl<'a> BytecodeEmitter<'a> {
                     | Opcode::Divide
                     | Opcode::Modulo => {
                         // Load current value
-                        if is_global {
-                            self.instructions
-                                .push(Instruction::new(Opcode::LoadGlobal(index), span));
-                        } else {
-                            self.instructions
-                                .push(Instruction::new(Opcode::Load(index), span));
-                        }
+                        let opcode = match target {
+                            Target::Local(index) => Opcode::Load(index),
+                            Target::Upvalue(index) => Opcode::LoadUpvalue(index),
+                            Target::Global(index) => Opcode::LoadGlobal(index),
+                        };
+                        self.instructions.push(Instruction::new(opcode, span));
                         // Emit the right-hand side
                         self.emit(*node)?;
                         // Perform the operation
@@ -745,13 +786,12 @@ impl<'a> BytecodeEmitter<'a> {
                 }
 
                 // Store the result back
-                if is_global {
-                    self.instructions
-                        .push(Instruction::new(Opcode::ReassignGlobal(index), span));
-                } else {
-                    self.instructions
-                        .push(Instruction::new(Opcode::Reassign(index), span));
-                }
+                let opcode = match target {
+                    Target::Local(index) => Opcode::Reassign(index),
+                    Target::Upvalue(index) => Opcode::StoreUpvalue(index),
+                    Target::Global(index) => Opcode::ReassignGlobal(index),
+                };
+                self.instructions.push(Instruction::new(opcode, span));
             }
             NodeKind::Statements(nodes) => {
                 // Two-pass compilation for forward declarations at global scope:
@@ -895,7 +935,7 @@ impl<'a> BytecodeEmitter<'a> {
                     match member.into_kind() {
                         NodeKind::StructFunctionDefinition(method_name, args, body) => {
                             // Create a child emitter for the method with struct context
-                            let mut emitter = self.new_child();
+                            let mut emitter = self.new_child(false);
                             emitter.current_struct = Some(name.clone());
                             emitter.current_struct_methods = Some(method_names.clone());
                             let arg_len = args.len();
@@ -1195,7 +1235,7 @@ impl<'a> BytecodeEmitter<'a> {
             self.instructions.push_local(name.clone())
         };
 
-        let mut emitter = self.new_child();
+        let mut emitter = self.new_child(true);
         let arg_len = args.len();
 
         for arg in args {
@@ -1206,14 +1246,15 @@ impl<'a> BytecodeEmitter<'a> {
         emitter.emit_void(span);
         emitter.emit_return(span);
 
+        let captures = emitter.captures.clone();
         let func_instructions = emitter.instruction_set();
         self.instructions
             .register_function(name.clone(), 0, arg_len);
 
         let vm_function = if is_async {
-            VmFunction::new_async(name.clone(), arg_len, func_instructions)
+            VmFunction::new_async(name.clone(), arg_len, func_instructions).with_captures(captures)
         } else {
-            VmFunction::new(name.clone(), arg_len, func_instructions)
+            VmFunction::new(name.clone(), arg_len, func_instructions).with_captures(captures)
         };
         let func = self
             .instructions
@@ -1221,12 +1262,8 @@ impl<'a> BytecodeEmitter<'a> {
             .push(HeapValue::Function(WalrusFunction::Vm(vm_function)));
 
         let index = self.instructions.push_constant(func);
-        let opcode = match index {
-            0 => Opcode::LoadConst0,
-            1 => Opcode::LoadConst1,
-            _ => Opcode::LoadConst(index),
-        };
-        self.instructions.push(Instruction::new(opcode, span));
+        self.instructions
+            .push(Instruction::new(Opcode::Closure(index), span));
 
         if is_global {
             self.instructions
@@ -1246,7 +1283,7 @@ impl<'a> BytecodeEmitter<'a> {
         span: Span,
         is_async: bool,
     ) -> WalrusResult<()> {
-        let mut emitter = self.new_child();
+        let mut emitter = self.new_child(true);
         let arg_len = args.len();
 
         for arg in args {
@@ -1258,10 +1295,11 @@ impl<'a> BytecodeEmitter<'a> {
         emitter.emit_return(span);
 
         let name = format!("[{:p}]", &emitter.instructions);
+        let captures = emitter.captures.clone();
         let vm_function = if is_async {
-            VmFunction::new_async(name, arg_len, emitter.instruction_set())
+            VmFunction::new_async(name, arg_len, emitter.instruction_set()).with_captures(captures)
         } else {
-            VmFunction::new(name, arg_len, emitter.instruction_set())
+            VmFunction::new(name, arg_len, emitter.instruction_set()).with_captures(captures)
         };
         let func = self
             .instructions
@@ -1269,12 +1307,8 @@ impl<'a> BytecodeEmitter<'a> {
             .push(HeapValue::Function(WalrusFunction::Vm(vm_function)));
 
         let index = self.instructions.push_constant(func);
-        let opcode = match index {
-            0 => Opcode::LoadConst0,
-            1 => Opcode::LoadConst1,
-            _ => Opcode::LoadConst(index),
-        };
-        self.instructions.push(Instruction::new(opcode, span));
+        self.instructions
+            .push(Instruction::new(Opcode::Closure(index), span));
 
         Ok(())
     }

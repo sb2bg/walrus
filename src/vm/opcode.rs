@@ -6,12 +6,15 @@ use crate::span::Span;
 pub enum Opcode {
     // Memory-optimized: u32 instead of usize reduces enum size from 16 to 12 bytes
     LoadConst(u32),
+    Closure(u32),
     Load(u32),
+    LoadUpvalue(u32),
     LoadGlobal(u32),
     List(u32),
     Tuple(u32),
     Dict(u32),
     Reassign(u32),
+    StoreUpvalue(u32),
     ReassignGlobal(u32),
     JumpIfFalse(u32),
     Jump(u32),
