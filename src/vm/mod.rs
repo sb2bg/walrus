@@ -196,7 +196,7 @@ impl<'a> VM<'a> {
     /// Run the VM and add stack trace information to any errors
     pub fn run(&mut self) -> WalrusResult<Value> {
         loop {
-            match self.run_inner() {
+            match self.run_until_signal() {
                 Ok(RunSignal::Returned(value)) => return Ok(value),
                 Ok(RunSignal::Suspended(waiting_on)) => {
                     self.suspended_main = Some(SuspendedExecution {
@@ -229,6 +229,21 @@ impl<'a> VM<'a> {
                         })
                     };
                 }
+            }
+        }
+    }
+
+    /// Execute until the current context returns or suspends, translating runtime
+    /// failures into catchable string values when a lexical handler is active.
+    fn run_until_signal(&mut self) -> WalrusResult<RunSignal> {
+        loop {
+            match self.run_inner() {
+                Err(err) if !self.exception_handlers.is_empty() => {
+                    let message = err.to_string();
+                    let value = self.get_heap_mut().push(HeapValue::String(&message));
+                    self.throw_value(value, self.current_span)?;
+                }
+                outcome => return outcome,
             }
         }
     }

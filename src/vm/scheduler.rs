@@ -896,7 +896,7 @@ impl<'a> VM<'a> {
                 };
 
                 self.restore_context(context);
-                let outcome = self.run_inner();
+                let outcome = self.run_until_signal();
                 let task_context = self.take_context();
                 self.restore_context(caller_context);
 
