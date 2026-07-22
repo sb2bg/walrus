@@ -95,7 +95,7 @@ impl<'a> BytecodeEmitter<'a> {
                 // Two-pass compilation for forward declarations:
                 // Pass 1: Pre-register all top-level function and struct names
                 for node in &nodes {
-                    self.pre_register_declarations(node);
+                    self.pre_register_declarations(node)?;
                 }
                 // Pass 2: Compile everything normally
                 for node in nodes {
@@ -695,24 +695,24 @@ impl<'a> BytecodeEmitter<'a> {
             NodeKind::Assign(name, node) => {
                 let is_global = self.depth == 0;
 
-                if !is_global {
-                    // Check for redefinition only in local scopes
+                if is_global {
+                    if self.instructions.resolve_global_index(&name).is_some() {
+                        return Err(self.redefined_variable(name, span));
+                    }
+                } else {
                     if let Some(depth) = self.instructions.resolve_depth(&name)
                         && depth >= self.instructions.local_depth()
                     {
-                        return Err(WalrusError::RedefinedLocal {
-                            name,
-                            context: self.source_ref.error_context(span),
-                        });
+                        return Err(self.redefined_variable(name, span));
                     }
                 }
 
                 self.emit(*node)?;
 
                 if is_global {
-                    self.define_global_variable(name, span);
+                    self.define_global_variable(name, span)?;
                 } else {
-                    self.define_variable(name, span);
+                    self.define_variable(name, span)?;
                 }
             }
             NodeKind::Reassign(name, node, op) => {
@@ -787,7 +787,7 @@ impl<'a> BytecodeEmitter<'a> {
                 if self.depth == 0 {
                     // Pass 1: Pre-register all top-level function and struct names
                     for node in &nodes {
-                        self.pre_register_declarations(node);
+                        self.pre_register_declarations(node)?;
                     }
 
                     // Pass 2a: Compile function and struct definitions first (hoisting)
@@ -980,7 +980,7 @@ impl<'a> BytecodeEmitter<'a> {
                     self.instructions
                         .push(Instruction::new(Opcode::StoreGlobal(struct_index), span));
                 } else {
-                    self.define_variable(name, span);
+                    self.define_variable(name, span)?;
                 }
             }
             NodeKind::StructFunctionDefinition(name, _, _) => {
@@ -1054,7 +1054,7 @@ impl<'a> BytecodeEmitter<'a> {
 
                 // Catch variable is scoped to the catch body.
                 self.inc_depth();
-                self.define_variable(catch_var, span);
+                self.define_variable(catch_var, span)?;
                 self.emit(*catch_block)?;
                 self.dec_depth(span);
 
@@ -1086,9 +1086,9 @@ impl<'a> BytecodeEmitter<'a> {
                 let var_name = alias.unwrap_or_else(|| default_import_alias(&module_name));
 
                 if self.depth == 0 {
-                    self.define_global_variable(var_name, span);
+                    self.define_global_variable(var_name, span)?;
                 } else {
-                    self.define_variable(var_name, span);
+                    self.define_variable(var_name, span)?;
                 }
             }
             NodeKind::PackageImport(package_name, alias) => {
@@ -1110,9 +1110,9 @@ impl<'a> BytecodeEmitter<'a> {
 
                 let var_name = alias.unwrap_or(package_name);
                 if self.depth == 0 {
-                    self.define_global_variable(var_name, span);
+                    self.define_global_variable(var_name, span)?;
                 } else {
-                    self.define_variable(var_name, span);
+                    self.define_variable(var_name, span)?;
                 }
             }
             _ => unimplemented!("{}", kind),
@@ -1123,13 +1123,16 @@ impl<'a> BytecodeEmitter<'a> {
 
     /// Pre-register top-level declarations (functions, structs) for forward references.
     /// This is called in Pass 1 before the main compilation Pass 2.
-    fn pre_register_declarations(&mut self, node: &Node) {
+    fn pre_register_declarations(&mut self, node: &Node) -> WalrusResult<()> {
         match node.kind() {
             NodeKind::FunctionDefinition(name, _, _)
             | NodeKind::AsyncFunctionDefinition(name, _, _)
             | NodeKind::StructDefinition(name, _)
                 if self.depth == 0 =>
             {
+                if self.instructions.resolve_global_index(name).is_some() {
+                    return Err(self.redefined_variable(name.clone(), *node.span()));
+                }
                 // Functions and structs are global declarations. Async functions
                 // reserve their names before async code generation lands.
                 self.instructions.push_global(name.clone());
@@ -1138,6 +1141,8 @@ impl<'a> BytecodeEmitter<'a> {
                 // Other node types don't need pre-registration
             }
         }
+
+        Ok(())
     }
 
     fn inc_depth(&mut self) {
@@ -1153,18 +1158,37 @@ impl<'a> BytecodeEmitter<'a> {
         }
     }
 
-    fn define_variable(&mut self, name: String, span: Span) {
+    fn define_variable(&mut self, name: String, span: Span) -> WalrusResult<()> {
+        if let Some(depth) = self.instructions.resolve_depth(&name)
+            && depth >= self.instructions.local_depth()
+        {
+            return Err(self.redefined_variable(name, span));
+        }
+
         self.instructions.push_local(name);
 
         self.instructions
             .push(Instruction::new(Opcode::Store, span));
+        Ok(())
     }
 
-    fn define_global_variable(&mut self, name: String, span: Span) {
+    fn define_global_variable(&mut self, name: String, span: Span) -> WalrusResult<()> {
+        if self.instructions.resolve_global_index(&name).is_some() {
+            return Err(self.redefined_variable(name, span));
+        }
+
         let index = self.instructions.push_global(name);
 
         self.instructions
             .push(Instruction::new(Opcode::StoreGlobal(index), span));
+        Ok(())
+    }
+
+    fn redefined_variable(&self, name: String, span: Span) -> WalrusError {
+        WalrusError::RedefinedVariable {
+            name,
+            context: self.source_ref.error_context(span),
+        }
     }
 
     fn define_parameter(&mut self, name: String) {
@@ -1192,6 +1216,11 @@ impl<'a> BytecodeEmitter<'a> {
                 self.instructions.push_global(name.clone())
             }
         } else {
+            if let Some(depth) = self.instructions.resolve_depth(&name)
+                && depth >= self.instructions.local_depth()
+            {
+                return Err(self.redefined_variable(name, span));
+            }
             self.instructions.push_local(name.clone())
         };
 

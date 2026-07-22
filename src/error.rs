@@ -920,8 +920,8 @@ pub enum WalrusError {
     #[error("Invalid instruction '{op:?}'")]
     InvalidInstruction { op: Opcode, context: ErrorContext },
 
-    #[error("Cannot redefine local variable with name '{name}'")]
-    RedefinedLocal { name: String, context: ErrorContext },
+    #[error("Cannot redefine variable with name '{name}' in the same scope")]
+    RedefinedVariable { name: String, context: ErrorContext },
 
     #[error("Key '{key}' not found")]
     KeyNotFound { key: String, context: ErrorContext },
@@ -1236,7 +1236,7 @@ impl WalrusError {
             }
             WalrusError::StackUnderflow { .. } => "the VM stack did not contain enough values",
             WalrusError::InvalidInstruction { .. } => "invalid bytecode instruction",
-            WalrusError::RedefinedLocal { .. } => "local was already defined",
+            WalrusError::RedefinedVariable { .. } => "name was already defined in this scope",
             WalrusError::KeyNotFound { .. } => "key lookup failed here",
             WalrusError::InvalidRange {
                 start,
@@ -1353,7 +1353,7 @@ impl WalrusError {
             NoLength,
             StackUnderflow,
             InvalidInstruction,
-            RedefinedLocal,
+            RedefinedVariable,
             KeyNotFound,
             InvalidRange,
             MethodNotFound,
