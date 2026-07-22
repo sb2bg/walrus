@@ -11,6 +11,10 @@ struct Counter {
     fn get : self {
         return self.value;
     }
+
+    fn constant : {
+        return 42;
+    }
 }
 
 fn invoke : callback {
@@ -21,10 +25,12 @@ let first = Counter(10);
 let second = Counter(100);
 let increment_first = first.increment;
 let get_second = second.get;
+let constant = first.constant;
 
 println(increment_first());
 println(invoke(increment_first));
 println(get_second());
+println(constant());
 
 core.gc_threshold(10);
 let i = 0;

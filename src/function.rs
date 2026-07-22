@@ -66,7 +66,11 @@ impl VmFunction {
     }
 
     pub fn call_arity(&self) -> usize {
-        self.arity - usize::from(self.bound_receiver.is_some())
+        if self.bound_receiver.is_some() {
+            self.arity.saturating_sub(1)
+        } else {
+            self.arity
+        }
     }
 
     pub fn bind(mut self, receiver: Value) -> Self {
