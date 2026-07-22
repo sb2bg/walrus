@@ -1,0 +1,9 @@
+let max = 9223372036854775807;
+let min = max + 1;
+
+println(9223372036854775807 + 1);
+println(min);
+println(max * 2);
+println(-min);
+println(min / -1);
+println(min % -1);

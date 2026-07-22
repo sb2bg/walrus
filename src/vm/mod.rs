@@ -335,7 +335,7 @@ impl<'a> VM<'a> {
                     // SAFETY: compiler guarantees local indices are valid for this frame.
                     let local = unsafe { self.locals.get_unchecked_mut(idx) };
                     if let Value::Int(v) = *local {
-                        *local = Value::Int(v + 1);
+                        *local = Value::Int(v.wrapping_add(1));
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -350,7 +350,7 @@ impl<'a> VM<'a> {
                     // SAFETY: compiler guarantees local indices are valid for this frame.
                     let local = unsafe { self.locals.get_unchecked_mut(idx) };
                     if let Value::Int(v) = *local {
-                        *local = Value::Int(v - 1);
+                        *local = Value::Int(v.wrapping_sub(1));
                     } else {
                         return Err(WalrusError::TypeMismatch {
                             expected: "int".to_string(),
@@ -407,7 +407,8 @@ impl<'a> VM<'a> {
                             self.push(Value::Int(current));
                             // SAFETY: idx is valid (see above).
                             unsafe {
-                                *self.locals.get_unchecked_mut(idx) = Value::Int(current + 1);
+                                *self.locals.get_unchecked_mut(idx) =
+                                    Value::Int(current.wrapping_add(1));
                             }
                         } else {
                             self.ip = jump_target as usize;
@@ -1125,7 +1126,7 @@ impl<'a> VM<'a> {
                     let (b, b_span) = self.pop_unchecked_with_origin();
                     let (a, a_span) = self.pop_unchecked_with_origin();
                     if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a + b));
+                        self.push(Value::Int(a.wrapping_add(b)));
                     } else {
                         // Fallback for safety (shouldn't happen with correct compilation)
                         return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
@@ -1135,7 +1136,7 @@ impl<'a> VM<'a> {
                     let (b, b_span) = self.pop_unchecked_with_origin();
                     let (a, a_span) = self.pop_unchecked_with_origin();
                     if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a - b));
+                        self.push(Value::Int(a.wrapping_sub(b)));
                     } else {
                         return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
                     }
@@ -1164,7 +1165,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a + b));
+                            self.push(Value::Int(a.wrapping_add(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a + b)));
@@ -1219,7 +1220,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a - b));
+                            self.push(Value::Int(a.wrapping_sub(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a - b)));
@@ -1247,7 +1248,7 @@ impl<'a> VM<'a> {
 
                     match (a, b) {
                         (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a * b));
+                            self.push(Value::Int(a.wrapping_mul(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a * b)));
@@ -1302,7 +1303,7 @@ impl<'a> VM<'a> {
                                     context: self.source_ref.error_context(span),
                                 });
                             }
-                            self.push(Value::Int(a / b));
+                            self.push(Value::Int(a.wrapping_div(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a / b)));
@@ -1335,7 +1336,7 @@ impl<'a> VM<'a> {
                                 let result = (a as f64).powf(b as f64);
                                 self.push(Value::Float(FloatOrd(result)));
                             } else {
-                                self.push(Value::Int(a.pow(b as u32)));
+                                self.push(Value::Int(a.wrapping_pow(b as u32)));
                             }
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
@@ -1369,7 +1370,7 @@ impl<'a> VM<'a> {
                                     context: self.source_ref.error_context(span),
                                 });
                             }
-                            self.push(Value::Int(a % b));
+                            self.push(Value::Int(a.wrapping_rem(b)));
                         }
                         (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
                             self.push(Value::Float(FloatOrd(a % b)));
@@ -1396,7 +1397,7 @@ impl<'a> VM<'a> {
 
                     match a {
                         Value::Int(a) => {
-                            self.push(Value::Int(-a));
+                            self.push(Value::Int(a.wrapping_neg()));
                         }
                         Value::Float(FloatOrd(a)) => {
                             self.push(Value::Float(FloatOrd(-a)));

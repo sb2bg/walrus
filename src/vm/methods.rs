@@ -165,7 +165,7 @@ pub fn dispatch_string_method(
         "len" => {
             check_arity("len", 0, args.len(), span, source_ref)?;
             let s = heap.get_string(key)?;
-            Ok(Value::Int(s.len() as i64))
+            Ok(Value::Int(s.chars().count() as i64))
         }
         "upper" => {
             check_arity("upper", 0, args.len(), span, source_ref)?;
