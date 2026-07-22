@@ -28,6 +28,8 @@ pub struct VmFunction {
     pub captures: Vec<CaptureSource>,
     /// Runtime cells captured by this particular closure instance.
     pub upvalues: Vec<ListKey>,
+    /// Receiver captured when an instance method is extracted as a value.
+    pub bound_receiver: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +56,21 @@ impl VmFunction {
             module_binding: None,
             captures: Vec::new(),
             upvalues: Vec::new(),
+            bound_receiver: None,
         }
     }
 
     pub fn with_captures(mut self, captures: Vec<CaptureSource>) -> Self {
         self.captures = captures;
+        self
+    }
+
+    pub fn call_arity(&self) -> usize {
+        self.arity - usize::from(self.bound_receiver.is_some())
+    }
+
+    pub fn bind(mut self, receiver: Value) -> Self {
+        self.bound_receiver = Some(receiver);
         self
     }
 }

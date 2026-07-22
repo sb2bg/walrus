@@ -55,7 +55,7 @@ impl<'a> VM<'a> {
             Value::Function(function_key) => {
                 let function = self.get_heap().get_function(function_key)?;
                 let expected = match function {
-                    WalrusFunction::Vm(func) => func.arity,
+                    WalrusFunction::Vm(func) => func.call_arity(),
                     WalrusFunction::Native(func) => func.arity(),
                 };
                 if args.len() != expected {
@@ -860,13 +860,14 @@ impl<'a> VM<'a> {
         let function = self.get_heap().get_function(function)?.clone();
         match function {
             WalrusFunction::Vm(func) => {
-                if args.len() != func.arity {
+                let expected = func.call_arity();
+                if args.len() != expected {
                     self.restore_context(caller_context);
                     return self.fail_task_with_error(
                         task_key,
                         WalrusError::InvalidArgCount {
                             name: func.name.clone(),
-                            expected: func.arity,
+                            expected,
                             got: args.len(),
                             context: self.source_ref.error_context(span),
                         },
@@ -876,10 +877,15 @@ impl<'a> VM<'a> {
                 let context = if let Some(suspended) = suspended_task {
                     suspended.context
                 } else {
+                    let mut locals = Vec::with_capacity(args.len() + 1);
+                    if let Some(receiver) = func.bound_receiver {
+                        locals.push(receiver);
+                    }
+                    locals.extend(args);
                     ExecutionContext {
                         stack: Vec::new(),
                         stack_origins: Vec::new(),
-                        locals: args,
+                        locals,
                         call_stack: vec![CallFrame {
                             return_ip: 0,
                             frame_pointer: 0,
@@ -963,10 +969,11 @@ impl<'a> VM<'a> {
                 Ok(Some(result))
             }
             WalrusFunction::Vm(func) => {
-                if args.len() != func.arity {
+                let expected = func.call_arity();
+                if args.len() != expected {
                     return Err(WalrusError::InvalidArgCount {
                         name: func.name.clone(),
-                        expected: func.arity,
+                        expected,
                         got: args.len(),
                         context: self.source_ref.error_context(span),
                     });
@@ -991,6 +998,9 @@ impl<'a> VM<'a> {
                 };
 
                 self.call_stack.push(new_frame);
+                if let Some(receiver) = func.bound_receiver {
+                    self.locals.push(receiver);
+                }
                 self.locals.extend(args);
                 self.ip = 0;
                 Ok(None)

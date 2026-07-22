@@ -102,6 +102,9 @@ impl ValueHolder {
                 for cell in vm_fn.upvalues {
                     self.mark(Value::Cell(cell));
                 }
+                if let Some(receiver) = vm_fn.bound_receiver {
+                    self.mark(receiver);
+                }
             }
             WalrusFunction::Native(_) => {}
         }

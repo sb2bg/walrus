@@ -802,10 +802,11 @@ impl<'a> VM<'a> {
 
                             match func {
                                 WalrusFunction::Vm(func) => {
-                                    if arg_count != func.arity {
+                                    let expected = func.call_arity();
+                                    if arg_count != expected {
                                         return Err(WalrusError::InvalidArgCount {
                                             name: func.name.clone(),
-                                            expected: func.arity,
+                                            expected,
                                             got: arg_count,
                                             context: self.source_ref.error_context(span),
                                         });
@@ -817,6 +818,7 @@ impl<'a> VM<'a> {
                                         self.push(task);
                                         continue;
                                     }
+                                    let bound_receiver = func.bound_receiver;
 
                                     // Create a new call frame instead of a child VM
                                     let new_frame = CallFrame {
@@ -837,6 +839,9 @@ impl<'a> VM<'a> {
                                     // Move arguments directly from operand stack to locals.
                                     let args_start = self.stack.len() - arg_count;
                                     self.stack_origins.drain(args_start..);
+                                    if let Some(receiver) = bound_receiver {
+                                        self.locals.push(receiver);
+                                    }
                                     self.locals.extend(self.stack.drain(args_start..));
 
                                     // Start execution at the beginning of the new function
@@ -978,10 +983,11 @@ impl<'a> VM<'a> {
                                     self.push(result);
                                 }
                                 WalrusFunction::Vm(func) => {
-                                    if arg_count != func.arity {
+                                    let expected = func.call_arity();
+                                    if arg_count != expected {
                                         return Err(WalrusError::InvalidArgCount {
                                             name: func.name.clone(),
-                                            expected: func.arity,
+                                            expected,
                                             got: arg_count,
                                             context: self.source_ref.error_context(span),
                                         });
@@ -1016,6 +1022,7 @@ impl<'a> VM<'a> {
                                     let new_name = String::new();
                                     let new_module_binding = func.module_binding.clone();
                                     let new_upvalues = func.upvalues.clone();
+                                    let bound_receiver = func.bound_receiver;
                                     let frame_index = self.current_frame_index();
                                     self.clear_exception_handlers_from_frame(frame_index);
 
@@ -1028,6 +1035,9 @@ impl<'a> VM<'a> {
                                     // Move the new arguments from operand stack to locals.
                                     let args_start = self.stack.len() - arg_count;
                                     self.stack_origins.drain(args_start..);
+                                    if let Some(receiver) = bound_receiver {
+                                        self.locals.push(receiver);
+                                    }
                                     self.locals.extend(self.stack.drain(args_start..));
 
                                     // Update the current frame in place (reuse it)
@@ -2129,6 +2139,12 @@ impl<'a> VM<'a> {
                             match resolved {
                                 ResolvedInstanceMember::Field(value) => self.push(value),
                                 ResolvedInstanceMember::Method(method) => {
+                                    let method = match method {
+                                        WalrusFunction::Vm(function) => WalrusFunction::Vm(
+                                            function.bind(Value::StructInst(struct_inst_key)),
+                                        ),
+                                        native => native,
+                                    };
                                     let func_value =
                                         self.get_heap_mut().push(HeapValue::Function(method));
                                     self.push(func_value);
