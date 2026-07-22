@@ -851,9 +851,6 @@ pub enum WalrusError {
         context: ErrorContext,
     },
 
-    #[error("Cannot free memory not in the heap")]
-    FailedFree { context: ErrorContext },
-
     #[error("Cannot call non-function '{value}'")]
     NotCallable {
         value: String,
@@ -1162,7 +1159,6 @@ impl WalrusError {
             WalrusError::InvalidEscapeSequence { .. } => "invalid escape sequence",
             WalrusError::InvalidUnicodeEscapeSequence { .. } => "invalid unicode escape",
             WalrusError::FStringParseError { .. } => "invalid expression inside f-string",
-            WalrusError::FailedFree { .. } => "value is not heap allocated",
             WalrusError::NotCallable { value, .. } => {
                 return vec![DiagnosticLabel {
                     span: context.span(),
@@ -1348,7 +1344,6 @@ impl WalrusError {
             InvalidEscapeSequence,
             InvalidUnicodeEscapeSequence,
             FStringParseError,
-            FailedFree,
             NotCallable,
             InvalidArgCount,
             IndexOutOfBounds,

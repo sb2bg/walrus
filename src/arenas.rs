@@ -126,28 +126,6 @@ impl ValueHolder {
         }
     }
 
-    pub fn free(&mut self, key: Value) -> bool {
-        match key {
-            Value::Dict(key) => self.dicts.remove(key).is_some(),
-            Value::Module(key) => self.dicts.remove(key).is_some(),
-            Value::List(key) | Value::Cell(key) => self.lists.remove(key).is_some(),
-            Value::String(key) => {
-                // Also remove from intern table
-                if let Some(s) = self.strings.get(key) {
-                    self.string_intern.remove(s);
-                }
-                self.strings.remove(key).is_some()
-            }
-            Value::Function(key) => self.functions.remove(key).is_some(),
-            Value::Tuple(key) => self.tuples.remove(key).is_some(),
-            Value::Iter(key) => self.iterators.remove(key).is_some(),
-            Value::Task(key) => self.tasks.remove(key).is_some(),
-            Value::StructDef(key) => self.struct_defs.remove(key).is_some(),
-            Value::StructInst(key) => self.struct_instances.remove(key).is_some(),
-            _ => false,
-        }
-    }
-
     // todo: split this into multiple functions for each type
     pub fn push(&mut self, value: HeapValue) -> Value {
         // Estimate allocation size and track for GC
