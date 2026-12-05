@@ -1,8 +1,15 @@
-use std::fmt::Write as _;
+//! Runs every fixture under `tests/fixtures` as its own test, so failures
+//! are reported per program and a subset can be run by name filter, e.g.
+//! `cargo test --test language_suite -- pass/async`.
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use libtest_mimic::{Arguments, Failed, Trial};
 
 #[derive(Debug)]
 enum Expectation {
@@ -45,29 +52,34 @@ impl RunMode {
     }
 }
 
-#[test]
-fn language_suite() {
-    let mut failures = Vec::new();
+fn main() {
+    let args = Arguments::from_args();
 
+    let mut trials: Vec<Trial> = Vec::new();
     for case in discover_cases() {
-        if let Err(message) = run_case(&case) {
-            failures.push(message);
-        }
-    }
+        let case = Arc::new(case);
 
-    if !failures.is_empty() {
-        let mut message = format!("{} fixture(s) failed:\n", failures.len());
-
-        for (index, failure) in failures.iter().enumerate() {
-            let _ = writeln!(&mut message, "\n{}. {}", index + 1, failure);
+        #[cfg(feature = "jit")]
+        if matches!(case.expectation, Expectation::Stdout(_)) && supports_jit_differential(&case) {
+            let jit_case = Arc::clone(&case);
+            trials.push(Trial::test(RunMode::Jit.failure_name(&case), move || {
+                check_case_output(&jit_case, RunMode::Jit).map_err(Failed::from)
+            }));
         }
 
-        panic!("{message}");
+        trials.push(Trial::test(case.name.clone(), move || {
+            check_case_output(&case, RunMode::Vm).map_err(Failed::from)
+        }));
     }
+    trials.push(Trial::test(
+        "diagnostics/invalid_operation_reports_operand_labels",
+        invalid_operation_reports_operand_labels,
+    ));
+
+    libtest_mimic::run(&args, trials).exit();
 }
 
-#[test]
-fn invalid_operation_reports_operand_labels() {
+fn invalid_operation_reports_operand_labels() -> Result<(), Failed> {
     let program = fixtures_root().join("fail/basics/invalid_operation_type_mismatch.walrus");
     let output = Command::new(env!("CARGO_BIN_EXE_walrus"))
         .current_dir(repo_root())
@@ -88,6 +100,7 @@ fn invalid_operation_reports_operand_labels() {
     assert!(stderr.contains("Invalid operation '+' on operands 'int' and 'string'"));
     assert!(stderr.contains("left operand is int"));
     assert!(stderr.contains("right operand is string"));
+    Ok(())
 }
 
 fn discover_cases() -> Vec<Case> {
@@ -261,27 +274,6 @@ fn read_stdin(program: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn run_case(case: &Case) -> Result<(), String> {
-    let mut failures = Vec::new();
-
-    if let Err(message) = check_case_output(case, RunMode::Vm) {
-        failures.push(message);
-    }
-
-    #[cfg(feature = "jit")]
-    if matches!(case.expectation, Expectation::Stdout(_)) && supports_jit_differential(case) {
-        if let Err(message) = check_case_output(case, RunMode::Jit) {
-            failures.push(message);
-        }
-    }
-
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("\n\n"))
-    }
-}
-
 #[cfg(feature = "jit")]
 fn supports_jit_differential(case: &Case) -> bool {
     // This fixture intentionally observes interpreter CLI arguments, so adding
@@ -360,11 +352,37 @@ fn check_case_output(case: &Case, mode: RunMode) -> Result<(), String> {
     Ok(())
 }
 
+/// A fresh, empty directory for one run. Fixtures that write files read its
+/// path from `WALRUS_TEST_TMP`, so runs in parallel never share files.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "walrus-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("failed to create '{}': {err}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run_program(case: &Case, mode: RunMode) -> Result<Output, String> {
+    let scratch = ScratchDir::new()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_walrus"));
     command.current_dir(repo_root());
     command.args(mode.args());
     command.arg(&case.program);
+    command.env("WALRUS_TEST_TMP", &scratch.0);
 
     for (key, value) in &case.env_vars {
         command.env(key, value);

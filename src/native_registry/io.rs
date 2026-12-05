@@ -109,7 +109,7 @@ fn native_file_close(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
 
 fn native_file_exists(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let path = vm.value_to_string(args[0], span)?;
-    Ok(Value::Bool(crate::stdlib::file_exists(&path)))
+    Ok(Value::bool(crate::stdlib::file_exists(&path)))
 }
 
 fn native_read_file(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {

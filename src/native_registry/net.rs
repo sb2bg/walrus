@@ -195,9 +195,9 @@ fn timeout_arg(vm: &VM<'_>, value: Value, span: Span, name: &str) -> WalrusResul
     }
     let timeout = vm.value_to_int(value, span)?;
     if timeout < 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("{name} must be >= 0 or void"),
-        });
+        }));
     }
     Ok(Some(timeout as u64))
 }
@@ -227,13 +227,13 @@ fn native_net_tcp_set_write_timeout(
 fn native_net_tcp_set_nodelay(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let stream = vm.value_to_int(args[0], span)?;
     let enabled = match args[1] {
-        Value::Bool(enabled) => enabled,
+        Value::Bool(enabled) => enabled.get(),
         other => {
-            return Err(WalrusError::TypeMismatch {
+            return Err(Box::new(WalrusError::TypeMismatch {
                 expected: "bool".to_string(),
                 found: other.get_type().to_string(),
                 context: vm.source_ref().error_context(span),
-            });
+            }));
         }
     };
     crate::stdlib::tcp_set_nodelay(stream, enabled, span)?;
@@ -251,9 +251,9 @@ fn native_net_tcp_read(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusRes
     let stream_handle = vm.value_to_int(args[0], span)?;
     let max_bytes = vm.value_to_int(args[1], span)?;
     if max_bytes <= 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("net.tcp_read: max_bytes must be > 0, got {max_bytes}"),
-        });
+        }));
     }
     let stream = crate::stdlib::shared_tcp_stream(stream_handle).ok_or_else(|| {
         WalrusError::GenericError {

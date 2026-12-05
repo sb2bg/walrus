@@ -1,0 +1,19 @@
+// Unbounded recursion raises a catchable error instead of overflowing the
+// native stack, and the VM keeps working afterwards.
+fn recurse : n {
+    return 1 + recurse(n + 1);
+}
+
+try {
+    recurse(0);
+} catch err {
+    println(err);
+};
+
+fn countdown : n {
+    if n == 0 {
+        return 0;
+    }
+    return countdown(n - 1);
+}
+println(countdown(50000));

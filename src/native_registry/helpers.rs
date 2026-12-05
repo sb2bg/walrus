@@ -1,4 +1,3 @@
-use float_ord::FloatOrd;
 use rustc_hash::FxHashMap;
 
 use crate::WalrusResult;
@@ -12,11 +11,11 @@ pub(crate) fn value_sequence(vm: &VM<'_>, value: Value, span: Span) -> WalrusRes
     match value {
         Value::List(key) => Ok(vm.get_heap().get_list(key)?.to_vec()),
         Value::Tuple(key) => Ok(vm.get_heap().get_tuple(key)?.to_vec()),
-        other => Err(WalrusError::TypeMismatch {
+        other => Err(Box::new(WalrusError::TypeMismatch {
             expected: "list or tuple".to_string(),
             found: other.get_type().to_string(),
             context: vm.source_ref().error_context(span),
-        }),
+        })),
     }
 }
 
@@ -39,9 +38,9 @@ pub(crate) fn non_negative_millis(
 ) -> WalrusResult<u64> {
     let ms = vm.value_to_int(value, span)?;
     if ms < 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("{name} must be >= 0"),
-        });
+        }));
     }
     Ok(ms as u64)
 }
@@ -53,11 +52,11 @@ pub(crate) fn task_key_from_value(
 ) -> WalrusResult<crate::arenas::TaskKey> {
     match value {
         Value::Task(task_key) => Ok(task_key),
-        other => Err(WalrusError::TypeMismatch {
+        other => Err(Box::new(WalrusError::TypeMismatch {
             expected: "task".to_string(),
             found: other.get_type().to_string(),
             context: vm.source_ref().error_context(span),
-        }),
+        })),
     }
 }
 
@@ -80,17 +79,17 @@ pub(crate) fn type_mismatch_error(
     expected: &str,
     found: Value,
     span: Span,
-) -> WalrusError {
-    WalrusError::TypeMismatch {
+) -> Box<WalrusError> {
+    Box::new(WalrusError::TypeMismatch {
         expected: expected.to_string(),
         found: found.get_type().to_string(),
         context: vm.source_ref().error_context(span),
-    }
+    })
 }
 
 pub(crate) fn http_error_dict(vm: &mut VM<'_>, message: &str) -> Value {
     let mut dict = FxHashMap::default();
-    insert_key_value(vm, &mut dict, "ok", Value::Bool(false));
+    insert_key_value(vm, &mut dict, "ok", Value::bool(false));
     let message_value = heap_string(vm, message);
     insert_key_value(vm, &mut dict, "error", message_value);
     vm.get_heap_mut().push(HeapValue::Dict(dict))
@@ -100,12 +99,12 @@ pub(crate) fn value_to_serde_json(vm: &VM<'_>, value: Value) -> Result<serde_jso
     match value {
         Value::Int(n) => Ok(serde_json::Value::Number(n.into())),
         Value::Float(f) => {
-            let f = f.0;
+            let f = f.get();
             serde_json::Number::from_f64(f)
                 .map(serde_json::Value::Number)
                 .ok_or_else(|| "json.encode: cannot encode NaN or Infinity".to_string())
         }
-        Value::Bool(b) => Ok(serde_json::Value::Bool(b)),
+        Value::Bool(b) => Ok(serde_json::Value::Bool(b.get())),
         Value::Void => Ok(serde_json::Value::Null),
         Value::String(key) => {
             let s = vm.get_heap().get_string(key).map_err(|e| format!("{e}"))?;
@@ -161,12 +160,12 @@ pub(crate) fn value_to_serde_json(vm: &VM<'_>, value: Value) -> Result<serde_jso
 pub(crate) fn serde_json_to_value(vm: &mut VM<'_>, json: serde_json::Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Void,
-        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Bool(b) => Value::bool(b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Value::Int(i)
             } else {
-                Value::Float(FloatOrd(n.as_f64().unwrap_or(0.0)))
+                Value::float(n.as_f64().unwrap_or(0.0))
             }
         }
         serde_json::Value::String(s) => heap_string(vm, &s),

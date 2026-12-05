@@ -1,237 +1,208 @@
-//! Mark-and-Sweep Garbage Collector for Walrus
+//! Garbage collection policy and size accounting for the Walrus heap.
 //!
-//! This module implements a simple tracing garbage collector that:
-//! 1. Marks all values reachable from roots (stack, locals, globals)
-//! 2. Sweeps (frees) all unmarked heap objects
+//! The collector itself (mark and sweep) lives in [`crate::arenas`], next to
+//! the storage it walks. This module decides *when* to collect and keeps the
+//! statistics that `std/core` exposes.
 //!
-//! The GC can be triggered:
-//! - Automatically after a configurable number of allocations
-//! - Automatically when estimated memory exceeds a threshold
-//! - Manually via `std/core.gc()`
+//! Collections are triggered by allocation volume. After each collection the
+//! next trigger point is scaled to the amount of live data, so a program with a
+//! large live heap does not pay for a full trace every few allocations: the
+//! total tracing work stays proportional to the allocation volume.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustc_hash::FxHashSet;
-
-use crate::arenas::{
-    DictKey, FuncKey, IterKey, ListKey, StringKey, StructDefKey, StructInstKey, TaskKey, TupleKey,
-};
 use crate::value::Value;
 
-/// Default allocation count threshold before GC is triggered
+/// Minimum number of allocations between collections.
 pub const DEFAULT_ALLOCATION_THRESHOLD: usize = 1024;
 
-/// Default memory threshold (bytes) before GC is triggered (8 MB)
-pub const DEFAULT_MEMORY_THRESHOLD: usize = 8 * 1024 * 1024;
+/// Minimum estimated bytes allocated between collections (4 MiB).
+pub const DEFAULT_MEMORY_THRESHOLD: usize = 4 * 1024 * 1024;
 
-/// Global configurable threshold - can be changed via `std/core.gc_threshold()`
-static ALLOCATION_THRESHOLD: AtomicUsize = AtomicUsize::new(DEFAULT_ALLOCATION_THRESHOLD);
-static MEMORY_THRESHOLD: AtomicUsize = AtomicUsize::new(DEFAULT_MEMORY_THRESHOLD);
+/// How much the heap may grow, relative to the live data left after a
+/// collection, before the next collection is triggered.
+const HEAP_GROWTH_FACTOR: usize = 1;
 
-/// Get the current allocation threshold
-pub fn get_allocation_threshold() -> usize {
-    ALLOCATION_THRESHOLD.load(Ordering::Relaxed)
-}
+const VALUE_SIZE: usize = size_of::<Value>();
 
-/// Set the allocation threshold (returns the old value)
-pub fn set_allocation_threshold(threshold: usize) -> usize {
-    ALLOCATION_THRESHOLD.swap(threshold, Ordering::Relaxed)
-}
-
-/// Get the current memory threshold
-pub fn get_memory_threshold() -> usize {
-    MEMORY_THRESHOLD.load(Ordering::Relaxed)
-}
-
-/// Size of a Value on the stack (used for estimating container overhead)
-pub const VALUE_SIZE: usize = size_of::<Value>();
-
-/// Estimate memory used by a list (in bytes)
-pub fn estimate_list_size(_len: usize, capacity: usize) -> usize {
-    // Vec overhead + capacity * element size
+/// Estimated footprint of a list with the given capacity.
+pub fn estimate_list_size(capacity: usize) -> usize {
     size_of::<Vec<Value>>() + capacity * VALUE_SIZE
 }
 
-/// Estimate memory used by a tuple (in bytes)
+/// Estimated footprint of a tuple with the given length.
 pub fn estimate_tuple_size(len: usize) -> usize {
     size_of::<Vec<Value>>() + len * VALUE_SIZE
 }
 
-/// Estimate memory used by a dict entry
+/// Estimated footprint of a dictionary with the given number of entries.
 pub fn estimate_dict_size(len: usize) -> usize {
-    // HashMap has complex memory layout, rough estimate
-    // Each entry is roughly 2 Values (key + value) + bucket overhead
-    size_of::<rustc_hash::FxHashMap<Value, Value>>() + len * (2 * VALUE_SIZE + 16)
+    // Key, value and roughly one control word of bucket overhead per entry.
+    size_of::<rustc_hash::FxHashMap<Value, Value>>() + len * (2 * VALUE_SIZE + 8)
 }
 
-/// Estimate memory for a function (bytecode + metadata)
-pub fn estimate_function_size(bytecode_len: usize, constants_len: usize) -> usize {
-    // Rough estimate: struct overhead + bytecode + constants
-    64 + bytecode_len * 16 + constants_len * VALUE_SIZE
+/// Estimated footprint of a string with the given byte length.
+pub fn estimate_string_size(len: usize) -> usize {
+    len + 2 * size_of::<usize>()
 }
 
-/// Estimate memory for an async task.
-pub fn estimate_task_size(arg_count: usize) -> usize {
-    48 + arg_count * VALUE_SIZE
+/// Estimated footprint of a function object.
+pub fn estimate_function_size(capture_count: usize) -> usize {
+    128 + capture_count * size_of::<usize>()
 }
 
-/// Estimate memory for a struct instance
+/// Estimated footprint of an async task holding `value_count` values.
+pub fn estimate_task_size(value_count: usize) -> usize {
+    48 + value_count * VALUE_SIZE
+}
+
+/// Estimated footprint of a struct instance with `field_count` fields.
 pub fn estimate_struct_instance_size(field_count: usize) -> usize {
-    // Name string + hashmap of fields
-    32 + estimate_dict_size(field_count)
+    16 + estimate_dict_size(field_count)
 }
 
-/// Tracks which heap objects are marked as reachable
-#[derive(Debug, Default, Clone)]
-pub struct GcState {
-    /// Set of marked list keys
-    marked_lists: FxHashSet<ListKey>,
-    /// Set of marked tuple keys
-    marked_tuples: FxHashSet<TupleKey>,
-    /// Set of marked dict keys
-    marked_dicts: FxHashSet<DictKey>,
-    /// Set of marked function keys
-    marked_functions: FxHashSet<FuncKey>,
-    /// Set of marked iterator keys
-    marked_iters: FxHashSet<IterKey>,
-    /// Set of marked async task keys
-    marked_tasks: FxHashSet<TaskKey>,
-    /// Set of marked struct definition keys
-    marked_struct_defs: FxHashSet<StructDefKey>,
-    /// Set of marked struct instance keys
-    marked_struct_insts: FxHashSet<StructInstKey>,
-    /// Set of marked string keys
-    marked_strings: FxHashSet<StringKey>,
-    /// Number of allocations since last collection
-    allocation_count: usize,
-    /// Estimated bytes allocated since last collection
-    bytes_allocated: usize,
-    /// Total bytes freed by GC (lifetime)
+/// Estimated footprint of a struct definition with `method_count` methods.
+pub fn estimate_struct_def_size(method_count: usize) -> usize {
+    64 + method_count * 128
+}
+
+/// Estimated footprint of a range object.
+pub const RANGE_SIZE: usize = 32;
+
+/// Estimated footprint of an iterator object.
+pub const ITERATOR_SIZE: usize = 64;
+
+/// Allocation accounting and trigger policy for one heap.
+#[derive(Debug, Clone)]
+pub struct GcPolicy {
+    /// User-configurable lower bound for the allocation trigger.
+    min_allocations: usize,
+    /// Lower bound for the byte trigger.
+    min_bytes: usize,
+    /// Allocations since the last collection.
+    allocations: usize,
+    /// Estimated bytes allocated since the last collection.
+    bytes: usize,
+    /// Allocation count at which the next collection runs.
+    next_allocations: usize,
+    /// Estimated byte count at which the next collection runs.
+    next_bytes: usize,
+    /// Estimated bytes freed over the lifetime of the heap.
     total_bytes_freed: usize,
-    /// Total number of GC cycles run
+    /// Number of completed collections.
     total_collections: usize,
 }
 
-impl GcState {
-    pub fn new() -> Self {
-        Self::default()
+impl Default for GcPolicy {
+    fn default() -> Self {
+        Self {
+            min_allocations: DEFAULT_ALLOCATION_THRESHOLD,
+            min_bytes: DEFAULT_MEMORY_THRESHOLD,
+            allocations: 0,
+            bytes: 0,
+            next_allocations: DEFAULT_ALLOCATION_THRESHOLD,
+            next_bytes: DEFAULT_MEMORY_THRESHOLD,
+            total_bytes_freed: 0,
+            total_collections: 0,
+        }
     }
+}
 
-    /// Record an allocation with estimated byte size.
-    /// Returns true if GC should be triggered.
+impl GcPolicy {
+    /// Account for a new allocation of roughly `bytes` bytes.
     #[inline]
-    pub fn record_allocation(&mut self, bytes: usize) -> bool {
-        self.allocation_count += 1;
-        self.bytes_allocated += bytes;
-
-        self.allocation_count >= get_allocation_threshold()
-            || self.bytes_allocated >= get_memory_threshold()
+    pub fn record_allocation(&mut self, bytes: usize) {
+        self.allocations += 1;
+        self.bytes += bytes;
     }
 
-    /// Reset counters after GC, recording stats
-    pub fn finish_collection(&mut self, bytes_freed: usize) {
-        self.allocation_count = 0;
-        self.bytes_allocated = 0;
-        self.total_bytes_freed += bytes_freed;
+    /// Whether enough has been allocated since the last collection to run one.
+    #[inline]
+    pub fn should_collect(&self) -> bool {
+        self.allocations >= self.next_allocations || self.bytes >= self.next_bytes
+    }
+
+    /// Reset the counters after a collection and schedule the next one.
+    pub fn finish_collection(&mut self, live_objects: usize, live_bytes: usize, freed: usize) {
+        self.allocations = 0;
+        self.bytes = 0;
+        self.total_bytes_freed += freed;
         self.total_collections += 1;
+        self.next_allocations = self
+            .min_allocations
+            .max(live_objects.saturating_mul(HEAP_GROWTH_FACTOR));
+        self.next_bytes = self
+            .min_bytes
+            .max(live_bytes.saturating_mul(HEAP_GROWTH_FACTOR));
     }
 
-    /// Get current allocation count
+    /// Set the minimum allocation trigger, returning the previous value.
+    pub fn set_allocation_threshold(&mut self, threshold: usize) -> usize {
+        let previous = self.min_allocations;
+        self.min_allocations = threshold;
+        self.next_allocations = threshold;
+        previous
+    }
+
+    pub fn allocation_threshold(&self) -> usize {
+        self.min_allocations
+    }
+
+    pub fn memory_threshold(&self) -> usize {
+        self.min_bytes
+    }
+
     pub fn allocation_count(&self) -> usize {
-        self.allocation_count
+        self.allocations
     }
 
-    /// Get estimated bytes allocated since last collection
     pub fn bytes_allocated(&self) -> usize {
-        self.bytes_allocated
+        self.bytes
     }
 
-    /// Get total bytes freed over all collections
     pub fn total_bytes_freed(&self) -> usize {
         self.total_bytes_freed
     }
 
-    /// Get total number of collections run
     pub fn total_collections(&self) -> usize {
         self.total_collections
     }
+}
 
-    /// Clear all marks in preparation for a new GC cycle
-    pub fn clear_marks(&mut self) {
-        self.marked_lists.clear();
-        self.marked_tuples.clear();
-        self.marked_dicts.clear();
-        self.marked_functions.clear();
-        self.marked_iters.clear();
-        self.marked_tasks.clear();
-        self.marked_struct_defs.clear();
-        self.marked_struct_insts.clear();
-        self.marked_strings.clear();
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// Mark a value as reachable. Returns true if it was newly marked.
-    pub fn mark(&mut self, value: Value) -> bool {
-        match value {
-            Value::List(key) | Value::Cell(key) => self.marked_lists.insert(key),
-            Value::Tuple(key) => self.marked_tuples.insert(key),
-            Value::Dict(key) => self.marked_dicts.insert(key),
-            Value::Module(key) => self.marked_dicts.insert(key),
-            Value::Function(key) => self.marked_functions.insert(key),
-            Value::Iter(key) => self.marked_iters.insert(key),
-            Value::Task(key) => self.marked_tasks.insert(key),
-            Value::StructDef(key) => self.marked_struct_defs.insert(key),
-            Value::StructInst(key) => self.marked_struct_insts.insert(key),
-            Value::String(key) => self.marked_strings.insert(key),
-            // Primitives don't need marking (stored inline, not on heap)
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Range(_) | Value::Void => {
-                false
-            }
+    #[test]
+    fn trigger_scales_with_live_data() {
+        let mut policy = GcPolicy::default();
+        for _ in 0..DEFAULT_ALLOCATION_THRESHOLD - 1 {
+            policy.record_allocation(1);
         }
+        assert!(!policy.should_collect());
+        policy.record_allocation(1);
+        assert!(policy.should_collect());
+
+        policy.finish_collection(10_000, 1024, 0);
+        for _ in 0..DEFAULT_ALLOCATION_THRESHOLD {
+            policy.record_allocation(1);
+        }
+        assert!(
+            !policy.should_collect(),
+            "a large live heap should defer the next collection"
+        );
     }
 
-    /// Check if a list is marked
-    pub fn is_list_marked(&self, key: ListKey) -> bool {
-        self.marked_lists.contains(&key)
-    }
-
-    /// Check if a tuple is marked
-    pub fn is_tuple_marked(&self, key: TupleKey) -> bool {
-        self.marked_tuples.contains(&key)
-    }
-
-    /// Check if a dict is marked
-    pub fn is_dict_marked(&self, key: DictKey) -> bool {
-        self.marked_dicts.contains(&key)
-    }
-
-    /// Check if a function is marked
-    pub fn is_function_marked(&self, key: FuncKey) -> bool {
-        self.marked_functions.contains(&key)
-    }
-
-    /// Check if an iterator is marked
-    pub fn is_iter_marked(&self, key: IterKey) -> bool {
-        self.marked_iters.contains(&key)
-    }
-
-    /// Check if an async task is marked
-    pub fn is_task_marked(&self, key: TaskKey) -> bool {
-        self.marked_tasks.contains(&key)
-    }
-
-    /// Check if a struct definition is marked
-    pub fn is_struct_def_marked(&self, key: StructDefKey) -> bool {
-        self.marked_struct_defs.contains(&key)
-    }
-
-    /// Check if a struct instance is marked
-    pub fn is_struct_inst_marked(&self, key: StructInstKey) -> bool {
-        self.marked_struct_insts.contains(&key)
-    }
-
-    /// Check if a string is marked
-    pub fn is_string_marked(&self, key: StringKey) -> bool {
-        self.marked_strings.contains(&key)
+    #[test]
+    fn threshold_override_applies_immediately() {
+        let mut policy = GcPolicy::default();
+        assert_eq!(
+            policy.set_allocation_threshold(4),
+            DEFAULT_ALLOCATION_THRESHOLD
+        );
+        for _ in 0..4 {
+            policy.record_allocation(1);
+        }
+        assert!(policy.should_collect());
     }
 }

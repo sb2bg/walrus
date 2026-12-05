@@ -1,233 +1,269 @@
+//! Globals, module bindings and imports.
+
 use super::*;
+use crate::arenas::{DictKey, StringKey};
+use crate::function::{VmModuleBinding, WalrusFunction};
+use crate::structs::StructDefinition;
 
 impl<'a> VM<'a> {
-    pub fn new_with_module_binding(
-        source_ref: SourceRef<'a>,
-        is: InstructionSet,
-        module_key: DictKey,
-    ) -> WalrusResult<Self> {
-        let mut vm = Self::new(source_ref, is);
-        let binding = vm.build_module_binding(module_key)?;
-        vm.call_stack
-            .last_mut()
-            .expect("main frame should exist")
-            .module_binding = Some(binding);
-        Ok(vm)
+    /// Make this VM's top level read and write the globals of an existing
+    /// module (used by the REPL to keep state between inputs).
+    pub fn bind_main_to_module(&mut self, module_key: DictKey) -> WalrusResult<()> {
+        let binding = self.build_module_binding(module_key)?;
+        let main = &mut self
+            .call_stack
+            .first_mut()
+            .expect("a VM has a main frame")
+            .function;
+        Rc::make_mut(main).module_binding = Some(binding);
+        Ok(())
     }
 
-    #[inline(always)]
-    pub(super) fn current_module_binding(&self) -> Option<Rc<VmModuleBinding>> {
-        self.call_stack
-            .last()
-            .and_then(|frame| frame.module_binding.clone())
+    fn build_module_binding(&mut self, module_key: DictKey) -> WalrusResult<Rc<VmModuleBinding>> {
+        let global_keys: Vec<StringKey> = self
+            .global_names
+            .iter()
+            .map(|name| self.heap.intern(name))
+            .collect();
+        let module = self.heap.get_module(module_key)?;
+        let global_values: Vec<Value> = global_keys
+            .iter()
+            .map(|&key| {
+                module
+                    .get(&Value::String(key))
+                    .copied()
+                    .unwrap_or(Value::Void)
+            })
+            .collect();
+        Ok(self.new_binding(module_key, global_keys, global_values))
     }
 
-    pub(super) fn build_module_binding(
-        &mut self,
+    fn new_binding(
+        &self,
         module_key: DictKey,
-    ) -> WalrusResult<Rc<VmModuleBinding>> {
-        let global_names = self.global_names.clone();
-        let mut global_values = Vec::with_capacity(global_names.len());
-
-        for name in &global_names {
-            let key = Value::String(self.get_heap_mut().push_ident(name));
-            let value = self
-                .get_heap()
-                .get_module(module_key)?
-                .get(&key)
-                .copied()
-                .unwrap_or(Value::Void);
-            global_values.push(value);
-        }
-
-        Ok(Rc::new(VmModuleBinding {
+        global_keys: Vec<StringKey>,
+        global_values: Vec<Value>,
+    ) -> Rc<VmModuleBinding> {
+        Rc::new(VmModuleBinding {
             module_key,
-            global_names: Rc::new(global_names),
-            global_values: Rc::new(global_values),
+            global_keys: global_keys.into(),
+            global_values: global_values.into(),
             source_map: self.source_ref.source_map(),
             file_id: self.source_ref.file_id(),
             source: self.source_ref.source_handle(),
             filename: self.source_ref.filename_handle(),
-        }))
+        })
     }
 
-    pub(super) fn undefined_global_error(
-        &self,
-        index: usize,
-        span: Span,
-        binding: Option<&VmModuleBinding>,
-    ) -> WalrusError {
-        let name = binding
-            .and_then(|ctx| ctx.global_names.get(index))
-            .or_else(|| self.global_names.get(index))
-            .cloned()
-            .unwrap_or_else(|| format!("<global[{index}]>"));
+    // ------------------------------------------------------------------
+    // Globals
+    // ------------------------------------------------------------------
 
-        let context = if let Some(binding) = binding {
-            let span = if span.file_id().is_unknown() {
-                span.with_file_id(binding.file_id)
-            } else {
-                span
+    #[inline]
+    pub(super) fn load_global(&self, index: usize) -> WalrusResult<Value> {
+        let Some(binding) = &self.frame().function.module_binding else {
+            return match self.globals.get(index) {
+                Some(&value) => Ok(value),
+                None => Err(self.undefined_global(index)),
             };
-            crate::error::ErrorContext::from_source_map(span, binding.source_map.clone())
-        } else {
-            self.source_ref.error_context(span)
         };
 
-        WalrusError::UndefinedVariable { name, context }
-    }
-
-    pub(super) fn load_global_value(&mut self, index: usize, span: Span) -> WalrusResult<Value> {
-        if let Some(binding) = self.current_module_binding() {
-            let Some(name) = binding.global_names.get(index) else {
-                return Err(self.undefined_global_error(index, span, Some(binding.as_ref())));
-            };
-
-            let key = Value::String(self.get_heap_mut().push_ident(name));
-            let module = self.get_heap().get_module(binding.module_key)?;
-            if let Some(value) = module.get(&key).copied() {
-                return Ok(value);
-            }
-
-            Ok(binding
+        let Some(&name) = binding.global_keys.get(index) else {
+            return Err(self.undefined_global(index));
+        };
+        match self
+            .heap
+            .get_module(binding.module_key)?
+            .get(&Value::String(name))
+        {
+            Some(&value) => Ok(value),
+            // Not exported (for example the implicit `core` import): use the
+            // value the module had when it finished loading.
+            None => Ok(binding
                 .global_values
                 .get(index)
                 .copied()
-                .unwrap_or(Value::Void))
-        } else {
-            self.globals
-                .get(index)
-                .copied()
-                .ok_or_else(|| self.undefined_global_error(index, span, None))
+                .unwrap_or(Value::Void)),
         }
     }
 
-    pub(super) fn store_global_value(
-        &mut self,
-        index: usize,
-        value: Value,
-        span: Span,
-    ) -> WalrusResult<()> {
-        if let Some(binding) = self.current_module_binding() {
-            let Some(name) = binding.global_names.get(index) else {
-                return Err(self.undefined_global_error(index, span, Some(binding.as_ref())));
-            };
-
-            let key = Value::String(self.get_heap_mut().push_ident(name));
-            let value = self.bind_exported_value_to_module(value, &binding)?;
-            self.get_heap_mut()
-                .get_mut_module(binding.module_key)?
-                .insert(key, value);
-            Ok(())
-        } else {
+    pub(super) fn store_global(&mut self, index: usize, value: Value) -> WalrusResult<()> {
+        let Some(binding) = self.frame().function.module_binding.clone() else {
             if index >= self.globals.len() {
                 self.globals.resize(index + 1, Value::Void);
             }
             self.globals[index] = value;
-            Ok(())
-        }
+            return Ok(());
+        };
+
+        let Some(&name) = binding.global_keys.get(index) else {
+            return Err(self.undefined_global(index));
+        };
+        let value = self.bind_exported_value_to_module(value, &binding)?;
+        self.heap
+            .get_mut_module(binding.module_key)?
+            .insert(Value::String(name), value);
+        Ok(())
     }
 
-    pub(super) fn bind_exported_value_to_module(
+    #[cold]
+    fn undefined_global(&self, index: usize) -> Box<WalrusError> {
+        let binding = self.frame().function.module_binding.as_deref();
+        let name = binding
+            .and_then(|binding| binding.global_keys.get(index))
+            .and_then(|&key| self.heap.get_string(key).ok())
+            .or_else(|| self.global_names.get(index).map(String::as_str))
+            .map_or_else(|| format!("<global[{index}]>"), str::to_string);
+
+        let span = self.current_span();
+        let context = match binding {
+            Some(binding) => {
+                let span = if span.file_id().is_unknown() {
+                    span.with_file_id(binding.file_id)
+                } else {
+                    span
+                };
+                crate::error::ErrorContext::from_source_map(span, binding.source_map.clone())
+            }
+            None => self.source_ref.error_context(span),
+        };
+        Box::new(WalrusError::UndefinedVariable { name, context })
+    }
+
+    // ------------------------------------------------------------------
+    // Modules
+    // ------------------------------------------------------------------
+
+    /// Make functions and struct methods defined by a module resolve their
+    /// globals in that module after they are imported elsewhere.
+    fn bind_exported_value_to_module(
         &mut self,
         value: Value,
         binding: &Rc<VmModuleBinding>,
     ) -> WalrusResult<Value> {
-        match value {
-            Value::Function(func_key) => {
-                let function = self.get_heap().get_function(func_key)?.clone();
-                match function {
-                    WalrusFunction::Vm(mut vm_func) => {
-                        vm_func.module_binding = Some(binding.clone());
-                        Ok(self
-                            .get_heap_mut()
-                            .push(HeapValue::Function(WalrusFunction::Vm(vm_func))))
-                    }
-                    _ => Ok(value),
-                }
+        let rebind = |function: &WalrusFunction| match function {
+            WalrusFunction::Vm(function) => {
+                WalrusFunction::Vm(Rc::new(crate::function::VmFunction {
+                    module_binding: Some(Rc::clone(binding)),
+                    ..(**function).clone()
+                }))
             }
-            Value::StructDef(struct_key) => {
-                let original = self.get_heap().get_struct_def(struct_key)?.clone();
-                let mut rebound =
-                    crate::structs::StructDefinition::new(original.name().to_string());
+            native => native.clone(),
+        };
 
-                for (method_name, method_fn) in original.methods() {
-                    let bound_method = match method_fn.clone() {
-                        WalrusFunction::Vm(mut vm_func) => {
-                            vm_func.module_binding = Some(binding.clone());
-                            WalrusFunction::Vm(vm_func)
-                        }
-                        other => other,
-                    };
-                    rebound.add_method(method_name.clone(), bound_method);
+        match value {
+            Value::Function(key) => match self.heap.get_function(key)? {
+                function @ WalrusFunction::Vm(_) => {
+                    let bound = rebind(function);
+                    Ok(Value::Function(self.heap.alloc_function(bound)))
                 }
-
-                Ok(self.get_heap_mut().push(HeapValue::StructDef(rebound)))
+                WalrusFunction::Native(_) => Ok(value),
+            },
+            Value::StructDef(key) => {
+                let original = self.heap.get_struct_def(key)?;
+                let mut rebound = StructDefinition::new(original.shared_name());
+                for (name, method) in original.methods().iter() {
+                    rebound.add_method(name, rebind(method));
+                }
+                Ok(self.heap.push(HeapValue::StructDef(rebound)))
             }
             _ => Ok(value),
         }
     }
 
+    /// Package this VM's globals as a module value after its code has run.
     pub fn export_globals_as_module(&mut self) -> WalrusResult<Value> {
-        let global_names = self.global_names.clone();
-        let global_values = self.globals.clone();
-        let mut exports = FxHashMap::default();
+        let global_keys: Vec<StringKey> = self
+            .global_names
+            .iter()
+            .map(|name| self.heap.intern(name))
+            .collect();
 
-        for (index, name) in global_names.iter().enumerate() {
-            if name == "_" {
-                continue;
-            }
-
-            let value = match self.globals.get(index).copied() {
-                Some(value) => value,
-                None => continue,
-            };
-
-            let key = self.get_heap_mut().push(HeapValue::String(name));
-            exports.insert(key, value);
-        }
-
-        let module_key = match self.get_heap_mut().push(HeapValue::Module(exports)) {
-            Value::Module(key) => key,
-            _ => unreachable!("module export must allocate a module"),
+        let module = self.heap.push(HeapValue::Module(FxHashMap::default()));
+        let Value::Module(module_key) = module else {
+            unreachable!("module allocation returns a module");
         };
+        let binding = self.new_binding(module_key, global_keys.clone(), self.globals.clone());
 
-        let binding = Rc::new(VmModuleBinding {
-            module_key,
-            global_names: Rc::new(global_names),
-            global_values: Rc::new(global_values),
-            source_map: self.source_ref.source_map(),
-            file_id: self.source_ref.file_id(),
-            source: self.source_ref.source_handle(),
-            filename: self.source_ref.filename_handle(),
-        });
-
-        // Rebind exported values that contain VM functions so global accesses
-        // resolve against this module, not the importing VM's global vector.
-        let names = binding.global_names.clone();
-        for name in names.iter() {
-            if name == "_" {
+        for (index, &key) in global_keys.iter().enumerate() {
+            if self.global_names[index] == "_" {
                 continue;
             }
-
-            let entry_value = {
-                let key = Value::String(self.get_heap_mut().push_ident(name));
-                let module = self.get_heap().get_module(module_key)?;
-                module.get(&key).copied()
-            };
-
-            let Some(entry_value) = entry_value else {
-                continue;
-            };
-
-            let bound_value = self.bind_exported_value_to_module(entry_value, &binding)?;
-
-            let key = Value::String(self.get_heap_mut().push_ident(name));
-            self.get_heap_mut()
+            let value = self.globals.get(index).copied().unwrap_or(Value::Void);
+            let exported = self.bind_exported_value_to_module(value, &binding)?;
+            self.heap
                 .get_mut_module(module_key)?
-                .insert(key, bound_value);
+                .insert(Value::String(key), exported);
         }
 
-        Ok(Value::Module(module_key))
+        Ok(module)
+    }
+
+    /// Evaluate `import name`. Standard library modules are built from the
+    /// native registry; file modules run in a nested VM on this VM's heap.
+    /// Either way the result is cached, so a module runs once per program.
+    pub(super) fn import(&mut self, name: Value) -> WalrusResult<Value> {
+        let Value::String(name_key) = name else {
+            return Err(Box::new(WalrusError::TypeMismatch {
+                expected: "string".to_string(),
+                found: name.get_type().to_string(),
+                context: self.error_context(),
+            }));
+        };
+        let module_name = self.heap.get_string(name_key)?.to_string();
+
+        if let Some(functions) = crate::native_registry::module_functions(&module_name) {
+            return Ok(self.std_module(&module_name, &functions));
+        }
+
+        if module_name.starts_with("std/") {
+            return Err(Box::new(WalrusError::ModuleNotFound {
+                module: module_name,
+                context: self.error_context(),
+            }));
+        }
+
+        let path = crate::program::resolve_module_path(&module_name, self.source_ref.filename())?;
+        let cache_key = path.to_string_lossy().into_owned();
+        if let Some(module) = self.heap.cached_module(&cache_key) {
+            return Ok(module);
+        }
+        if !self.heap.begin_module_load(&cache_key) {
+            return Err(Box::new(WalrusError::CircularImport {
+                module: module_name,
+            }));
+        }
+
+        // The module runs on this heap while this VM is paused, so everything
+        // this VM keeps alive must stay alive through the module's collections.
+        let roots = self.collect_roots();
+        let heap = std::mem::take(&mut self.heap);
+        let (result, heap) =
+            crate::program::run_module(path, self.source_ref.source_map(), heap, roots);
+        self.heap = heap;
+        self.heap.end_module_load(&cache_key);
+
+        let module = result?;
+        self.heap.cache_module(cache_key, module);
+        Ok(module)
+    }
+
+    fn std_module(&mut self, name: &str, functions: &[crate::function::NativeFunction]) -> Value {
+        let cache_key = format!("std:{name}");
+        if let Some(module) = self.heap.cached_module(&cache_key) {
+            return module;
+        }
+
+        let mut members = FxHashMap::default();
+        for &function in functions {
+            let key = self.heap.push(HeapValue::String(function.name()));
+            let value = self
+                .heap
+                .push(HeapValue::Function(WalrusFunction::Native(function)));
+            members.insert(key, value);
+        }
+        let module = self.heap.push(HeapValue::Module(members));
+        self.heap.cache_module(cache_key, module);
+        module
     }
 }

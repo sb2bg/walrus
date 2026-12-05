@@ -1,0 +1,9 @@
+// Marking a deeply nested structure must not overflow the native stack.
+let nested = [];
+let i = 0;
+while i < 200000 {
+    nested = [nested];
+    i = i + 1;
+}
+core.gc();
+println(core.len(nested));

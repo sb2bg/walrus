@@ -30,6 +30,17 @@ pub enum SymbolKind {
     Module,
 }
 
+impl SymbolKind {
+    /// Whether the symbol is visible throughout its scope rather than only
+    /// after its declaration.
+    fn is_hoisted(self) -> bool {
+        matches!(
+            self,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Module
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScopeInfo {
     pub id: usize,
@@ -328,39 +339,39 @@ impl<'a> Analyzer<'a> {
         name: &str,
         node_span: Span,
         kind: SymbolKind,
-        hoisted: bool,
         detail: Option<String>,
-        documentation_offset: usize,
         parameters: Vec<String>,
     ) -> usize {
         let span = find_name_span(self.source, node_span, name);
+        self.add_definition_with_span(name, span, node_span, kind, detail, parameters)
+    }
+
+    fn add_parameter(&mut self, name: &str, span: Span) {
         self.add_definition_with_span(
             name,
             span,
-            node_span,
-            kind,
-            hoisted,
-            detail,
-            documentation_offset,
-            parameters,
-        )
+            span,
+            SymbolKind::Parameter,
+            Some("parameter".to_string()),
+            Vec::new(),
+        );
     }
 
+    /// Record a definition. Its documentation is the comment block before
+    /// `full_span`.
     fn add_definition_with_span(
         &mut self,
         name: &str,
         span: Span,
         full_span: Span,
         kind: SymbolKind,
-        hoisted: bool,
         detail: Option<String>,
-        documentation_offset: usize,
         parameters: Vec<String>,
     ) -> usize {
         let normalized_span = normalize_span(self.source, span);
         let normalized_full_span = normalize_span(self.source, full_span);
         let id = self.definitions.len();
-        let documentation = self.docs_before_offset(documentation_offset);
+        let documentation = self.docs_before_offset(full_span.0);
 
         self.definitions.push(Definition {
             id,
@@ -370,7 +381,7 @@ impl<'a> Analyzer<'a> {
             kind,
             scope_id: self.current_scope,
             declaration_start: normalized_span.0,
-            hoisted,
+            hoisted: kind.is_hoisted(),
             detail,
             documentation,
             parameters,
@@ -469,9 +480,7 @@ impl<'a> Analyzer<'a> {
                     name,
                     *node.span(),
                     SymbolKind::Function,
-                    true,
                     Some(signature),
-                    node.span().0,
                     args.clone(),
                 );
 
@@ -487,16 +496,7 @@ impl<'a> Analyzer<'a> {
                             let span = parameter_spans.get(index).copied().unwrap_or_else(|| {
                                 find_name_span(analyzer.source, header_span, parameter)
                             });
-                            analyzer.add_definition_with_span(
-                                parameter,
-                                span,
-                                span,
-                                SymbolKind::Parameter,
-                                false,
-                                Some("parameter".to_string()),
-                                span.0,
-                                Vec::new(),
-                            );
+                            analyzer.add_parameter(parameter, span);
                         }
 
                         analyzer.walk(body);
@@ -509,9 +509,7 @@ impl<'a> Analyzer<'a> {
                     name,
                     *node.span(),
                     SymbolKind::Function,
-                    true,
                     Some(signature),
-                    node.span().0,
                     args.clone(),
                 );
 
@@ -527,16 +525,7 @@ impl<'a> Analyzer<'a> {
                             let span = parameter_spans.get(index).copied().unwrap_or_else(|| {
                                 find_name_span(analyzer.source, header_span, parameter)
                             });
-                            analyzer.add_definition_with_span(
-                                parameter,
-                                span,
-                                span,
-                                SymbolKind::Parameter,
-                                false,
-                                Some("parameter".to_string()),
-                                span.0,
-                                Vec::new(),
-                            );
+                            analyzer.add_parameter(parameter, span);
                         }
 
                         analyzer.walk(body);
@@ -548,9 +537,7 @@ impl<'a> Analyzer<'a> {
                     name,
                     *node.span(),
                     SymbolKind::Struct,
-                    true,
                     Some(format!("struct {name}")),
-                    node.span().0,
                     Vec::new(),
                 );
 
@@ -569,9 +556,7 @@ impl<'a> Analyzer<'a> {
                     name,
                     *node.span(),
                     SymbolKind::Method,
-                    true,
                     Some(signature),
-                    node.span().0,
                     args.clone(),
                 );
 
@@ -587,16 +572,7 @@ impl<'a> Analyzer<'a> {
                             let span = parameter_spans.get(index).copied().unwrap_or_else(|| {
                                 find_name_span(analyzer.source, header_span, parameter)
                             });
-                            analyzer.add_definition_with_span(
-                                parameter,
-                                span,
-                                span,
-                                SymbolKind::Parameter,
-                                false,
-                                Some("parameter".to_string()),
-                                span.0,
-                                Vec::new(),
-                            );
+                            analyzer.add_parameter(parameter, span);
                         }
 
                         analyzer.walk(body);
@@ -609,9 +585,7 @@ impl<'a> Analyzer<'a> {
                     name,
                     *node.span(),
                     SymbolKind::Variable,
-                    false,
                     Some(format!("let {name}")),
-                    node.span().0,
                     Vec::new(),
                 );
             }
@@ -627,9 +601,7 @@ impl<'a> Analyzer<'a> {
                         var,
                         *node.span(),
                         SymbolKind::Variable,
-                        false,
                         Some(format!("let {var}")),
-                        node.span().0,
                         Vec::new(),
                     );
                     analyzer.walk(body);
@@ -643,9 +615,7 @@ impl<'a> Analyzer<'a> {
                         catch_var,
                         *catch_block.span(),
                         SymbolKind::Variable,
-                        false,
                         Some(format!("let {catch_var}")),
-                        catch_block.span().0,
                         Vec::new(),
                     );
                     analyzer.walk(catch_block);
@@ -657,9 +627,7 @@ impl<'a> Analyzer<'a> {
                     &binding,
                     *node.span(),
                     SymbolKind::Module,
-                    true,
                     Some(format!("import @{package}")),
-                    node.span().0,
                     Vec::new(),
                 );
             }
@@ -671,9 +639,7 @@ impl<'a> Analyzer<'a> {
                     &binding,
                     *node.span(),
                     SymbolKind::Module,
-                    true,
                     Some(format!("import \"{module}\"")),
-                    node.span().0,
                     Vec::new(),
                 );
             }
@@ -764,16 +730,7 @@ impl<'a> Analyzer<'a> {
                         let span = parameter_spans.get(index).copied().unwrap_or_else(|| {
                             find_name_span(analyzer.source, header_span, parameter)
                         });
-                        analyzer.add_definition_with_span(
-                            parameter,
-                            span,
-                            span,
-                            SymbolKind::Parameter,
-                            false,
-                            Some("parameter".to_string()),
-                            span.0,
-                            Vec::new(),
-                        );
+                        analyzer.add_parameter(parameter, span);
                     }
 
                     analyzer.walk(body);
@@ -921,7 +878,7 @@ fn parse_error_to_diagnostic(
     source: &str,
 ) -> ParseDiagnostic {
     match err {
-        ParseError::UnrecognizedEOF { expected, location } => ParseDiagnostic {
+        ParseError::UnrecognizedEof { expected, location } => ParseDiagnostic {
             message: format!("Unexpected end of input{}", expected_hint(&expected)),
             span: normalize_span(source, Span::unknown(location, location)),
             severity: DiagnosticSeverity::Error,

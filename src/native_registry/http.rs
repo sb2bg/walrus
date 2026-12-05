@@ -151,10 +151,10 @@ fn build_response_value(
 
 fn dict_get_string_key(vm: &VM<'_>, dict_key: DictKey, name: &str) -> WalrusResult<Option<Value>> {
     for (&key, &value) in vm.get_heap().get_dict(dict_key)? {
-        if let Value::String(str_key) = key {
-            if vm.get_heap().get_string(str_key)? == name {
-                return Ok(Some(value));
-            }
+        if let Value::String(str_key) = key
+            && vm.get_heap().get_string(str_key)? == name
+        {
+            return Ok(Some(value));
         }
     }
     Ok(None)
@@ -190,11 +190,11 @@ fn pair_sequence_to_strings(
         Value::List(key) => vm.get_heap().get_list(key)?.to_vec(),
         Value::Tuple(key) => vm.get_heap().get_tuple(key)?.to_vec(),
         other => {
-            return Err(WalrusError::TypeMismatch {
+            return Err(Box::new(WalrusError::TypeMismatch {
                 expected: "list or tuple".to_string(),
                 found: other.get_type().to_string(),
                 context: vm.source_ref().error_context(span),
-            });
+            }));
         }
     };
 
@@ -204,19 +204,19 @@ fn pair_sequence_to_strings(
             Value::Tuple(key) => vm.get_heap().get_tuple(key)?.to_vec(),
             Value::List(key) => vm.get_heap().get_list(key)?.to_vec(),
             other => {
-                return Err(WalrusError::TypeMismatch {
+                return Err(Box::new(WalrusError::TypeMismatch {
                     expected: "tuple or list".to_string(),
                     found: other.get_type().to_string(),
                     context: vm.source_ref().error_context(span),
-                });
+                }));
             }
         };
 
         if pair.len() != 2 {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: "http.serialize_response: header_pairs entries must have exactly 2 items"
                     .to_string(),
-            });
+            }));
         }
 
         let name = vm.value_to_string(pair[0], span)?;
@@ -227,24 +227,27 @@ fn pair_sequence_to_strings(
     Ok(pairs)
 }
 
-fn response_from_value(
-    vm: &VM<'_>,
-    value: Value,
-    span: Span,
-) -> WalrusResult<(i64, String, Vec<(String, String)>)> {
+/// Status code, body and headers of an HTTP response.
+type ResponseParts = (i64, String, Vec<(String, String)>);
+
+fn response_from_value(vm: &VM<'_>, value: Value, span: Span) -> WalrusResult<ResponseParts> {
     let dict_key = match value {
         Value::Dict(key) => key,
         other => return Err(type_mismatch_error(vm, "dict", other, span)),
     };
 
     let status = dict_get_string_key(vm, dict_key, "status")?
-        .ok_or_else(|| WalrusError::GenericError {
-            message: "http.serialize_response: response is missing 'status'".to_string(),
+        .ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: "http.serialize_response: response is missing 'status'".to_string(),
+            })
         })
         .and_then(|value| vm.value_to_int(value, span))?;
     let body = dict_get_string_key(vm, dict_key, "body")?
-        .ok_or_else(|| WalrusError::GenericError {
-            message: "http.serialize_response: response is missing 'body'".to_string(),
+        .ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: "http.serialize_response: response is missing 'body'".to_string(),
+            })
         })
         .and_then(|value| vm.value_to_string(value, span))?;
 
@@ -277,7 +280,7 @@ fn native_http_parse_request_line(
             let path_value = heap_string(vm, &parsed.path);
             let query_value = heap_string(vm, &parsed.query);
             let version_value = heap_string(vm, &parsed.version);
-            insert_key_value(vm, &mut dict, "ok", Value::Bool(true));
+            insert_key_value(vm, &mut dict, "ok", Value::bool(true));
             insert_key_value(vm, &mut dict, "method", method_value);
             insert_key_value(vm, &mut dict, "target", target_value);
             insert_key_value(vm, &mut dict, "path", path_value);
@@ -340,7 +343,7 @@ fn native_http_match_route(vm: &mut VM<'_>, args: &[Value], span: Span) -> Walru
     let mut result = FxHashMap::default();
     let pattern_value = heap_string(vm, &matched.pattern);
     let path_value = heap_string(vm, &matched.path);
-    insert_key_value(vm, &mut result, "found", Value::Bool(matched.found));
+    insert_key_value(vm, &mut result, "found", Value::bool(matched.found));
     insert_key_value(vm, &mut result, "pattern", pattern_value);
     insert_key_value(vm, &mut result, "path", path_value);
     insert_key_value(vm, &mut result, "params", params_dict);
@@ -415,11 +418,11 @@ fn native_http_read_request(vm: &mut VM<'_>, args: &[Value], span: Span) -> Walr
     let stream_handle = vm.value_to_int(args[0], span)?;
     let max_body_bytes = vm.value_to_int(args[1], span)?;
     if max_body_bytes < 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "http.read_request: max_body_bytes must be >= 0, got {max_body_bytes}"
             ),
-        });
+        }));
     }
     let max_body_bytes = max_body_bytes as usize;
 

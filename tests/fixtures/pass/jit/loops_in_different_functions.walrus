@@ -1,0 +1,22 @@
+// Two hot loops at the same instruction offset in different functions must
+// each run their own code.
+fn sum_to : n {
+    let acc = 0;
+    for i in 0..n {
+        acc = acc + i;
+    }
+    return acc;
+}
+
+fn count_to : n {
+    let acc = 0;
+    for i in 0..n {
+        acc += 1;
+    }
+    return acc;
+}
+
+println(sum_to(5000));
+println(count_to(5000));
+println(sum_to(5000));
+println(count_to(5000));

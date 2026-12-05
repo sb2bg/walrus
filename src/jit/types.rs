@@ -10,6 +10,7 @@ use std::fmt::{self, Display};
 
 use rustc_hash::FxHashMap;
 
+use super::hotspot::CodeLocation;
 use crate::arenas::StructDefKey;
 use crate::value::Value;
 
@@ -46,6 +47,8 @@ pub enum WalrusType {
     StructDef,
     /// Struct instance (with optional def key for specialization)
     StructInst(Option<StructDefKey>),
+    /// Either end of a channel
+    Channel,
     /// Void/None/Unit
     Void,
     /// Type is not yet known (no observations)
@@ -106,6 +109,7 @@ impl WalrusType {
             Value::Task(_) => WalrusType::Task,
             Value::StructDef(_) => WalrusType::StructDef,
             Value::StructInst(_) => WalrusType::StructInst(None),
+            Value::Sender(_) | Value::Receiver(_) => WalrusType::Channel,
             Value::Void => WalrusType::Void,
         }
     }
@@ -176,6 +180,7 @@ impl Display for WalrusType {
             WalrusType::Task => write!(f, "task"),
             WalrusType::StructDef => write!(f, "struct_def"),
             WalrusType::StructInst(_) => write!(f, "struct"),
+            WalrusType::Channel => write!(f, "channel"),
             WalrusType::Void => write!(f, "void"),
             WalrusType::Unknown => write!(f, "?"),
             WalrusType::Polymorphic => write!(f, "poly"),
@@ -235,10 +240,7 @@ impl TypeFeedback {
 /// Maps instruction pointers to their type feedback.
 #[derive(Debug, Default, Clone)]
 pub struct TypeProfile {
-    /// Type feedback indexed by instruction pointer
-    feedback: FxHashMap<usize, TypeFeedback>,
-    /// Stack type profile at key points (loop headers, call sites)
-    stack_profiles: FxHashMap<usize, Vec<WalrusType>>,
+    feedback: FxHashMap<CodeLocation, TypeFeedback>,
 }
 
 impl TypeProfile {
@@ -246,54 +248,17 @@ impl TypeProfile {
         Self::default()
     }
 
-    /// Record a type observation at a specific instruction
-    pub fn observe(&mut self, ip: usize, ty: WalrusType) {
-        self.feedback.entry(ip).or_default().observe(ty);
+    /// Record a type observation at an instruction.
+    pub fn observe(&mut self, location: CodeLocation, ty: WalrusType) {
+        self.feedback.entry(location).or_default().observe(ty);
     }
 
-    /// Record the stack state at a specific instruction
-    pub fn observe_stack(&mut self, ip: usize, stack_types: Vec<WalrusType>) {
-        self.stack_profiles.insert(ip, stack_types);
+    /// Type feedback recorded for an instruction.
+    pub fn get(&self, location: CodeLocation) -> Option<&TypeFeedback> {
+        self.feedback.get(&location)
     }
 
-    /// Get type feedback for an instruction
-    pub fn get(&self, ip: usize) -> Option<&TypeFeedback> {
-        self.feedback.get(&ip)
-    }
-
-    /// Get the stack profile at an instruction
-    pub fn get_stack(&self, ip: usize) -> Option<&[WalrusType]> {
-        self.stack_profiles.get(&ip).map(|v| v.as_slice())
-    }
-
-    /// Check if a code region (start..end) is a good JIT candidate
-    pub fn region_is_jit_candidate(&self, start: usize, end: usize) -> bool {
-        // All observed types in the region should be stable and JIT-able
-        self.feedback
-            .iter()
-            .filter(|&(&ip, _)| ip >= start && ip < end)
-            .all(|(_, fb)| fb.should_jit())
-    }
-
-    /// Get a summary of types observed in a region
-    pub fn summarize_region(&self, start: usize, end: usize) -> Vec<(usize, &TypeFeedback)> {
-        let mut result: Vec<_> = self
-            .feedback
-            .iter()
-            .filter(|&(&ip, _)| ip >= start && ip < end)
-            .map(|(&ip, fb)| (ip, fb))
-            .collect();
-        result.sort_by_key(|(ip, _)| *ip);
-        result
-    }
-
-    /// Clear all profiling data (useful after JIT compilation)
-    pub fn clear(&mut self) {
-        self.feedback.clear();
-        self.stack_profiles.clear();
-    }
-
-    /// Number of profiled locations
+    /// Number of profiled locations.
     pub fn len(&self) -> usize {
         self.feedback.len()
     }

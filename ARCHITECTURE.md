@@ -1,0 +1,237 @@
+# Walrus Architecture
+
+This document describes how Walrus runs a program, for people working on the
+implementation. For the language itself, see the [README](README.md).
+
+```
+source ──► parser (LALRPOP) ──► AST ──► bytecode compiler ──► VM ──► (optional) JIT
+                                              │                 │
+                                              └──── heap ◄──────┘
+```
+
+## Source layout
+
+| Path                      | Contents                                                        |
+| ------------------------- | --------------------------------------------------------------- |
+| `src/grammar.lalrpop`     | Grammar; LALRPOP generates the parser at build time             |
+| `src/ast.rs`              | Syntax tree                                                     |
+| `src/program.rs`          | Running a file, an imported module, or the REPL                 |
+| `src/vm/compiler.rs`      | AST → bytecode (`BytecodeEmitter`)                              |
+| `src/vm/optimize.rs`      | Compile-time constant folding                                   |
+| `src/vm/opcode.rs`        | The instruction set                                             |
+| `src/vm/peephole.rs`      | Instruction fusion and loop rotation                            |
+| `src/vm/mod.rs`           | VM state and the dispatch loop (`dispatch`)                     |
+| `src/vm/calls.rs`         | Calls, returns, method dispatch, member access                  |
+| `src/vm/ops.rs`           | Arithmetic, comparison, indexing                                |
+| `src/vm/state.rs`         | Stack and locals, closures, GC roots, exceptions, diagnostics   |
+| `src/vm/modules.rs`       | Globals, module bindings, `import`                              |
+| `src/vm/scheduler.rs`     | Async tasks, `await`, channels, I/O wakeups                     |
+| `src/arenas.rs`           | The heap (`ValueHolder`) and the mark-and-sweep collector       |
+| `src/string_table.rs`     | Interned string storage                                         |
+| `src/gc.rs`               | Collection policy (when to collect) and size estimates          |
+| `src/value.rs`            | `Value`, the VM's value representation                          |
+| `src/native_registry/`    | Native functions (the standard library) and their dispatch      |
+| `src/jit/`                | Hot-spot profiling and the Cranelift loop compiler              |
+| `src/lsp_support.rs`      | Analysis used by the `walrus-lsp` language server               |
+
+## Values and the heap
+
+`Value` is a 16-byte `Copy` enum: a tag and one 64-bit payload (checked at
+compile time). Integers, floats, booleans and `void` are stored inline.
+Everything else is a generation-checked slotmap key into the heap. Keys are
+typed (`ListKey`, `DictKey`, …), so a list key can never be read as a dict,
+and a stale key is caught by its generation rather than reading reused
+memory. Every payload is a single word (floats as their bits, booleans and
+keys widened to a word), so the compiler passes a `Value` in two registers
+instead of copying it as an opaque 16-byte aggregate, whose vector loads
+stall on the narrower stores that just wrote it. Keys are stored as
+`NonZeroU64`, so an `Option` of a key is one word.
+
+The heap, `ValueHolder`, has one arena per kind of object. Ranges are
+interned in the heap, which keeps `Value` at one payload word. All strings
+are interned (`string_table.rs`): equal strings share one key, so string
+equality and hashing compare keys. Each stored string keeps a polynomial hash
+of its bytes, from which the hash of a concatenation follows without reading
+the result, so building a string piece by piece stays linear.
+
+Struct definitions keep their methods, and instances their fields, in small
+vectors searched linearly by interned name: for the handful of entries a
+struct has, comparing a few one-word keys beats hashing, and an instance
+costs a fraction of a hash table's memory.
+
+A program owns exactly one heap. The compiler interns constants into it, the
+VM takes it over to run, and imported modules run on it too. There are no
+thread-local heaps and no raw pointers into the heap.
+
+## The bytecode compiler
+
+`BytecodeEmitter` walks the AST and produces an `InstructionSet` per code unit
+(the program and every function body). Each `InstructionSet` holds:
+
+- the opcodes, with a parallel array of source spans for error messages;
+- operand spans for instructions whose errors point at their operands
+  (`a + b`, `x[i]`, …), kept in a side table so the operand stack stays plain
+  values;
+- the constant pool;
+- a process-unique `CodeId`, which identifies the unit to the profiler and JIT.
+
+The compiler resolves names statically: locals become frame slots, globals
+become indices, and captured variables become upvalue indices. Captured locals
+are boxed in heap cells so closures and their defining frame share them.
+`return f(x)` compiles to `TailCall`, which reuses the current frame.
+
+Frames have a fixed size, the most locals a code unit has live at once, and
+all its slots exist while it runs. `let` compiles to `Define(slot)`, which
+starts a fresh variable even in a slot that held a captured cell; for slots
+no closure captures it is lowered to a plain store. Leaving a scope emits
+nothing.
+
+`peephole.rs` then fuses common sequences into single instructions: operands
+read straight from locals and constants (`BinaryLL`, `BinaryLK`), results
+written straight to a local (`BinaryLLTo`), compare-and-branch
+(`JumpUnlessLL`), and calls of globals. It never fuses across a jump target.
+Finally it rotates loops: the backward jump to a loop's header becomes the
+header's test (`ForRangeLoop`, `JumpIfLL`), so each iteration runs one
+branch instead of two.
+
+`optimize.rs` folds constant expressions. Folding never changes behaviour: an
+operation that would overflow or divide by zero is left for the VM, which
+reports it with the right source location.
+
+## The VM
+
+The VM is a stack machine. Its state is:
+
+- one value **stack** shared by all frames. A frame's locals are the
+  fixed-size slice that starts at its frame pointer, and its operands go
+  above them;
+- a **call stack** of `CallFrame`s. A frame holds an `Rc` of the function it
+  runs (bytecode, name, upvalues and module binding), its return address,
+  frame pointer and the stack height to restore on return;
+- **exception handlers** for active `try` blocks.
+
+`dispatch` is the dispatch loop: one `match` over the opcode. It keeps the
+current frame's code and frame pointer in local variables and reloads them
+only when an instruction changes frames. Each arm is short and delegates to
+helpers in `calls.rs`, `ops.rs`, `state.rs` and `modules.rs`. Common cases
+have inline fast paths: integer arithmetic and comparison, boolean
+conditions, global reads, and calls of plain bytecode functions.
+
+### Calls
+
+A call checks arity and then either enters a new frame (bytecode functions,
+struct constructors running `init`) or produces its result directly (native
+functions, `async fn`s, which return a task). As in Lua, the arguments are
+already where the callee's first locals go: entering a frame copies nothing,
+it only extends the stack by the callee's remaining locals. A method call on
+an instance uses the instance's own stack slot as `self`. Returning truncates
+the stack to the caller's height and pushes the result. Native functions read
+their arguments in place on the stack, so they stay rooted if the native
+re-enters the VM.
+
+The call stack is limited to `MAX_CALL_DEPTH` (100,000) frames. Exceeding it
+raises a catchable `StackOverflow` error instead of overflowing the native
+stack.
+
+### Arithmetic
+
+Integer arithmetic is checked. Overflow raises a catchable `IntegerOverflow`
+error rather than wrapping. `%` takes the sign of the dividend, and
+`i64::MIN % -1` is 0. Integers raised to a negative power produce a float.
+
+### Errors and exceptions
+
+Fallible operations return `WalrusResult<T>`, whose error is a boxed
+`WalrusError`. Errors are rare, and a one-pointer `Err` keeps every fallible
+call cheap on the success path.
+
+`throw` and runtime errors inside a `try` unwind to the innermost live
+handler. A runtime error becomes its message string. Without a handler, the
+error propagates out of the VM with a stack trace (long traces are elided in
+the middle).
+
+## Garbage collection
+
+The collector is a precise, non-moving mark-and-sweep over the arenas.
+
+**Roots are explicit.** `VM::collect_roots` gathers everything the VM can
+reach:
+
+- the stack (locals and operands) and call frames (each frame's constants, upvalues,
+  module binding and pending return value) of the running context;
+- contexts parked while a nested run is in progress (`saved_contexts`), the
+  suspended main program, suspended tasks and their waiters, and the task
+  queue;
+- globals;
+- `inherited_roots`: when a module is imported, the importing VM's roots,
+  which must survive collections that happen while the module runs.
+
+The module cache lives in the heap and is always marked.
+
+**Collection only happens at safepoints**: backward jumps (once per loop
+iteration) and after entering a call frame. Native functions and VM helpers
+can therefore hold `Value`s in Rust locals between safepoints without rooting
+them. Code that runs the VM re-entrantly (`asyncx.yield`, awaiting a task)
+first parks the current context in `saved_contexts` so its values stay rooted.
+
+**Marking is iterative**, using an explicit work list, so deeply nested data
+cannot overflow the native stack. Channels mark the values buffered in them.
+
+**When to collect** is decided by `gc.rs`: after a number of allocations or
+an estimated number of bytes, whichever comes first, with thresholds that grow
+with the live heap. `core.gc()` forces a collection, `core.gc_threshold(n)`
+tunes the allocation threshold, and `core.heap_stats()` reports counts.
+
+## Modules
+
+`import "std/name"` builds a module from the native functions registered for
+that module. `import "path"` and `import @package` resolve to a file (see
+`program::resolve_module_path` and [docs/packages.md](docs/packages.md)) that
+runs in a **nested VM on the same heap**. The importing VM hands its heap and
+roots to the nested VM and takes the heap back afterwards. The module's
+globals are exported as a `module` value. Functions it defines carry a module
+binding, so they keep reading that module's globals when called from
+elsewhere. Every module is cached by path and runs once per program. Circular
+imports are reported as errors.
+
+Every file implicitly starts with `import "std/core" as core`. A module does
+not re-export that implicit import.
+
+## Async
+
+`async fn` calls create tasks; tasks are scheduled cooperatively on one
+thread. `await` on a pending task suspends the current context (stack,
+frames, handlers) and runs other work until the task settles. Blocking
+I/O runs on a small thread pool (`vm/io_pool.rs`) and wakes the scheduler over
+a channel when it completes. Channels created by `asyncx.channel()` are heap
+objects; their ends are opaque `Sender` / `Receiver` values.
+
+## Profiling and the JIT
+
+With profiling enabled (`--jit` or `--jit-stats`), the VM counts loop
+iterations at backward jumps and calls per function, and records operand types
+at additions and call sites. Every count is keyed by `CodeLocation`, a code
+unit's `CodeId` plus an instruction offset. Offsets alone would be ambiguous,
+since every function's code starts at 0.
+
+With the `jit` feature and `--jit`, an integer `for` range loop that becomes
+hot (1,000 iterations) is analysed. If its body only accumulates into an
+integer local (`acc = acc + i`, `acc += 1`) and/or prints the loop variable,
+Cranelift compiles it to native code. The compiled loop reads and writes the
+same locals as the interpreter. Integer additions are overflow-checked: if the
+next iteration would overflow, native code stops before it and the
+interpreter runs that iteration, raising the usual error. Loops that cannot be
+compiled are remembered and not analysed again.
+
+## Testing
+
+`tests/language_suite.rs` runs every program under `tests/fixtures`:
+
+- `pass/**.walrus` must succeed and print exactly the companion `.stdout`;
+- `fail/**.walrus` must fail with stderr containing the companion `.stderr`.
+
+Optional `.stdin`, `.env` and `.exitcode` files configure a run, and
+`WALRUS_TEST_TMP` names a private scratch directory for files. Each fixture
+is a separate test, so `cargo test --test language_suite -- pass/async` runs a
+subset. With `--features jit`, pass fixtures also run under `--jit` and must
+produce the same output.

@@ -1,0 +1,5 @@
+import "std/async" as asyncx;
+
+// Channel ends are opaque values; a dict that looks like one is rejected.
+let fake = {"__type": "sender", "__channel_id": 0};
+asyncx.send(fake, 1);

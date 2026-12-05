@@ -1,54 +1,19 @@
-use std::hash::{Hash, Hasher};
+use std::fmt;
 
-use crate::span::Span;
-
-#[derive(Copy, Clone, Debug)]
+/// A half-open integer range `start..end`.
+///
+/// Ranges are plain values. Diagnostics that need to point at the source of a
+/// range bound use the operand spans recorded by the compiler, so the value
+/// itself stays small.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RangeValue {
     pub start: i64,
-    start_span: Span,
     pub end: i64,
-    end_span: Span,
 }
-
-impl Hash for RangeValue {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.start.hash(state);
-        self.end.hash(state);
-    }
-}
-
-impl PartialEq for RangeValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.start == other.start && self.end == other.end
-    }
-}
-
-impl Eq for RangeValue {}
 
 impl RangeValue {
-    pub fn new(start: i64, start_span: Span, end: i64, end_span: Span) -> Self {
-        Self {
-            start,
-            start_span,
-            end,
-            end_span,
-        }
-    }
-
-    pub fn start(&self) -> i64 {
-        self.start
-    }
-
-    pub fn start_span(&self) -> Span {
-        self.start_span
-    }
-
-    pub fn end(&self) -> i64 {
-        self.end
-    }
-
-    pub fn end_span(&self) -> Span {
-        self.end_span
+    pub fn new(start: i64, end: i64) -> Self {
+        Self { start, end }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -56,8 +21,8 @@ impl RangeValue {
     }
 }
 
-impl std::fmt::Display for RangeValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl fmt::Display for RangeValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}..{}", self.start, self.end)
     }
 }

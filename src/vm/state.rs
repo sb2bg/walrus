@@ -1,59 +1,55 @@
+//! VM construction, operand stack and local variable access, GC roots and
+//! exception unwinding.
+
+use rustc_hash::FxHashSet;
+
 use super::*;
-use log::debug;
+use crate::arenas::push_binding_references;
+use crate::error::ErrorContext;
+use crate::function::{CaptureSource, VmFunction, WalrusFunction};
+use crate::span::Span;
+use crate::vm::instruction_set::OperandSpans;
 
 impl<'a> VM<'a> {
-    pub fn new(source_ref: SourceRef<'a>, is: InstructionSet) -> Self {
-        let global_names = is.globals.get_all_names();
-        let mut hotspot_detector = HotSpotDetector::new();
+    /// Create a VM that runs `code` on `heap`.
+    pub fn new(source_ref: SourceRef<'a>, code: InstructionSet, heap: ValueHolder) -> Self {
+        Self::with_inherited_roots(source_ref, code, heap, Vec::new())
+    }
 
-        for loop_meta in &is.loops {
-            hotspot_detector.register_loop(
-                loop_meta.header_ip,
-                loop_meta.back_edge_ip,
-                loop_meta.exit_ip,
-            );
-        }
-
-        for func_meta in &is.functions {
-            hotspot_detector.register_function(&func_meta.name, func_meta.start_ip);
-        }
-
-        let main_frame = CallFrame {
-            return_ip: 0,
-            frame_pointer: 0,
-            stack_pointer: 0,
-            instructions: Rc::new(is),
-            function_name: "<main>".to_string(),
-            return_override: None,
-            module_binding: None,
-            awaiting_task: None,
-            upvalues: Vec::new(),
-        };
-
+    /// Create a VM that runs while another VM (the importer) is paused.
+    /// `inherited_roots` must hold every value the importer keeps alive.
+    pub(crate) fn with_inherited_roots(
+        source_ref: SourceRef<'a>,
+        code: InstructionSet,
+        heap: ValueHolder,
+        inherited_roots: Vec<Value>,
+    ) -> Self {
+        let global_names = code.globals.get_all_names();
+        let frame_size = code.frame_size();
+        let main = VmFunction::new("<main>", 0, code);
+        let main_frame = CallFrame::new(Rc::new(main), 0, 0, 0);
         let (io_wakeup_tx, io_wakeup_rx) = mpsc::channel();
 
         Self {
-            stack: Vec::new(),
-            stack_origins: Vec::new(),
-            locals: Vec::new(),
+            stack: vec![Value::Void; frame_size],
             call_stack: vec![main_frame],
             exception_handlers: Vec::new(),
             ip: 0,
-            current_span: Span::default(),
-            gc_poll_counter: 0,
+            heap,
             globals: vec![Value::Void; global_names.len()],
             global_names,
+            inherited_roots,
+            saved_contexts: Vec::new(),
             async_task_queue: VecDeque::new(),
             suspended_main: None,
             suspended_tasks: FxHashMap::default(),
             task_waiters: FxHashMap::default(),
-            source_ref,
             io_wakeup_tx,
             io_wakeup_rx,
-            user_channels: Vec::new(),
+            source_ref,
             debugger: None,
             debug_mode: false,
-            hotspot_detector,
+            hotspot_detector: HotSpotDetector::new(),
             type_profile: TypeProfile::new(),
             profiling_enabled: false,
             #[cfg(feature = "jit")]
@@ -63,72 +59,76 @@ impl<'a> VM<'a> {
         }
     }
 
-    /// Enable the debugger
+    /// Give the heap back, for example to the importer of a module.
+    pub fn into_heap(self) -> ValueHolder {
+        self.heap
+    }
+
     pub fn enable_debugger(&mut self) {
         self.debug_mode = true;
         self.debugger = Some(debugger::Debugger::new());
     }
 
-    /// Create a VM with profiling disabled (for benchmarking baseline)
-    pub fn new_without_profiling(source_ref: SourceRef<'a>, is: InstructionSet) -> Self {
-        let mut vm = Self::new(source_ref, is);
-        vm.profiling_enabled = false;
-        vm
-    }
-
-    /// Enable or disable JIT profiling
+    /// Enable or disable hot-spot profiling.
     pub fn set_profiling(&mut self, enabled: bool) {
         self.profiling_enabled = enabled;
     }
 
-    /// Enable or disable JIT compilation and execution
+    /// Enable or disable JIT compilation of hot loops.
     #[cfg(feature = "jit")]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.jit_enabled = enabled;
     }
 
-    /// Get JIT compilation statistics
     #[cfg(feature = "jit")]
     pub fn jit_stats(&self) -> Option<crate::jit::JitStats> {
         self.jit_compiler.as_ref().map(|jit| jit.stats())
     }
 
-    /// Get hot-spot detection statistics
     pub fn hotspot_stats(&self) -> crate::jit::hotspot::HotSpotStats {
         self.hotspot_detector.stats()
     }
 
-    /// Get the type profile for analysis
     pub fn type_profile(&self) -> &TypeProfile {
         &self.type_profile
     }
 
-    #[inline(always)]
-    pub(super) fn current_frame(&self) -> &CallFrame {
-        unsafe { self.call_stack.last().unwrap_unchecked() }
+    #[inline]
+    pub(crate) fn get_heap(&self) -> &ValueHolder {
+        &self.heap
     }
 
-    #[inline(always)]
-    pub(super) fn current_frame_index(&self) -> usize {
-        self.call_stack.len() - 1
+    #[inline]
+    pub(crate) fn get_heap_mut(&mut self) -> &mut ValueHolder {
+        &mut self.heap
     }
 
-    #[inline(always)]
-    pub(super) fn frame_pointer(&self) -> usize {
-        self.current_frame().frame_pointer
+    #[inline]
+    pub(crate) fn source_ref(&self) -> SourceRef<'a> {
+        self.source_ref.clone()
     }
 
+    // ------------------------------------------------------------------
+    // Frames and contexts
+    // ------------------------------------------------------------------
+
+    /// The active call frame. A running context always has at least one.
     #[inline(always)]
+    pub(super) fn frame(&self) -> &CallFrame {
+        self.call_stack
+            .last()
+            .expect("a running context always has a call frame")
+    }
+
     pub(super) fn function_name(&self) -> &str {
-        let name = &self.current_frame().function_name;
-        if name.is_empty() { "<fn>" } else { name }
+        self.call_stack
+            .last()
+            .map_or("<fn>", |frame| &frame.function.name)
     }
 
     pub(super) fn take_context(&mut self) -> ExecutionContext {
         ExecutionContext {
             stack: std::mem::take(&mut self.stack),
-            stack_origins: std::mem::take(&mut self.stack_origins),
-            locals: std::mem::take(&mut self.locals),
             call_stack: std::mem::take(&mut self.call_stack),
             exception_handlers: std::mem::take(&mut self.exception_handlers),
             ip: self.ip,
@@ -137,371 +137,465 @@ impl<'a> VM<'a> {
 
     pub(super) fn restore_context(&mut self, context: ExecutionContext) {
         self.stack = context.stack;
-        self.stack_origins = context.stack_origins;
-        self.locals = context.locals;
         self.call_stack = context.call_stack;
         self.exception_handlers = context.exception_handlers;
         self.ip = context.ip;
     }
 
-    #[inline]
-    pub(crate) fn get_heap(&self) -> &crate::arenas::ValueHolder {
-        unsafe { &*crate::arenas::get_arena_ptr() }
-    }
+    // ------------------------------------------------------------------
+    // Garbage collection
+    // ------------------------------------------------------------------
 
-    #[inline]
-    pub(crate) fn get_heap_mut(&mut self) -> &mut crate::arenas::ValueHolder {
-        unsafe { &mut *crate::arenas::get_arena_ptr() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn source_ref(&self) -> SourceRef<'a> {
-        self.source_ref.clone()
-    }
-
-    /// Collect all root values that the GC needs to trace from
+    /// Every value the program can still reach without going through the heap.
     pub(crate) fn collect_roots(&self) -> Vec<Value> {
-        fn extend_context_roots(
-            roots: &mut Vec<Value>,
-            stack: &[Value],
-            locals: &[Value],
-            call_stack: &[CallFrame],
-        ) {
-            roots.extend(stack.iter().copied());
-            roots.extend(locals.iter().copied());
-            for frame in call_stack {
-                roots.extend(frame.instructions.constants.iter().copied());
-                if let Some(binding) = &frame.module_binding {
-                    roots.push(Value::Module(binding.module_key));
+        let mut roots =
+            Vec::with_capacity(self.stack.len() + self.globals.len() + self.inherited_roots.len());
+        let mut seen_code = FxHashSet::default();
+
+        let mut add_context = |roots: &mut Vec<Value>, stack: &[Value], frames: &[CallFrame]| {
+            roots.extend_from_slice(stack);
+            for frame in frames {
+                // Recursive calls share code; trace its constants once.
+                let function = &frame.function;
+                if seen_code.insert(function.code.id()) {
+                    roots.extend_from_slice(&function.code.constants);
                 }
-                if let Some(task_key) = frame.awaiting_task {
-                    roots.push(Value::Task(task_key));
+                if let Some(binding) = &function.module_binding {
+                    push_binding_references(binding, roots);
                 }
-                roots.extend(frame.upvalues.iter().copied().map(Value::Cell));
+                roots.extend(function.upvalues.iter().copied().map(Value::Cell));
+                roots.extend(function.bound_receiver);
+                roots.extend(frame.awaiting_task.map(Value::Task));
+                roots.extend(frame.return_override.map(Value::StructInst));
             }
+        };
+
+        add_context(&mut roots, &self.stack, &self.call_stack);
+        for context in &self.saved_contexts {
+            add_context(&mut roots, &context.stack, &context.call_stack);
         }
-
-        let mut roots = Vec::with_capacity(
-            self.stack.len()
-                + self.locals.len()
-                + self.globals.len()
-                + self.async_task_queue.len()
-                + self.suspended_tasks.len() * 16
-                + 128,
-        );
-
-        extend_context_roots(&mut roots, &self.stack, &self.locals, &self.call_stack);
-        roots.extend(self.globals.iter().copied());
-
-        for &task_key in &self.async_task_queue {
-            roots.push(Value::Task(task_key));
-        }
-
         if let Some(suspended) = &self.suspended_main {
-            extend_context_roots(
-                &mut roots,
-                &suspended.context.stack,
-                &suspended.context.locals,
-                &suspended.context.call_stack,
-            );
+            let context = &suspended.context;
+            add_context(&mut roots, &context.stack, &context.call_stack);
             roots.push(Value::Task(suspended.waiting_on));
         }
-
-        for (&task_key, suspended) in &self.suspended_tasks {
-            roots.push(Value::Task(task_key));
+        for (&task, suspended) in &self.suspended_tasks {
+            let context = &suspended.context;
+            add_context(&mut roots, &context.stack, &context.call_stack);
+            roots.push(Value::Task(task));
             roots.push(Value::Task(suspended.waiting_on));
-            extend_context_roots(
-                &mut roots,
-                &suspended.context.stack,
-                &suspended.context.locals,
-                &suspended.context.call_stack,
-            );
         }
-
-        roots.extend(crate::program::cached_module_roots());
+        for (&task, waiters) in &self.task_waiters {
+            roots.push(Value::Task(task));
+            roots.extend(waiters.iter().copied().map(Value::Task));
+        }
+        roots.extend(self.async_task_queue.iter().copied().map(Value::Task));
+        roots.extend_from_slice(&self.globals);
+        roots.extend_from_slice(&self.inherited_roots);
         roots
     }
 
-    /// Run garbage collection if needed
-    pub(super) fn maybe_collect_garbage(&mut self) {
-        if self.get_heap().should_collect() {
-            let roots = self.collect_roots();
-            let freed = self.get_heap_mut().collect_garbage(&roots);
-            if freed > 0 {
-                debug!("GC: Freed {} objects", freed);
-            }
+    /// Collect garbage if enough has been allocated since the last collection.
+    /// Only called where no heap value is held outside the root set.
+    #[inline(always)]
+    pub(super) fn safepoint(&mut self) {
+        if self.heap.should_collect() {
+            self.collect_garbage();
         }
     }
 
-    /// Stringify a value using the global heap
-    pub(super) fn stringify_value(&self, value: Value) -> WalrusResult<String> {
-        self.get_heap().stringify(value)
+    /// Run a full collection.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn collect_garbage(&mut self) -> crate::arenas::GcResult {
+        let roots = self.collect_roots();
+        self.heap.collect(roots)
     }
 
-    #[inline]
-    pub(super) fn read_local(&self, index: u32) -> WalrusResult<Value> {
-        let value = self.locals[self.frame_pointer() + index as usize];
+    // ------------------------------------------------------------------
+    // Operand stack
+    // ------------------------------------------------------------------
+
+    #[inline(always)]
+    pub(super) fn push(&mut self, value: Value) {
+        push_value(&mut self.stack, value);
+    }
+
+    #[inline(always)]
+    pub(super) fn pop(&mut self) -> WalrusResult<Value> {
+        match self.stack.pop() {
+            Some(value) => Ok(value),
+            None => Err(self.stack_underflow()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn peek(&self) -> WalrusResult<Value> {
+        match self.stack.last() {
+            Some(&value) => Ok(value),
+            None => Err(self.stack_underflow()),
+        }
+    }
+
+    /// Truthiness, with booleans decided inline.
+    #[inline(always)]
+    pub(super) fn truthy(&self, value: Value) -> WalrusResult<bool> {
         match value {
-            Value::Cell(key) => Ok(*self
-                .get_heap()
-                .get_list(key)?
-                .first()
-                .unwrap_or(&Value::Void)),
-            value => Ok(value),
+            Value::Bool(b) => Ok(b.get()),
+            other => self.heap.is_truthy(other),
         }
     }
 
-    pub(super) fn write_local(&mut self, index: u32, value: Value) -> WalrusResult<()> {
-        let absolute = self.frame_pointer() + index as usize;
-        while self.locals.len() <= absolute {
-            self.locals.push(Value::Void);
+    /// `a == b`, with integers and booleans compared inline.
+    #[inline(always)]
+    pub(super) fn equal(&self, a: Value, b: Value) -> WalrusResult<bool> {
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Ok(x == y),
+            (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+            _ => self.heap.values_equal(a, b),
         }
-        if let Value::Cell(key) = self.locals[absolute] {
-            let cell = self.get_heap_mut().get_mut_list(key)?;
-            if cell.is_empty() {
-                cell.push(value);
-            } else {
-                cell[0] = value;
+    }
+
+    /// Pop two operands, returning them in push order (`a` was pushed first).
+    #[inline(always)]
+    pub(super) fn pop2(&mut self) -> WalrusResult<(Value, Value)> {
+        let len = self.stack.len();
+        if len < 2 {
+            return Err(self.stack_underflow());
+        }
+        let pair = (self.stack[len - 2], self.stack[len - 1]);
+        self.stack.truncate(len - 2);
+        Ok(pair)
+    }
+
+    /// Index of the first of the top `count` stack values.
+    #[inline]
+    pub(super) fn stack_start_of(&self, count: usize) -> WalrusResult<usize> {
+        self.stack
+            .len()
+            .checked_sub(count)
+            .ok_or_else(|| self.stack_underflow())
+    }
+
+    /// Pop the top `count` values, returning them in push order.
+    pub(super) fn pop_many(&mut self, count: usize) -> WalrusResult<Vec<Value>> {
+        let start = self.stack_start_of(count)?;
+        Ok(self.stack.split_off(start))
+    }
+
+    #[cold]
+    pub(super) fn stack_underflow(&self) -> Box<WalrusError> {
+        let op = self
+            .call_stack
+            .last()
+            .and_then(|frame| frame.code().opcodes().get(self.ip.wrapping_sub(1)))
+            .map_or(Opcode::Void, |op| op.operator());
+        Box::new(WalrusError::StackUnderflow {
+            op,
+            context: self.error_context(),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Locals, cells and closures
+    // ------------------------------------------------------------------
+
+    #[inline(always)]
+    pub(super) fn read_local(&self, fp: usize, index: u32) -> WalrusResult<Value> {
+        match self.stack.get(fp + index as usize) {
+            Some(&Value::Cell(cell)) => self.read_captured_local(cell),
+            Some(&value) => Ok(value),
+            None => Err(self.uninitialized_local(index)),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn write_local(&mut self, fp: usize, index: u32, value: Value) -> WalrusResult<()> {
+        match self.stack.get_mut(fp + index as usize) {
+            Some(&mut Value::Cell(cell)) => self.write_captured_local(cell, value),
+            Some(local) => {
+                *local = value;
+                Ok(())
             }
-        } else {
-            self.locals[absolute] = value;
+            None => Err(self.uninitialized_local(index)),
         }
-        Ok(())
     }
 
-    pub(super) fn capture_local(&mut self, index: u32) -> WalrusResult<crate::arenas::ListKey> {
-        let absolute = self.frame_pointer() + index as usize;
-        while self.locals.len() <= absolute {
-            self.locals.push(Value::Void);
+    /// Start a new variable in a local slot, replacing whatever the slot
+    /// held (see `Opcode::Define`).
+    #[inline(always)]
+    pub(super) fn define_local(&mut self, fp: usize, index: u32, value: Value) -> WalrusResult<()> {
+        match self.stack.get_mut(fp + index as usize) {
+            Some(local) => {
+                *local = value;
+                Ok(())
+            }
+            None => Err(self.uninitialized_local(index)),
         }
-        if let Value::Cell(key) = self.locals[absolute] {
-            return Ok(key);
+    }
+
+    // The slow paths of local access stay out of line, so that the many
+    // instructions which inline `read_local` and `write_local` stay small.
+
+    #[inline(never)]
+    fn read_captured_local(&self, cell: ListKey) -> WalrusResult<Value> {
+        self.heap.read_cell(cell)
+    }
+
+    #[inline(never)]
+    fn write_captured_local(&mut self, cell: ListKey, value: Value) -> WalrusResult<()> {
+        self.heap.write_cell(cell, value)
+    }
+
+    /// `local += delta` for integer locals (loop counters).
+    #[inline]
+    pub(super) fn add_to_local(&mut self, fp: usize, index: u32, delta: i64) -> WalrusResult<()> {
+        match self.read_local(fp, index)? {
+            Value::Int(value) => {
+                let result = value
+                    .checked_add(delta)
+                    .ok_or_else(|| self.integer_overflow(if delta < 0 { "-" } else { "+" }))?;
+                self.write_local(fp, index, Value::Int(result))
+            }
+            other => Err(Box::new(WalrusError::TypeMismatch {
+                expected: "int".to_string(),
+                found: other.get_type().to_string(),
+                context: self.error_context(),
+            })),
         }
-        let value = self.locals[absolute];
-        let allocated = self.get_heap_mut().push(HeapValue::List(vec![value]));
-        let Value::List(key) = allocated else {
-            unreachable!("list allocation returned a non-list value")
-        };
-        self.locals[absolute] = Value::Cell(key);
-        Ok(key)
+    }
+
+    #[cold]
+    fn uninitialized_local(&self, index: u32) -> Box<WalrusError> {
+        Box::new(WalrusError::UnknownError {
+            message: format!("Read of uninitialized local slot {index}"),
+        })
+    }
+
+    /// Move a local into a heap cell so closures can share it, returning the
+    /// cell. Locals that are already captured keep their cell.
+    fn capture_local(&mut self, fp: usize, index: u32) -> ListKey {
+        let slot = fp + index as usize;
+        match self.stack[slot] {
+            Value::Cell(cell) => cell,
+            value => {
+                let cell = self.heap.alloc_cell(value);
+                self.stack[slot] = Value::Cell(cell);
+                cell
+            }
+        }
+    }
+
+    fn upvalue_cell(&self, index: u32) -> WalrusResult<ListKey> {
+        self.frame()
+            .function
+            .upvalues
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| {
+                Box::new(WalrusError::UnknownError {
+                    message: format!("Upvalue {index} is not captured by this function"),
+                })
+            })
     }
 
     #[inline]
     pub(super) fn read_upvalue(&self, index: u32) -> WalrusResult<Value> {
-        let key = self.current_frame().upvalues[index as usize];
-        Ok(*self
-            .get_heap()
-            .get_list(key)?
-            .first()
-            .unwrap_or(&Value::Void))
+        self.heap.read_cell(self.upvalue_cell(index)?)
     }
 
+    #[inline]
     pub(super) fn write_upvalue(&mut self, index: u32, value: Value) -> WalrusResult<()> {
-        let key = self.current_frame().upvalues[index as usize];
-        let cell = self.get_heap_mut().get_mut_list(key)?;
-        if cell.is_empty() {
-            cell.push(value);
+        let cell = self.upvalue_cell(index)?;
+        self.heap.write_cell(cell, value)
+    }
+
+    /// Instantiate a closure from a function template constant, capturing the
+    /// variables it closes over from the current frame.
+    pub(super) fn make_closure(&mut self, template: Value, fp: usize) -> WalrusResult<Value> {
+        let Value::Function(key) = template else {
+            return Err(Box::new(WalrusError::NotCallable {
+                value: template.get_type().to_string(),
+                context: self.error_context(),
+            }));
+        };
+        let function = match self.heap.get_function(key)? {
+            WalrusFunction::Vm(function) if !function.captures.is_empty() => Rc::clone(function),
+            // Nothing to capture: the template itself is the closure.
+            _ => return Ok(template),
+        };
+
+        let mut upvalues = Vec::with_capacity(function.captures.len());
+        for &capture in function.captures.iter() {
+            upvalues.push(match capture {
+                CaptureSource::Local(index) => self.capture_local(fp, index),
+                CaptureSource::Upvalue(index) => self.upvalue_cell(index)?,
+            });
+        }
+
+        let closure = Rc::new(VmFunction {
+            upvalues: upvalues.into(),
+            ..(*function).clone()
+        });
+        Ok(Value::Function(
+            self.heap.alloc_function(WalrusFunction::Vm(closure)),
+        ))
+    }
+
+    // ------------------------------------------------------------------
+    // Diagnostics
+    // ------------------------------------------------------------------
+
+    /// Source span of the instruction being executed.
+    pub(super) fn current_span(&self) -> Span {
+        self.call_stack.last().map_or_else(Span::default, |frame| {
+            frame.code().span(self.ip.saturating_sub(1))
+        })
+    }
+
+    /// Spans of the operands of the instruction being executed.
+    pub(super) fn operand_spans(&self) -> OperandSpans {
+        self.call_stack
+            .last()
+            .map(|frame| frame.code().operand_spans(self.ip.saturating_sub(1)))
+            .unwrap_or_default()
+    }
+
+    /// Error context pointing at the instruction being executed.
+    #[cold]
+    pub(super) fn error_context(&self) -> ErrorContext {
+        self.source_ref.error_context(self.current_span())
+    }
+
+    #[cold]
+    pub(super) fn integer_overflow(&self, operation: &str) -> Box<WalrusError> {
+        Box::new(WalrusError::IntegerOverflow {
+            operation: operation.to_string(),
+            context: self.error_context(),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Exceptions
+    // ------------------------------------------------------------------
+
+    /// Whether `handler` still protects the code its frame is executing.
+    ///
+    /// Leaving a `try` block with `break`, `continue` or a jump does not pop
+    /// its handler, so handlers are validated against the frame's current
+    /// instruction when they are used rather than on every instruction.
+    fn handler_is_live(&self, handler: &ExceptionHandler) -> bool {
+        let depth = self.call_stack.len();
+        if handler.frame_index >= depth {
+            return false;
+        }
+        // The instruction the handler's frame is executing: the current one
+        // for the active frame, otherwise the call it is waiting on.
+        let next_ip = if handler.frame_index + 1 == depth {
+            self.ip
         } else {
-            cell[0] = value;
-        }
-        Ok(())
+            self.call_stack[handler.frame_index + 1].return_ip
+        };
+        let ip = next_ip.saturating_sub(1);
+        handler.start_ip <= ip && ip < handler.end_ip
     }
 
-    /// Call a native stdlib function
-    pub(super) fn call_native(
-        &mut self,
-        native_fn: crate::function::NativeFunction,
-        args: Vec<Value>,
-        span: Span,
-    ) -> WalrusResult<Value> {
-        crate::native_registry::dispatch_native(self, native_fn, args, span)
-    }
-
-    /// Helper to extract string from Value
-    pub(crate) fn value_to_string(&self, value: Value, span: Span) -> WalrusResult<String> {
-        match value {
-            Value::String(key) => Ok(self.get_heap().get_string(key)?.to_string()),
-            _ => Err(WalrusError::TypeMismatch {
-                expected: "string".to_string(),
-                found: value.get_type().to_string(),
-                context: self.source_ref.error_context(span),
-            }),
-        }
-    }
-
-    /// Helper to extract int from Value
-    pub(crate) fn value_to_int(&self, value: Value, span: Span) -> WalrusResult<i64> {
-        match value {
-            Value::Int(n) => Ok(n),
-            _ => Err(WalrusError::TypeMismatch {
-                expected: "int".to_string(),
-                found: value.get_type().to_string(),
-                context: self.source_ref.error_context(span),
-            }),
-        }
-    }
-
-    /// Helper to extract numeric values (int or float) as f64
-    pub(crate) fn value_to_number(&self, value: Value, span: Span) -> WalrusResult<f64> {
-        match value {
-            Value::Int(n) => Ok(n as f64),
-            Value::Float(FloatOrd(f)) => Ok(f),
-            _ => Err(WalrusError::TypeMismatch {
-                expected: "number".to_string(),
-                found: value.get_type().to_string(),
-                context: self.source_ref.error_context(span),
-            }),
-        }
-    }
-
-    /// Normalize an index (supports negative indices) against a character length.
-    pub(super) fn normalize_index(index: i64, len: usize) -> Option<usize> {
-        let len = len as i64;
-        let normalized = if index < 0 { index + len } else { index };
-        if normalized < 0 || normalized >= len {
-            None
-        } else {
-            Some(normalized as usize)
-        }
-    }
-
-    /// Convert a character index to a byte offset.
-    /// Returns `s.len()` when `char_index` is exactly one-past-the-end.
-    pub(super) fn char_to_byte_offset(s: &str, char_index: usize) -> Option<usize> {
-        if char_index == 0 {
-            return Some(0);
-        }
-        if char_index == s.chars().count() {
-            return Some(s.len());
-        }
-        s.char_indices().nth(char_index).map(|(offset, _)| offset)
-    }
-
-    /// Remove handlers that are no longer reachable from the current execution point.
+    /// Drop handlers on top of the handler stack that no longer apply.
     pub(super) fn prune_exception_handlers(&mut self) {
-        if self.exception_handlers.is_empty() {
-            return;
-        }
-
-        let current_frame = self.current_frame_index();
-        while let Some(handler) = self.exception_handlers.last().copied() {
-            let stale_frame = handler.frame_index > current_frame;
-            let out_of_range_in_frame = handler.frame_index == current_frame
-                && (self.ip < handler.start_ip || self.ip >= handler.end_ip);
-
-            if stale_frame || out_of_range_in_frame {
-                self.exception_handlers.pop();
-            } else {
+        while let Some(handler) = self.exception_handlers.last() {
+            if self.handler_is_live(handler) {
                 break;
             }
+            self.exception_handlers.pop();
         }
     }
 
-    /// Clear all handlers that belong to `frame_index` or deeper.
+    /// Remove every handler installed by `frame_index` or a deeper frame.
     pub(super) fn clear_exception_handlers_from_frame(&mut self, frame_index: usize) {
-        while let Some(handler) = self.exception_handlers.last().copied() {
-            if handler.frame_index >= frame_index {
-                self.exception_handlers.pop();
-            } else {
-                break;
-            }
+        while self
+            .exception_handlers
+            .last()
+            .is_some_and(|handler| handler.frame_index >= frame_index)
+        {
+            self.exception_handlers.pop();
         }
     }
 
-    /// Raise a thrown value, transferring control to the nearest active catch handler.
-    pub(super) fn throw_value(&mut self, value: Value, span: Span) -> WalrusResult<()> {
-        while let Some(handler) = self.exception_handlers.last().copied() {
-            if handler.frame_index > self.current_frame_index() {
-                self.exception_handlers.pop();
+    /// Transfer control to the innermost live `catch` block, passing it
+    /// `value`. Without one, the value becomes an uncaught error.
+    pub(super) fn throw_value(&mut self, value: Value) -> WalrusResult<()> {
+        while let Some(handler) = self.exception_handlers.pop() {
+            if !self.handler_is_live(&handler) {
                 continue;
             }
 
-            self.exception_handlers.pop();
-
-            while self.current_frame_index() > handler.frame_index {
-                let frame = self
-                    .call_stack
-                    .pop()
-                    .expect("Call stack should never be empty while unwinding");
-                self.locals.truncate(frame.frame_pointer);
-                self.stack.truncate(frame.stack_pointer);
-                self.stack_origins.truncate(frame.stack_pointer);
-            }
-
-            self.locals.truncate(handler.locals_len);
+            self.call_stack.truncate(handler.frame_index + 1);
             self.stack.truncate(handler.stack_len);
-            self.stack_origins.truncate(handler.stack_len);
             self.ip = handler.catch_ip;
             self.push(value);
             return Ok(());
         }
 
-        let message = self.stringify_value(value)?;
-        Err(WalrusError::ThrownValue {
-            message,
+        Err(Box::new(WalrusError::ThrownValue {
+            message: self.heap.stringify(value)?,
+            context: self.error_context(),
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Argument conversion for native functions
+    // ------------------------------------------------------------------
+
+    pub(crate) fn value_to_string(&self, value: Value, span: Span) -> WalrusResult<String> {
+        match value {
+            Value::String(key) => Ok(self.heap.get_string(key)?.to_string()),
+            _ => Err(self.type_mismatch("string", value, span)),
+        }
+    }
+
+    pub(crate) fn value_to_int(&self, value: Value, span: Span) -> WalrusResult<i64> {
+        match value {
+            Value::Int(n) => Ok(n),
+            _ => Err(self.type_mismatch("int", value, span)),
+        }
+    }
+
+    /// Ints and floats as `f64`.
+    pub(crate) fn value_to_number(&self, value: Value, span: Span) -> WalrusResult<f64> {
+        match value {
+            Value::Int(n) => Ok(n as f64),
+            Value::Float(f) => Ok(f.get()),
+            _ => Err(self.type_mismatch("number", value, span)),
+        }
+    }
+
+    fn type_mismatch(&self, expected: &str, found: Value, span: Span) -> Box<WalrusError> {
+        Box::new(WalrusError::TypeMismatch {
+            expected: expected.to_string(),
+            found: found.get_type().to_string(),
             context: self.source_ref.error_context(span),
         })
     }
+}
 
-    #[inline(always)]
-    pub(super) fn push(&mut self, value: Value) {
-        self.stack.push(value);
-        self.stack_origins.push(self.current_span);
+/// `values.push(value)`, keeping `value` in registers.
+///
+/// `Vec::push` may call out to grow the vector, so the value has to survive
+/// that call: it is spilled to the native stack and copied back with one
+/// 16-byte load, which stalls on the two 8-byte stores that usually just
+/// produced it. Checking the capacity first lets the compiler drop the grow
+/// path from the common case.
+#[inline(always)]
+pub(super) fn push_value(values: &mut Vec<Value>, value: Value) {
+    if values.len() < values.capacity() {
+        values.push(value);
+    } else {
+        push_value_and_grow(values, value);
     }
+}
 
-    #[inline(always)]
-    pub(super) fn push_with_origin(&mut self, value: Value, origin: Span) {
-        self.stack.push(value);
-        self.stack_origins.push(origin);
-    }
-
-    #[inline]
-    pub(super) fn pop(&mut self, op: Opcode, span: Span) -> WalrusResult<Value> {
-        self.pop_with_origin(op, span).map(|(value, _)| value)
-    }
-
-    #[inline]
-    pub(super) fn pop_with_origin(
-        &mut self,
-        op: Opcode,
-        span: Span,
-    ) -> WalrusResult<(Value, Span)> {
-        let Some(value) = self.stack.pop() else {
-            return Err(self.stack_underflow(op, span));
-        };
-        let origin = self.stack_origins.pop().unwrap_or_default();
-        Ok((value, origin))
-    }
-
-    #[inline]
-    pub(super) fn stack_underflow(&self, op: Opcode, span: Span) -> WalrusError {
-        WalrusError::StackUnderflow {
-            op,
-            context: self.source_ref.error_context(span),
-        }
-    }
-
-    /// Fast path pop - only use when stack is guaranteed to have values
-    #[inline(always)]
-    pub(super) fn pop_unchecked(&mut self) -> Value {
-        self.stack_origins.pop();
-        unsafe { self.stack.pop().unwrap_unchecked() }
-    }
-
-    #[inline(always)]
-    pub(super) fn pop_unchecked_with_origin(&mut self) -> (Value, Span) {
-        let origin = self.stack_origins.pop().unwrap_or_default();
-        let value = unsafe { self.stack.pop().unwrap_unchecked() };
-        (value, origin)
-    }
-
-    pub(super) fn pop_n(&mut self, n: usize, op: Opcode, span: Span) -> WalrusResult<Vec<Value>> {
-        if self.stack.len() < n {
-            return Err(self.stack_underflow(op, span));
-        }
-
-        let split_at = self.stack.len() - n;
-        self.stack_origins.truncate(split_at);
-        Ok(self.stack.split_off(split_at))
-    }
+#[cold]
+#[inline(never)]
+fn push_value_and_grow(values: &mut Vec<Value>, value: Value) {
+    values.push(value);
 }

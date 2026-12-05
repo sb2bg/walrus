@@ -1,0 +1,4 @@
+fn recurse : n {
+    return 1 + recurse(n + 1);
+}
+recurse(0);

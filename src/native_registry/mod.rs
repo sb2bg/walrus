@@ -49,6 +49,8 @@ pub const fn define_native_spec(
     }
 }
 
+/// Every native function, indexed by its `NativeFunction` discriminant so
+/// lookups on the call path are a single array access.
 pub static NATIVE_SPECS: Lazy<Vec<NativeSpec>> = Lazy::new(|| {
     let mut specs = Vec::new();
     specs.extend_from_slice(core::SPECS);
@@ -59,14 +61,20 @@ pub static NATIVE_SPECS: Lazy<Vec<NativeSpec>> = Lazy::new(|| {
     specs.extend_from_slice(http::SPECS);
     specs.extend_from_slice(math::SPECS);
     specs.extend_from_slice(json::SPECS);
+    specs.sort_by_key(|spec| spec.id as usize);
+    for (index, spec) in specs.iter().enumerate() {
+        assert_eq!(
+            spec.id as usize, index,
+            "native function {:?} is registered twice or a variant is missing a spec",
+            spec.id
+        );
+    }
     specs
 });
 
+#[inline]
 pub fn native_spec(function: NativeFunction) -> &'static NativeSpec {
-    NATIVE_SPECS
-        .iter()
-        .find(|spec| spec.id == function)
-        .expect("native function not registered")
+    &NATIVE_SPECS[function as usize]
 }
 
 pub fn module_functions(module: &str) -> Option<Vec<NativeFunction>> {
@@ -86,23 +94,22 @@ pub fn module_functions(module: &str) -> Option<Vec<NativeFunction>> {
 pub fn dispatch_native(
     vm: &mut VM<'_>,
     native_fn: NativeFunction,
-    args: Vec<Value>,
+    args: &[Value],
     span: Span,
 ) -> WalrusResult<Value> {
     let spec = native_spec(native_fn);
 
     if args.len() != spec.arity {
-        return Err(WalrusError::InvalidArgCount {
+        return Err(Box::new(WalrusError::InvalidArgCount {
             name: spec.name.to_string(),
             expected: spec.arity,
             got: args.len(),
             context: vm.source_ref().error_context(span),
-        });
+        }));
     }
 
-    let source_ref = vm.source_ref();
-    (spec.handler)(vm, &args, span)
-        .map_err(|err| err.with_call_site(source_ref.error_context(span)))
+    (spec.handler)(vm, args, span)
+        .map_err(|err| err.with_call_site(vm.source_ref().error_context(span)))
 }
 
 #[cfg(test)]

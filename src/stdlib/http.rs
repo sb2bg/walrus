@@ -247,23 +247,26 @@ pub fn http_build_response(
             || value.contains('\r')
             || value.contains('\n')
         {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: "http.response: header names/values must not contain newlines".to_string(),
-            });
+            }));
         }
 
-        let parsed_name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| WalrusError::GenericError {
+        let parsed_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            Box::new(WalrusError::GenericError {
                 message: format!("http.response: invalid header name '{name}'"),
-            })?;
-        let parsed_value = HeaderValue::from_str(value).map_err(|_| WalrusError::GenericError {
-            message: format!("http.response: invalid header value for '{name}'"),
+            })
+        })?;
+        let parsed_value = HeaderValue::from_str(value).map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: format!("http.response: invalid header value for '{name}'"),
+            })
         })?;
         header_map.append(parsed_name, parsed_value);
     }
 
     if !header_map.contains_key(CONTENT_LENGTH) {
-        let len = body.as_bytes().len().to_string();
+        let len = body.len().to_string();
         let len_value = HeaderValue::from_str(&len).expect("content-length is always valid");
         header_map.insert(CONTENT_LENGTH, len_value);
     }
@@ -284,11 +287,11 @@ pub fn http_build_response(
         builder = builder.header(name, value);
     }
 
-    let response = builder
-        .body(body.to_string())
-        .map_err(|err| WalrusError::GenericError {
+    let response = builder.body(body.to_string()).map_err(|err| {
+        Box::new(WalrusError::GenericError {
             message: format!("http.response: failed to build response: {err}"),
-        })?;
+        })
+    })?;
 
     Ok(serialize_http_response(&response))
 }
@@ -534,12 +537,16 @@ fn http_version_token(version: Version) -> &'static str {
 }
 
 fn status_code_from_i64(code: i64, context: &str) -> WalrusResult<StatusCode> {
-    let code_u16 = u16::try_from(code).map_err(|_| WalrusError::GenericError {
-        message: format!("{context}: invalid status code {code}"),
+    let code_u16 = u16::try_from(code).map_err(|_| {
+        Box::new(WalrusError::GenericError {
+            message: format!("{context}: invalid status code {code}"),
+        })
     })?;
 
-    StatusCode::from_u16(code_u16).map_err(|_| WalrusError::GenericError {
-        message: format!("{context}: invalid status code {code}"),
+    StatusCode::from_u16(code_u16).map_err(|_| {
+        Box::new(WalrusError::GenericError {
+            message: format!("{context}: invalid status code {code}"),
+        })
     })
 }
 

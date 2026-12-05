@@ -1,6 +1,7 @@
 import "std/io";
+import "std/sys";
 
-let path = "/tmp/walrus_ci_io_test.txt";
+let path = sys.env_get("WALRUS_TEST_TMP") + "/walrus_ci_io_test.txt";
 io.write_file(path, "abc");
 println(io.file_exists(path));
 println(io.read_file(path));

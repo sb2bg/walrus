@@ -10,6 +10,7 @@ This directory contains the language-level test suite for Walrus.
 - Optional `tests/fixtures/pass/*.exitcode`: expected process exit code for a fixture (defaults to success for pass fixtures)
 - Optional `*.env` sidecar file: fixture-specific environment variables (dotenv syntax)
 - Optional `*.stdin` sidecar file: bytes piped to program stdin before assertion
+- `WALRUS_TEST_TMP`: set for every run to a fresh empty directory; fixtures that write files put them there, so parallel runs never collide
 - `tests/fixtures/fail/*.walrus`: programs that must report an error
 - `tests/fixtures/fail/*.stderr`: required stderr snippet for each failing program
 
@@ -19,7 +20,12 @@ This directory contains the language-level test suite for Walrus.
 cargo test --test language_suite
 ```
 
-This runs the fixture suite in VM mode (`walrus <file>`).
+This runs the fixture suite in VM mode (`walrus <file>`). Every fixture is a
+separate test; pass a filter to run a subset:
+
+```bash
+cargo test --test language_suite -- pass/async
+```
 
 ```bash
 cargo test --test language_suite --features jit

@@ -1,6 +1,7 @@
 import "std/io";
+import "std/sys";
 
-let path = "/tmp/walrus_ci_io_handles.txt";
+let path = sys.env_get("WALRUS_TEST_TMP") + "/walrus_ci_io_handles.txt";
 io.write_file(path, "line1\nline2");
 println(io.file_exists(path));
 

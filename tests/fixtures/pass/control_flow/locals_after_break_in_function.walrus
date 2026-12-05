@@ -1,0 +1,58 @@
+// Locals declared after loops that exit early must not be confused with the
+// loops' own variables.
+fn collect : limit {
+    for i in 0..10 {
+        let doubled = i * 2;
+        if i == limit {
+            break;
+        }
+    }
+    for item in [1, 2, 3] {
+        let tripled = item * 3;
+        if item == 2 {
+            break;
+        }
+    }
+    let result = [];
+    for n in 0..3 {
+        let fresh = n + 10;
+        result.push(: { return fresh; });
+    }
+    let values = [];
+    for f in result {
+        values.push(f());
+    }
+    return values;
+}
+
+println(collect(3));
+
+fn shadow : {
+    let x = 1;
+    if true {
+        let x = 2;
+        let y = x * 10;
+        println(y);
+    }
+    let z = x + 100;
+    return z;
+}
+
+println(shadow());
+
+// A recursive local function defined in a loop body.
+fn sum_factorials : n {
+    let total = 0;
+    for k in 1..(n + 1) {
+        fn fact : m {
+            if m <= 1 {
+                return 1;
+            }
+            return m * fact(m - 1);
+        }
+        total = total + fact(k);
+    }
+    return total;
+}
+
+println(sum_factorials(5));

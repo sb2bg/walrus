@@ -110,10 +110,10 @@ fn native_core_len(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
             let module = vm.get_heap().get_module(key)?;
             Ok(Value::Int(module.len() as i64))
         }
-        other => Err(WalrusError::NoLength {
+        other => Err(Box::new(WalrusError::NoLength {
             type_name: other.get_type().to_string(),
             context: vm.source_ref().error_context(span),
-        }),
+        })),
     }
 }
 
@@ -137,19 +137,18 @@ fn native_core_input(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResu
     print!("{prompt}");
     std::io::stdout()
         .flush()
-        .map_err(|source| WalrusError::IOError { source })?;
+        .map_err(|source| Box::new(WalrusError::IOError { source }))?;
 
     let mut input = String::new();
     std::io::stdin()
         .read_line(&mut input)
-        .map_err(|source| WalrusError::IOError { source })?;
+        .map_err(|source| Box::new(WalrusError::IOError { source }))?;
 
     Ok(vm.get_heap_mut().push(HeapValue::String(&input)))
 }
 
 fn native_core_gc(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    let roots = vm.collect_roots();
-    let result = vm.get_heap_mut().force_collect(&roots);
+    let result = vm.collect_garbage();
 
     let mut dict = FxHashMap::default();
     let heap = vm.get_heap_mut();
@@ -224,12 +223,12 @@ fn native_core_heap_stats(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> Walr
 fn native_core_gc_threshold(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let n = vm.value_to_int(args[0], span)?;
     if n <= 0 {
-        return Err(WalrusError::InvalidGcThresholdArg {
+        return Err(Box::new(WalrusError::InvalidGcThresholdArg {
             context: vm.source_ref().error_context(span),
-        });
+        }));
     }
 
-    let old = crate::gc::set_allocation_threshold(n as usize);
+    let old = vm.get_heap_mut().set_allocation_threshold(n as usize);
     Ok(Value::Int(old as i64))
 }
 

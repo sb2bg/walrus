@@ -5,10 +5,22 @@ on:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
   pull_request:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,5 +40,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.profile.name }}
       - name: Run tests
-        run: cargo test --verbose --all-targets ${{ matrix.profile.cargo_args }}
+        run: cargo test --locked --all-targets ${{ matrix.profile.cargo_args }}

@@ -1,4 +1,4 @@
-use crate::arenas::{DictKey, ListKey};
+use crate::arenas::{DictKey, ListKey, StringKey};
 use crate::source_ref::SourceMap;
 use crate::span::FileId;
 use crate::value::Value;
@@ -6,28 +6,35 @@ use crate::vm::instruction_set::InstructionSet;
 use std::fmt::Display;
 use std::rc::Rc;
 
+/// Binds functions exported from a module to that module's globals, so they
+/// keep resolving global names against their own module after being imported.
 #[derive(Debug, Clone)]
 pub struct VmModuleBinding {
     pub module_key: DictKey,
-    pub global_names: Rc<Vec<String>>,
-    pub global_values: Rc<Vec<Value>>,
+    /// Interned name of each global slot, indexed like the module's globals.
+    pub global_keys: Rc<[StringKey]>,
+    /// Values of the module's globals when it finished loading. Used for
+    /// globals that are not exported (such as the implicit `core` import).
+    pub global_values: Rc<[Value]>,
     pub source_map: SourceMap,
     pub file_id: FileId,
     pub source: Rc<str>,
     pub filename: Rc<str>,
 }
 
+/// A compiled Walrus function or closure. Heap function values and call
+/// frames share it through an `Rc`, so a call costs one reference count.
 #[derive(Debug, Clone)]
 pub struct VmFunction {
-    pub name: String,
+    pub name: Rc<str>,
     pub arity: usize,
     pub is_async: bool,
     pub code: Rc<InstructionSet>,
     pub module_binding: Option<Rc<VmModuleBinding>>,
     /// How to obtain this function's closed-over cells from its defining frame.
-    pub captures: Vec<CaptureSource>,
+    pub captures: Rc<[CaptureSource]>,
     /// Runtime cells captured by this particular closure instance.
-    pub upvalues: Vec<ListKey>,
+    pub upvalues: Rc<[ListKey]>,
     /// Receiver captured when an instance method is extracted as a value.
     pub bound_receiver: Option<Value>,
 }
@@ -39,38 +46,46 @@ pub enum CaptureSource {
 }
 
 impl VmFunction {
-    pub fn new(name: String, arity: usize, code: InstructionSet) -> Self {
-        Self::new_with_async(name, arity, code, false)
+    pub fn new(name: impl Into<Rc<str>>, arity: usize, code: InstructionSet) -> Self {
+        Self::new_with_async(name.into(), arity, code, false)
     }
 
-    pub fn new_async(name: String, arity: usize, code: InstructionSet) -> Self {
-        Self::new_with_async(name, arity, code, true)
+    pub fn new_async(name: impl Into<Rc<str>>, arity: usize, code: InstructionSet) -> Self {
+        Self::new_with_async(name.into(), arity, code, true)
     }
 
-    fn new_with_async(name: String, arity: usize, code: InstructionSet, is_async: bool) -> Self {
+    fn new_with_async(name: Rc<str>, arity: usize, code: InstructionSet, is_async: bool) -> Self {
         Self {
             name,
             arity,
             is_async,
             code: Rc::new(code),
             module_binding: None,
-            captures: Vec::new(),
-            upvalues: Vec::new(),
+            captures: Rc::from([]),
+            upvalues: Rc::from([]),
             bound_receiver: None,
         }
     }
 
     pub fn with_captures(mut self, captures: Vec<CaptureSource>) -> Self {
-        self.captures = captures;
+        self.captures = captures.into();
         self
     }
 
+    /// Number of arguments a caller supplies (excluding a bound receiver).
     pub fn call_arity(&self) -> usize {
         if self.bound_receiver.is_some() {
             self.arity.saturating_sub(1)
         } else {
             self.arity
         }
+    }
+
+    /// Whether a call with `argc` arguments simply enters this function: it
+    /// is synchronous, has no bound receiver and takes exactly `argc`.
+    #[inline]
+    pub fn is_plain_call(&self, argc: usize) -> bool {
+        self.arity == argc && !self.is_async && self.bound_receiver.is_none()
     }
 
     pub fn bind(mut self, receiver: Value) -> Self {
@@ -81,7 +96,7 @@ impl VmFunction {
 
 #[derive(Debug, Clone)]
 pub enum WalrusFunction {
-    Vm(VmFunction),
+    Vm(Rc<VmFunction>),
     Native(NativeFunction),
 }
 
@@ -228,33 +243,12 @@ impl NativeFunction {
 
 impl Display for WalrusFunction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                WalrusFunction::Vm(func) => {
-                    if func.is_async {
-                        format!("<async_function({})>", func.name)
-                    } else {
-                        format!("<function({})>", func.name)
-                    }
-                }
-                WalrusFunction::Native(func) => format!("<native_function({})>", func.name()),
+        match self {
+            WalrusFunction::Vm(func) if func.is_async => {
+                write!(f, "<async_function({})>", func.name)
             }
-        )
-    }
-}
-
-impl PartialEq for WalrusFunction {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (WalrusFunction::Vm(f1), WalrusFunction::Vm(f2)) => cmp(f1, f2),
-            (WalrusFunction::Native(f1), WalrusFunction::Native(f2)) => f1 == f2,
-            _ => false,
+            WalrusFunction::Vm(func) => write!(f, "<function({})>", func.name),
+            WalrusFunction::Native(func) => write!(f, "<native_function({})>", func.name()),
         }
     }
-}
-
-fn cmp<T>(a1: &T, a2: &T) -> bool {
-    std::ptr::eq(a1, a2)
 }

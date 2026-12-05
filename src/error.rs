@@ -332,10 +332,12 @@ pub fn parse_fstring<T>(
     spanned: Spanned<String>,
 ) -> Result<NodeKind, ParseError<usize, T, RecoveredParseError>> {
     use crate::ast::FStringPart;
-    use lalrpop_util::lalrpop_mod;
 
-    lalrpop_mod!(#[allow(clippy::all, unused_imports)] pub grammar);
-    let parser = grammar::ExpressionParser::new();
+    thread_local! {
+        // Building the parser compiles its lexer, so reuse one per thread.
+        static EXPRESSION_PARSER: crate::grammar::ExpressionParser =
+            crate::grammar::ExpressionParser::new();
+    }
 
     let raw = spanned.value();
     let normalized_raw;
@@ -519,7 +521,9 @@ pub fn parse_fstring<T>(
                 });
             }
 
-            match parser.parse(base_span.file_id(), &expr_str) {
+            let parsed =
+                EXPRESSION_PARSER.with(|parser| parser.parse(base_span.file_id(), &expr_str));
+            match parsed {
                 Ok(node) => {
                     // Adjust the span to reflect the actual position in the source file
                     let expr_span = node.span();
@@ -905,6 +909,15 @@ pub enum WalrusError {
     #[error("Division by zero")]
     DivisionByZero { context: ErrorContext },
 
+    #[error("Integer overflow in '{operation}'")]
+    IntegerOverflow {
+        operation: String,
+        context: ErrorContext,
+    },
+
+    #[error("Maximum call depth of {limit} exceeded")]
+    StackOverflow { limit: usize, context: ErrorContext },
+
     #[error("Cannot get length of non-indexable type '{type_name}'")]
     NoLength {
         type_name: String,
@@ -1122,15 +1135,15 @@ impl WalrusError {
         }
     }
 
-    pub fn with_call_site(self, context: ErrorContext) -> Self {
+    pub fn with_call_site(self: Box<Self>, context: ErrorContext) -> Box<Self> {
         if self.source_context().is_some() {
             return self;
         }
 
-        WalrusError::RuntimeError {
+        Box::new(WalrusError::RuntimeError {
             message: self.to_string(),
             context,
-        }
+        })
     }
 
     fn diagnostic_labels(&self, context: &ErrorContext) -> Vec<DiagnosticLabel> {
@@ -1230,6 +1243,8 @@ impl WalrusError {
                 }];
             }
             WalrusError::DivisionByZero { .. } => "division by zero",
+            WalrusError::IntegerOverflow { .. } => "result does not fit in a 64-bit integer",
+            WalrusError::StackOverflow { .. } => "this call exceeded the maximum call depth",
             WalrusError::NoLength { type_name, .. } => {
                 return vec![DiagnosticLabel {
                     span: context.span(),
@@ -1352,6 +1367,8 @@ impl WalrusError {
             AccessReleasedMemory,
             NotIterable,
             DivisionByZero,
+            IntegerOverflow,
+            StackOverflow,
             NoLength,
             StackUnderflow,
             InvalidInstruction,
@@ -1380,7 +1397,7 @@ pub fn parser_err_mapper(
     let context = |span| source_ref.error_context(span);
 
     match err {
-        ParseError::UnrecognizedEOF {
+        ParseError::UnrecognizedEof {
             expected: _,
             location,
         } => WalrusError::UnexpectedEndOfInput {

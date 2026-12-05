@@ -7,7 +7,7 @@
 //! 2. Implement the method logic
 //!
 //! Example: Adding a `clear` method to lists:
-//! ```rust
+//! ```ignore
 //! "clear" => {
 //!     check_arity("clear", 0, args.len(), span, source_ref)?;
 //!     list.clear();
@@ -31,12 +31,12 @@ fn check_arity(
     source_ref: &SourceRef<'_>,
 ) -> WalrusResult<()> {
     if got != expected {
-        Err(WalrusError::InvalidArgCount {
+        Err(Box::new(WalrusError::InvalidArgCount {
             name: method.to_string(),
             expected,
             got,
             context: source_ref.error_context(span),
-        })
+        }))
     } else {
         Ok(())
     }
@@ -46,10 +46,45 @@ fn check_dict_key(key: Value, span: Span, source_ref: &SourceRef<'_>) -> WalrusR
     if key.is_hashable_key() {
         Ok(())
     } else {
-        Err(WalrusError::UnhashableKey {
+        Err(Box::new(WalrusError::UnhashableKey {
             type_name: key.get_type().to_string(),
             context: source_ref.error_context(span),
-        })
+        }))
+    }
+}
+
+/// The string argument at `index`, or a type error.
+fn string_arg<'h>(
+    heap: &'h ValueHolder,
+    args: &[Value],
+    index: usize,
+    span: Span,
+    source_ref: &SourceRef<'_>,
+) -> WalrusResult<&'h str> {
+    match args[index] {
+        Value::String(sym) => heap.get_string(sym),
+        other => Err(Box::new(WalrusError::TypeMismatch {
+            expected: "string".to_string(),
+            found: other.get_type().to_string(),
+            context: source_ref.error_context(span),
+        })),
+    }
+}
+
+/// The int argument at `index`, or a type error.
+fn int_arg(
+    args: &[Value],
+    index: usize,
+    span: Span,
+    source_ref: &SourceRef<'_>,
+) -> WalrusResult<i64> {
+    match args[index] {
+        Value::Int(value) => Ok(value),
+        other => Err(Box::new(WalrusError::TypeMismatch {
+            expected: "int".to_string(),
+            found: other.get_type().to_string(),
+            context: source_ref.error_context(span),
+        })),
     }
 }
 
@@ -58,7 +93,7 @@ pub fn dispatch_list_method(
     heap: &mut ValueHolder,
     key: ListKey,
     method_sym: StringKey,
-    args: Vec<Value>,
+    args: &[Value],
     span: Span,
     source_ref: &SourceRef<'_>,
 ) -> WalrusResult<Value> {
@@ -74,8 +109,10 @@ pub fn dispatch_list_method(
         "pop" => {
             check_arity("pop", 0, args.len(), span, source_ref)?;
             let list = heap.get_mut_list(key)?;
-            list.pop().ok_or_else(|| WalrusError::EmptyListPop {
-                context: source_ref.error_context(span),
+            list.pop().ok_or_else(|| {
+                Box::new(WalrusError::EmptyListPop {
+                    context: source_ref.error_context(span),
+                })
             })
         }
         "len" => {
@@ -97,73 +134,52 @@ pub fn dispatch_list_method(
         }
         "contains" => {
             check_arity("contains", 1, args.len(), span, source_ref)?;
-            let list = heap.get_list(key)?.clone();
-            let mut found = false;
-            for value in list {
+            for &value in heap.get_list(key)? {
                 if heap.values_equal(value, args[0])? {
-                    found = true;
-                    break;
+                    return Ok(Value::bool(true));
                 }
             }
-            Ok(Value::Bool(found))
+            Ok(Value::bool(false))
         }
         "insert" => {
             check_arity("insert", 2, args.len(), span, source_ref)?;
-            let index = match args[0] {
-                Value::Int(i) => i,
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "int".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let index = int_arg(args, 0, span, source_ref)?;
             let list = heap.get_mut_list(key)?;
             let len = list.len() as i64;
             let index = if index < 0 { len + index } else { index };
             if index < 0 || index > len {
-                return Err(WalrusError::IndexOutOfBounds {
+                return Err(Box::new(WalrusError::IndexOutOfBounds {
                     index,
                     len: len as usize,
                     index_span: None,
                     context: source_ref.error_context(span),
-                });
+                }));
             }
             list.insert(index as usize, args[1]);
             Ok(Value::Void)
         }
         "remove" => {
             check_arity("remove", 1, args.len(), span, source_ref)?;
-            let index = match args[0] {
-                Value::Int(i) => i,
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "int".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let index = int_arg(args, 0, span, source_ref)?;
             let list = heap.get_mut_list(key)?;
             let len = list.len() as i64;
             let index = if index < 0 { len + index } else { index };
             if index < 0 || index >= len {
-                return Err(WalrusError::IndexOutOfBounds {
+                return Err(Box::new(WalrusError::IndexOutOfBounds {
                     index,
                     len: len as usize,
                     index_span: None,
                     context: source_ref.error_context(span),
-                });
+                }));
             }
             let removed = list.remove(index as usize);
             Ok(removed)
         }
-        _ => Err(WalrusError::MethodNotFound {
+        _ => Err(Box::new(WalrusError::MethodNotFound {
             type_name: "list".to_string(),
             method: method.to_string(),
             context: source_ref.error_context(span),
-        }),
+        })),
     }
 }
 
@@ -172,7 +188,7 @@ pub fn dispatch_string_method(
     heap: &mut ValueHolder,
     key: StringKey,
     method_sym: StringKey,
-    args: Vec<Value>,
+    args: &[Value],
     span: Span,
     source_ref: &SourceRef<'_>,
 ) -> WalrusResult<Value> {
@@ -204,100 +220,49 @@ pub fn dispatch_string_method(
         }
         "split" => {
             check_arity("split", 1, args.len(), span, source_ref)?;
-            let delimiter = match args[0] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
-            let s = heap.get_string(key)?.to_string();
-            let parts: Vec<&str> = s.split(&delimiter).collect();
+            let delimiter = string_arg(heap, args, 0, span, source_ref)?;
+            let parts: Vec<String> = heap
+                .get_string(key)?
+                .split(delimiter)
+                .map(str::to_string)
+                .collect();
             let part_values: Vec<Value> = parts
-                .into_iter()
+                .iter()
                 .map(|part| heap.push(HeapValue::String(part)))
                 .collect();
             Ok(heap.push(HeapValue::List(part_values)))
         }
         "starts_with" => {
             check_arity("starts_with", 1, args.len(), span, source_ref)?;
-            let prefix = match args[0] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let prefix = string_arg(heap, args, 0, span, source_ref)?;
             let s = heap.get_string(key)?;
-            Ok(Value::Bool(s.starts_with(&prefix)))
+            Ok(Value::bool(s.starts_with(prefix)))
         }
         "ends_with" => {
             check_arity("ends_with", 1, args.len(), span, source_ref)?;
-            let suffix = match args[0] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let suffix = string_arg(heap, args, 0, span, source_ref)?;
             let s = heap.get_string(key)?;
-            Ok(Value::Bool(s.ends_with(&suffix)))
+            Ok(Value::bool(s.ends_with(suffix)))
         }
         "contains" => {
             check_arity("contains", 1, args.len(), span, source_ref)?;
-            let needle = match args[0] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let needle = string_arg(heap, args, 0, span, source_ref)?;
             let s = heap.get_string(key)?;
-            Ok(Value::Bool(s.contains(&needle)))
+            Ok(Value::bool(s.contains(needle)))
         }
         "replace" => {
             check_arity("replace", 2, args.len(), span, source_ref)?;
-            let from = match args[0] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[0].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
-            let to = match args[1] {
-                Value::String(sym) => heap.get_string(sym)?.to_string(),
-                _ => {
-                    return Err(WalrusError::TypeMismatch {
-                        expected: "string".to_string(),
-                        found: args[1].get_type().to_string(),
-                        context: source_ref.error_context(span),
-                    });
-                }
-            };
+            let from = string_arg(heap, args, 0, span, source_ref)?;
+            let to = string_arg(heap, args, 1, span, source_ref)?;
             let s = heap.get_string(key)?;
-            let replaced = s.replace(&from, &to);
+            let replaced = s.replace(from, to);
             Ok(heap.push(HeapValue::String(&replaced)))
         }
-        _ => Err(WalrusError::MethodNotFound {
+        _ => Err(Box::new(WalrusError::MethodNotFound {
             type_name: "string".to_string(),
             method: method.to_string(),
             context: source_ref.error_context(span),
-        }),
+        })),
     }
 }
 
@@ -306,7 +271,7 @@ pub fn dispatch_dict_method(
     heap: &mut ValueHolder,
     key: DictKey,
     method_sym: StringKey,
-    args: Vec<Value>,
+    args: &[Value],
     span: Span,
     source_ref: &SourceRef<'_>,
 ) -> WalrusResult<Value> {
@@ -335,7 +300,7 @@ pub fn dispatch_dict_method(
             check_dict_key(args[0], span, source_ref)?;
             let dict = heap.get_dict(key)?;
             let found = dict.contains_key(&args[0]);
-            Ok(Value::Bool(found))
+            Ok(Value::bool(found))
         }
         "get" => {
             check_arity("get", 2, args.len(), span, source_ref)?;
@@ -361,10 +326,10 @@ pub fn dispatch_dict_method(
                 None => Ok(Value::Void),
             }
         }
-        _ => Err(WalrusError::MethodNotFound {
+        _ => Err(Box::new(WalrusError::MethodNotFound {
             type_name: "dict".to_string(),
             method: method.to_string(),
             context: source_ref.error_context(span),
-        }),
+        })),
     }
 }

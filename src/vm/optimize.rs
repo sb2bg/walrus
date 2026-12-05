@@ -6,8 +6,6 @@
 //! - (Future) Dead code elimination
 //! - (Future) Strength reduction
 
-use float_ord::FloatOrd;
-
 use crate::ast::{Node, NodeKind};
 use crate::value::Value;
 use crate::vm::opcode::Opcode;
@@ -84,93 +82,76 @@ pub fn try_fold_binop(left: &Node, op: Opcode, right: &Node) -> Option<Value> {
 /// Fold a binary operation on two constant values.
 fn fold_binary_op(left: Value, op: Opcode, right: Value) -> Option<Value> {
     match (left, op, right) {
-        // Integer arithmetic
-        (Value::Int(a), Opcode::Add, Value::Int(b)) => Some(Value::Int(a.wrapping_add(b))),
-        (Value::Int(a), Opcode::Subtract, Value::Int(b)) => Some(Value::Int(a.wrapping_sub(b))),
-        (Value::Int(a), Opcode::Multiply, Value::Int(b)) => Some(Value::Int(a.wrapping_mul(b))),
+        // Integer arithmetic. An operation that would overflow is left to the
+        // runtime, which raises the error at the right source location.
+        (Value::Int(a), Opcode::Add, Value::Int(b)) => a.checked_add(b).map(Value::Int),
+        (Value::Int(a), Opcode::Subtract, Value::Int(b)) => a.checked_sub(b).map(Value::Int),
+        (Value::Int(a), Opcode::Multiply, Value::Int(b)) => a.checked_mul(b).map(Value::Int),
         (Value::Int(a), Opcode::Divide, Value::Int(b)) if b != 0 => {
-            Some(Value::Int(a.wrapping_div(b)))
+            a.checked_div(b).map(Value::Int)
         }
         (Value::Int(a), Opcode::Modulo, Value::Int(b)) if b != 0 => {
-            Some(Value::Int(a.wrapping_rem(b)))
+            Some(Value::Int(super::ops::int_rem(a, b)))
         }
         (Value::Int(a), Opcode::Power, Value::Int(b)) if b >= 0 => {
-            Some(Value::Int(a.wrapping_pow(b as u32)))
+            super::ops::checked_int_pow(a, b).map(Value::Int)
         }
 
         // Float arithmetic
-        (Value::Float(FloatOrd(a)), Opcode::Add, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a + b)))
+        (Value::Float(a), Opcode::Add, Value::Float(b)) => Some(Value::float(a.get() + b.get())),
+        (Value::Float(a), Opcode::Subtract, Value::Float(b)) => {
+            Some(Value::float(a.get() - b.get()))
         }
-        (Value::Float(FloatOrd(a)), Opcode::Subtract, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a - b)))
+        (Value::Float(a), Opcode::Multiply, Value::Float(b)) => {
+            Some(Value::float(a.get() * b.get()))
         }
-        (Value::Float(FloatOrd(a)), Opcode::Multiply, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a * b)))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::Divide, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a / b)))
-        }
+        (Value::Float(a), Opcode::Divide, Value::Float(b)) => Some(Value::float(a.get() / b.get())),
 
         // Mixed int/float arithmetic
-        (Value::Int(a), Opcode::Add, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a as f64 + b)))
+        (Value::Int(a), Opcode::Add, Value::Float(b)) => Some(Value::float(a as f64 + b.get())),
+        (Value::Float(a), Opcode::Add, Value::Int(b)) => Some(Value::float(a.get() + b as f64)),
+        (Value::Int(a), Opcode::Subtract, Value::Float(b)) => {
+            Some(Value::float(a as f64 - b.get()))
         }
-        (Value::Float(FloatOrd(a)), Opcode::Add, Value::Int(b)) => {
-            Some(Value::Float(FloatOrd(a + b as f64)))
+        (Value::Float(a), Opcode::Subtract, Value::Int(b)) => {
+            Some(Value::float(a.get() - b as f64))
         }
-        (Value::Int(a), Opcode::Subtract, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a as f64 - b)))
+        (Value::Int(a), Opcode::Multiply, Value::Float(b)) => {
+            Some(Value::float(a as f64 * b.get()))
         }
-        (Value::Float(FloatOrd(a)), Opcode::Subtract, Value::Int(b)) => {
-            Some(Value::Float(FloatOrd(a - b as f64)))
+        (Value::Float(a), Opcode::Multiply, Value::Int(b)) => {
+            Some(Value::float(a.get() * b as f64))
         }
-        (Value::Int(a), Opcode::Multiply, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a as f64 * b)))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::Multiply, Value::Int(b)) => {
-            Some(Value::Float(FloatOrd(a * b as f64)))
-        }
-        (Value::Int(a), Opcode::Divide, Value::Float(FloatOrd(b))) => {
-            Some(Value::Float(FloatOrd(a as f64 / b)))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::Divide, Value::Int(b)) => {
-            Some(Value::Float(FloatOrd(a / b as f64)))
-        }
+        (Value::Int(a), Opcode::Divide, Value::Float(b)) => Some(Value::float(a as f64 / b.get())),
+        (Value::Float(a), Opcode::Divide, Value::Int(b)) => Some(Value::float(a.get() / b as f64)),
 
         // Integer comparisons
-        (Value::Int(a), Opcode::Equal, Value::Int(b)) => Some(Value::Bool(a == b)),
-        (Value::Int(a), Opcode::NotEqual, Value::Int(b)) => Some(Value::Bool(a != b)),
-        (Value::Int(a), Opcode::Less, Value::Int(b)) => Some(Value::Bool(a < b)),
-        (Value::Int(a), Opcode::LessEqual, Value::Int(b)) => Some(Value::Bool(a <= b)),
-        (Value::Int(a), Opcode::Greater, Value::Int(b)) => Some(Value::Bool(a > b)),
-        (Value::Int(a), Opcode::GreaterEqual, Value::Int(b)) => Some(Value::Bool(a >= b)),
+        (Value::Int(a), Opcode::Equal, Value::Int(b)) => Some(Value::bool(a == b)),
+        (Value::Int(a), Opcode::NotEqual, Value::Int(b)) => Some(Value::bool(a != b)),
+        (Value::Int(a), Opcode::Less, Value::Int(b)) => Some(Value::bool(a < b)),
+        (Value::Int(a), Opcode::LessEqual, Value::Int(b)) => Some(Value::bool(a <= b)),
+        (Value::Int(a), Opcode::Greater, Value::Int(b)) => Some(Value::bool(a > b)),
+        (Value::Int(a), Opcode::GreaterEqual, Value::Int(b)) => Some(Value::bool(a >= b)),
 
         // Float comparisons
-        (Value::Float(FloatOrd(a)), Opcode::Equal, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a == b))
+        // Equality matches the VM's (`F64` equality); ordering uses IEEE
+        // comparisons like the VM, so comparisons with NaN are false.
+        (Value::Float(a), Opcode::Equal, Value::Float(b)) => Some(Value::bool(a == b)),
+        (Value::Float(a), Opcode::NotEqual, Value::Float(b)) => Some(Value::bool(a != b)),
+        (Value::Float(a), Opcode::Less, Value::Float(b)) => Some(Value::bool(a.get() < b.get())),
+        (Value::Float(a), Opcode::LessEqual, Value::Float(b)) => {
+            Some(Value::bool(a.get() <= b.get()))
         }
-        (Value::Float(FloatOrd(a)), Opcode::NotEqual, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a != b))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::Less, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a < b))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::LessEqual, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a <= b))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::Greater, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a > b))
-        }
-        (Value::Float(FloatOrd(a)), Opcode::GreaterEqual, Value::Float(FloatOrd(b))) => {
-            Some(Value::Bool(a >= b))
+        (Value::Float(a), Opcode::Greater, Value::Float(b)) => Some(Value::bool(a.get() > b.get())),
+        (Value::Float(a), Opcode::GreaterEqual, Value::Float(b)) => {
+            Some(Value::bool(a.get() >= b.get()))
         }
 
         // Boolean operations
-        (Value::Bool(a), Opcode::And, Value::Bool(b)) => Some(Value::Bool(a && b)),
-        (Value::Bool(a), Opcode::Or, Value::Bool(b)) => Some(Value::Bool(a || b)),
-        (Value::Bool(a), Opcode::Equal, Value::Bool(b)) => Some(Value::Bool(a == b)),
-        (Value::Bool(a), Opcode::NotEqual, Value::Bool(b)) => Some(Value::Bool(a != b)),
+        (Value::Bool(a), Opcode::And, Value::Bool(b)) => Some(Value::bool(a.get() && b.get())),
+        (Value::Bool(a), Opcode::Or, Value::Bool(b)) => Some(Value::bool(a.get() || b.get())),
+        (Value::Bool(a), Opcode::Equal, Value::Bool(b)) => Some(Value::bool(a.get() == b.get())),
+        (Value::Bool(a), Opcode::NotEqual, Value::Bool(b)) => Some(Value::bool(a.get() != b.get())),
 
         _ => None,
     }
@@ -181,20 +162,20 @@ fn fold_binary_op(left: Value, op: Opcode, right: Value) -> Option<Value> {
 pub fn try_get_constant(node: &Node) -> Option<Value> {
     match node.kind() {
         NodeKind::Int(v) => Some(Value::Int(*v)),
-        NodeKind::Float(v) => Some(Value::Float(*v)),
-        NodeKind::Bool(v) => Some(Value::Bool(*v)),
+        NodeKind::Float(v) => Some(Value::float(v.0)),
+        NodeKind::Bool(v) => Some(Value::bool(*v)),
 
         // Recursively fold nested binary operations
         NodeKind::BinOp(left, op, right) => try_fold_binop(left, *op, right),
 
         // Fold unary operations
         NodeKind::UnaryOp(Opcode::Negate, inner) => match try_get_constant(inner)? {
-            Value::Int(v) => Some(Value::Int(v.wrapping_neg())),
-            Value::Float(FloatOrd(v)) => Some(Value::Float(FloatOrd(-v))),
+            Value::Int(v) => v.checked_neg().map(Value::Int),
+            Value::Float(v) => Some(Value::float(-v.get())),
             _ => None,
         },
         NodeKind::UnaryOp(Opcode::Not, inner) => match try_get_constant(inner)? {
-            Value::Bool(v) => Some(Value::Bool(!v)),
+            Value::Bool(v) => Some(Value::bool(!v.get())),
             _ => None,
         },
 
@@ -207,9 +188,9 @@ pub fn try_fold_unary(op: Opcode, operand: &Node) -> Option<Value> {
     let val = try_get_constant(operand)?;
 
     match (op, val) {
-        (Opcode::Negate, Value::Int(v)) => Some(Value::Int(v.wrapping_neg())),
-        (Opcode::Negate, Value::Float(FloatOrd(v))) => Some(Value::Float(FloatOrd(-v))),
-        (Opcode::Not, Value::Bool(v)) => Some(Value::Bool(!v)),
+        (Opcode::Negate, Value::Int(v)) => v.checked_neg().map(Value::Int),
+        (Opcode::Negate, Value::Float(v)) => Some(Value::float(-v.get())),
+        (Opcode::Not, Value::Bool(v)) => Some(Value::bool(!v.get())),
         _ => None,
     }
 }

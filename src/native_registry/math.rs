@@ -1,5 +1,3 @@
-use float_ord::FloatOrd;
-
 use crate::WalrusResult;
 use crate::error::WalrusError;
 use crate::function::NativeFunction;
@@ -348,36 +346,38 @@ pub static SPECS: &[NativeSpec] = &[
     ),
 ];
 fn native_math_pi(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(std::f64::consts::PI)))
+    Ok(Value::float(std::f64::consts::PI))
 }
 
 fn native_math_e(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(std::f64::consts::E)))
+    Ok(Value::float(std::f64::consts::E))
 }
 
 fn native_math_tau(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(std::f64::consts::TAU)))
+    Ok(Value::float(std::f64::consts::TAU))
 }
 
 fn native_math_inf(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(f64::INFINITY)))
+    Ok(Value::float(f64::INFINITY))
 }
 
 fn native_math_nan(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(f64::NAN)))
+    Ok(Value::float(f64::NAN))
 }
 
 fn native_math_abs(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::Int(n) => {
-            let abs = n.checked_abs().ok_or_else(|| WalrusError::GenericError {
-                message: "math.abs: overflow for i64::MIN".to_string(),
+            let abs = n.checked_abs().ok_or_else(|| {
+                Box::new(WalrusError::GenericError {
+                    message: "math.abs: overflow for i64::MIN".to_string(),
+                })
             })?;
             Ok(Value::Int(abs))
         }
         _ => {
             let n = vm.value_to_number(args[0], span)?;
-            Ok(Value::Float(FloatOrd(n.abs())))
+            Ok(Value::float(n.abs()))
         }
     }
 }
@@ -388,9 +388,9 @@ fn native_math_sign(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult
         _ => {
             let n = vm.value_to_number(args[0], span)?;
             if n.is_nan() {
-                return Err(WalrusError::GenericError {
+                return Err(Box::new(WalrusError::GenericError {
                     message: "math.sign: cannot determine sign of NaN".to_string(),
-                });
+                }));
             }
             let sign = if n > 0.0 {
                 1
@@ -410,7 +410,7 @@ fn native_math_min(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
         _ => {
             let a = vm.value_to_number(args[0], span)?;
             let b = vm.value_to_number(args[1], span)?;
-            Ok(Value::Float(FloatOrd(a.min(b))))
+            Ok(Value::float(a.min(b)))
         }
     }
 }
@@ -421,7 +421,7 @@ fn native_math_max(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
         _ => {
             let a = vm.value_to_number(args[0], span)?;
             let b = vm.value_to_number(args[1], span)?;
-            Ok(Value::Float(FloatOrd(a.max(b))))
+            Ok(Value::float(a.max(b)))
         }
     }
 }
@@ -430,9 +430,9 @@ fn native_math_clamp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
     match (args[0], args[1], args[2]) {
         (Value::Int(v), Value::Int(min), Value::Int(max)) => {
             if min > max {
-                return Err(WalrusError::GenericError {
+                return Err(Box::new(WalrusError::GenericError {
                     message: format!("math.clamp: min ({min}) cannot be greater than max ({max})"),
-                });
+                }));
             }
             Ok(Value::Int(v.clamp(min, max)))
         }
@@ -441,14 +441,14 @@ fn native_math_clamp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
             let min = vm.value_to_number(args[1], span)?;
             let max = vm.value_to_number(args[2], span)?;
             if v.is_nan() || min.is_nan() || max.is_nan() {
-                return Err(WalrusError::GenericError {
+                return Err(Box::new(WalrusError::GenericError {
                     message: "math.clamp: NaN is not supported".to_string(),
-                });
+                }));
             }
             if min > max {
-                return Err(WalrusError::GenericError {
+                return Err(Box::new(WalrusError::GenericError {
                     message: format!("math.clamp: min ({min}) cannot be greater than max ({max})"),
-                });
+                }));
             }
             let clamped = if v < min {
                 min
@@ -457,7 +457,7 @@ fn native_math_clamp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
             } else {
                 v
             };
-            Ok(Value::Float(FloatOrd(clamped)))
+            Ok(Value::float(clamped))
         }
     }
 }
@@ -465,57 +465,49 @@ fn native_math_clamp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
 fn native_math_floor(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::Int(n) => Ok(Value::Int(n)),
-        _ => Ok(Value::Float(FloatOrd(
-            vm.value_to_number(args[0], span)?.floor(),
-        ))),
+        _ => Ok(Value::float(vm.value_to_number(args[0], span)?.floor())),
     }
 }
 
 fn native_math_ceil(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::Int(n) => Ok(Value::Int(n)),
-        _ => Ok(Value::Float(FloatOrd(
-            vm.value_to_number(args[0], span)?.ceil(),
-        ))),
+        _ => Ok(Value::float(vm.value_to_number(args[0], span)?.ceil())),
     }
 }
 
 fn native_math_round(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::Int(n) => Ok(Value::Int(n)),
-        _ => Ok(Value::Float(FloatOrd(
-            vm.value_to_number(args[0], span)?.round(),
-        ))),
+        _ => Ok(Value::float(vm.value_to_number(args[0], span)?.round())),
     }
 }
 
 fn native_math_trunc(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::Int(n) => Ok(Value::Int(n)),
-        _ => Ok(Value::Float(FloatOrd(
-            vm.value_to_number(args[0], span)?.trunc(),
-        ))),
+        _ => Ok(Value::float(vm.value_to_number(args[0], span)?.trunc())),
     }
 }
 
 fn native_math_fract(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.fract())))
+    Ok(Value::float(value.fract()))
 }
 
 fn native_math_sqrt(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if value < 0.0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.sqrt: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.sqrt())))
+    Ok(Value::float(value.sqrt()))
 }
 
 fn native_math_cbrt(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.cbrt())))
+    Ok(Value::float(value.cbrt()))
 }
 
 fn native_math_pow(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -523,11 +515,11 @@ fn native_math_pow(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
     let exponent = vm.value_to_number(args[1], span)?;
     let result = base.powf(exponent);
     if !result.is_finite() {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: "math.pow: result is not finite".to_string(),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(result)))
+    Ok(Value::float(result))
 }
 
 fn native_math_hypot(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -535,114 +527,114 @@ fn native_math_hypot(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResul
     let y = vm.value_to_number(args[1], span)?;
     let result = x.hypot(y);
     if !result.is_finite() {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: "math.hypot: result is not finite".to_string(),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(result)))
+    Ok(Value::float(result))
 }
 
 fn native_math_sin(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.sin())))
+    Ok(Value::float(value.sin()))
 }
 
 fn native_math_cos(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.cos())))
+    Ok(Value::float(value.cos()))
 }
 
 fn native_math_tan(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.tan())))
+    Ok(Value::float(value.tan()))
 }
 
 fn native_math_asin(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if !(-1.0..=1.0).contains(&value) {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.asin: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.asin())))
+    Ok(Value::float(value.asin()))
 }
 
 fn native_math_acos(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if !(-1.0..=1.0).contains(&value) {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.acos: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.acos())))
+    Ok(Value::float(value.acos()))
 }
 
 fn native_math_atan(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.atan())))
+    Ok(Value::float(value.atan()))
 }
 
 fn native_math_atan2(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let y = vm.value_to_number(args[0], span)?;
     let x = vm.value_to_number(args[1], span)?;
-    Ok(Value::Float(FloatOrd(y.atan2(x))))
+    Ok(Value::float(y.atan2(x)))
 }
 
 fn native_math_exp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     let result = value.exp();
     if !result.is_finite() {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: "math.exp: result is not finite".to_string(),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(result)))
+    Ok(Value::float(result))
 }
 
 fn native_math_ln(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if value <= 0.0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.ln: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.ln())))
+    Ok(Value::float(value.ln()))
 }
 
 fn native_math_log2(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if value <= 0.0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.log2: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.log2())))
+    Ok(Value::float(value.log2()))
 }
 
 fn native_math_log10(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     if value <= 0.0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.log10: domain error for value {value}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.log10())))
+    Ok(Value::float(value.log10()))
 }
 
 fn native_math_log(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
     let base = vm.value_to_number(args[1], span)?;
     if value <= 0.0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.log: domain error for value {value}"),
-        });
+        }));
     }
     if base <= 0.0 || (base - 1.0).abs() < f64::EPSILON {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("math.log: invalid base {base}"),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(value.log(base))))
+    Ok(Value::float(value.log(base)))
 }
 
 fn native_math_lerp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -651,36 +643,36 @@ fn native_math_lerp(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult
     let t = vm.value_to_number(args[2], span)?;
     let result = a + (b - a) * t;
     if !result.is_finite() {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: "math.lerp: result is not finite".to_string(),
-        });
+        }));
     }
-    Ok(Value::Float(FloatOrd(result)))
+    Ok(Value::float(result))
 }
 
 fn native_math_degrees(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.to_degrees())))
+    Ok(Value::float(value.to_degrees()))
 }
 
 fn native_math_radians(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Float(FloatOrd(value.to_radians())))
+    Ok(Value::float(value.to_radians()))
 }
 
 fn native_math_is_finite(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Bool(value.is_finite()))
+    Ok(Value::bool(value.is_finite()))
 }
 
 fn native_math_is_nan(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Bool(value.is_nan()))
+    Ok(Value::bool(value.is_nan()))
 }
 
 fn native_math_is_inf(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let value = vm.value_to_number(args[0], span)?;
-    Ok(Value::Bool(value.is_infinite()))
+    Ok(Value::bool(value.is_infinite()))
 }
 
 fn native_math_seed(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -690,11 +682,11 @@ fn native_math_seed(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult
 }
 
 fn native_math_rand_float(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Float(FloatOrd(crate::stdlib::math_rand_float())))
+    Ok(Value::float(crate::stdlib::math_rand_float()))
 }
 
 fn native_math_rand_bool(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    Ok(Value::Bool(crate::stdlib::math_rand_bool()))
+    Ok(Value::bool(crate::stdlib::math_rand_bool()))
 }
 
 fn native_math_rand_int(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -706,7 +698,7 @@ fn native_math_rand_int(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusRe
 fn native_math_rand_range(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let min = vm.value_to_number(args[0], span)?;
     let max = vm.value_to_number(args[1], span)?;
-    Ok(Value::Float(FloatOrd(crate::stdlib::math_rand_range(
+    Ok(Value::float(crate::stdlib::math_rand_range(
         min, max, span,
-    )?)))
+    )?))
 }

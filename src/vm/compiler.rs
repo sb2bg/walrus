@@ -1,38 +1,38 @@
 use crate::WalrusResult;
-use crate::arenas::HeapValue;
+use crate::arenas::{HeapValue, ValueHolder};
 use crate::ast::FStringPart;
 use crate::ast::{Node, NodeKind};
 use crate::error::WalrusError;
 use crate::function::{CaptureSource, VmFunction, WalrusFunction};
 use crate::source_ref::SourceRef;
 use crate::span::Span;
-use crate::value::Value;
+use crate::value::{Bool, Value};
 use crate::vm::instruction_set::InstructionSet;
 use crate::vm::opcode::{Instruction, Opcode};
 use crate::vm::optimize;
+use crate::vm::peephole;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::rc::Rc;
 
 /// BytecodeEmitter compiles AST nodes into VM bytecode.
 ///
-/// # Architecture Notes
-///
-/// ## Scope and Locals
+/// # Scope and Locals
 /// The compiler tracks variable scopes using a depth counter and a symbol table.
 /// Local variables are indexed by their position in the `locals` vector, which
 /// is used by the VM at runtime. When a scope ends, `PopLocal` is emitted to
 /// clean up the locals vector.
 ///
-/// ## Function Compilation
-/// Functions are compiled into separate `InstructionSet`s with their own symbol
-/// tables. The VM creates a child VM for each function call, which provides
-/// isolation but is less efficient than a proper call frame stack.
+/// # Functions
+/// Each function is compiled into its own `InstructionSet` by a child emitter.
+/// At runtime a call pushes a call frame that shares the instruction set.
+/// Closures capture enclosing locals through cells (see `CaptureSource`).
 ///
-/// ## Future Improvements
-/// - Implement proper call frames with a frame pointer instead of child VMs
-/// - Add closure/upvalue support for nested function variable capture
-/// - Consider using Rc<InstructionSet> to avoid cloning on function calls
-pub struct BytecodeEmitter<'a> {
+/// # Heap
+/// Constants such as strings, function templates and struct definitions are
+/// allocated on the heap the program will run on, which the emitter borrows.
+pub struct BytecodeEmitter<'a, 'h> {
     instructions: InstructionSet,
+    heap: &'h mut ValueHolder,
     source_ref: SourceRef<'a>,
     depth: usize,                   // 0 = global scope, >0 = local scope
     loop_stack: Vec<LoopContext>,   // Track nested loops for break/continue
@@ -41,19 +41,23 @@ pub struct BytecodeEmitter<'a> {
     enclosing_bindings: FxHashMap<String, CaptureSource>,
     captures: Vec<CaptureSource>,
     capture_lookup: FxHashMap<String, u32>,
+    /// Local slots that closures defined in this code capture.
+    captured_slots: FxHashSet<u32>,
+    /// Record a line table and variable names for the debugger.
+    debug_info: bool,
 }
 
 struct LoopContext {
     start: usize,             // Address of loop start (for continue)
     breaks: Vec<usize>,       // Addresses of break jumps to patch
     has_stack_iterator: bool, // True if loop has an iterator on the operand stack (iterator-based for loops only)
-    locals_at_start: usize,   // Number of locals at loop body start (for continue cleanup)
 }
 
-impl<'a> BytecodeEmitter<'a> {
-    pub fn new(source_ref: SourceRef<'a>) -> Self {
+impl<'a, 'h> BytecodeEmitter<'a, 'h> {
+    pub fn new(source_ref: SourceRef<'a>, heap: &'h mut ValueHolder) -> Self {
         Self {
             instructions: InstructionSet::new(),
+            heap,
             source_ref,
             depth: 0, // Start at global scope
             loop_stack: Vec::new(),
@@ -62,18 +66,24 @@ impl<'a> BytecodeEmitter<'a> {
             enclosing_bindings: FxHashMap::default(),
             captures: Vec::new(),
             capture_lookup: FxHashMap::default(),
+            captured_slots: FxHashSet::default(),
+            debug_info: false,
         }
     }
 
-    pub fn new_with_globals(source_ref: SourceRef<'a>, global_names: &[String]) -> Self {
-        let mut emitter = Self::new(source_ref);
+    pub fn new_with_globals(
+        source_ref: SourceRef<'a>,
+        heap: &'h mut ValueHolder,
+        global_names: &[String],
+    ) -> Self {
+        let mut emitter = Self::new(source_ref, heap);
         for name in global_names {
             emitter.instructions.push_global(name.clone());
         }
         emitter
     }
 
-    fn new_child(&mut self, inherit_lexical_scope: bool) -> Self {
+    fn new_child(&mut self, inherit_lexical_scope: bool) -> BytecodeEmitter<'a, '_> {
         let mut enclosing_bindings = FxHashMap::default();
         if inherit_lexical_scope {
             for (index, local) in self.instructions.locals.iter_locals().enumerate() {
@@ -94,8 +104,9 @@ impl<'a> BytecodeEmitter<'a> {
             }
         }
 
-        Self {
+        BytecodeEmitter {
             instructions: InstructionSet::new_child_with_globals(self.instructions.globals.clone()),
+            heap: &mut *self.heap,
             source_ref: self.source_ref.clone(),
             depth: 1,               // Functions start at local scope depth 1
             loop_stack: Vec::new(), // Functions get their own loop stack
@@ -104,6 +115,18 @@ impl<'a> BytecodeEmitter<'a> {
             enclosing_bindings,
             captures: Vec::new(),
             capture_lookup: FxHashMap::default(),
+            captured_slots: FxHashSet::default(),
+            debug_info: false,
+        }
+    }
+
+    /// The captures of a nested function compiled by `child`, noting which
+    /// of this code's local slots they capture.
+    fn note_captures(&mut self, child_captures: &[CaptureSource]) {
+        for &source in child_captures {
+            if let CaptureSource::Local(slot) = source {
+                self.captured_slots.insert(slot);
+            }
         }
     }
 
@@ -119,7 +142,6 @@ impl<'a> BytecodeEmitter<'a> {
     }
 
     pub fn emit(&mut self, node: Node) -> WalrusResult<()> {
-        let kind = node.kind().to_string();
         let span = *node.span();
 
         match node.into_kind() {
@@ -144,7 +166,7 @@ impl<'a> BytecodeEmitter<'a> {
                 self.instructions.push(Instruction::new(opcode, span));
             }
             NodeKind::Float(value) => {
-                let index = self.instructions.push_constant(Value::Float(value));
+                let index = self.instructions.push_constant(Value::float(value.0));
                 let opcode = match index {
                     0 => Opcode::LoadConst0,
                     1 => Opcode::LoadConst1,
@@ -159,10 +181,7 @@ impl<'a> BytecodeEmitter<'a> {
                 ));
             }
             NodeKind::String(value) => {
-                let value = self
-                    .instructions
-                    .get_heap_mut()
-                    .push(HeapValue::String(&value));
+                let value = self.heap.push(HeapValue::String(&value));
                 let index = self.instructions.push_constant(value);
                 let opcode = match index {
                     0 => Opcode::LoadConst0,
@@ -179,8 +198,7 @@ impl<'a> BytecodeEmitter<'a> {
                     match part {
                         FStringPart::Literal(s) => {
                             // Push literal string constant
-                            let value =
-                                self.instructions.get_heap_mut().push(HeapValue::String(&s));
+                            let value = self.heap.push(HeapValue::String(&s));
                             let index = self.instructions.push_constant(value);
                             let opcode = match index {
                                 0 => Opcode::LoadConst0,
@@ -202,7 +220,7 @@ impl<'a> BytecodeEmitter<'a> {
 
                 if part_count == 0 {
                     // Ensure empty f-strings still push an empty string value.
-                    let value = self.instructions.get_heap_mut().push(HeapValue::String(""));
+                    let value = self.heap.push(HeapValue::String(""));
                     let index = self.instructions.push_constant(value);
                     let opcode = match index {
                         0 => Opcode::LoadConst0,
@@ -251,6 +269,9 @@ impl<'a> BytecodeEmitter<'a> {
                     .push(Instruction::new(Opcode::Dict(cap as u32), span));
             }
             NodeKind::Range(left, right) => {
+                let end_span = *right.span();
+                let start_span = left.as_ref().map_or(span, |left| *left.span());
+
                 // Right is always present
                 self.emit(*right)?;
 
@@ -260,8 +281,11 @@ impl<'a> BytecodeEmitter<'a> {
                     self.instructions.push(Instruction::new(Opcode::Void, span));
                 }
 
-                self.instructions
-                    .push(Instruction::new(Opcode::Range, span));
+                self.instructions.push_with_operands(
+                    Instruction::new(Opcode::Range, span),
+                    start_span,
+                    end_span,
+                );
             }
             NodeKind::Void => {
                 self.instructions.push(Instruction::new(Opcode::Void, span));
@@ -328,9 +352,11 @@ impl<'a> BytecodeEmitter<'a> {
                     }
                     _ => {
                         // Normal binary operations
+                        let (lhs, rhs) = (*left.span(), *right.span());
                         self.emit(*left)?;
                         self.emit(*right)?;
-                        self.instructions.push(Instruction::new(op, span));
+                        self.instructions
+                            .push_with_operands(Instruction::new(op, span), lhs, rhs);
                     }
                 }
             }
@@ -341,9 +367,11 @@ impl<'a> BytecodeEmitter<'a> {
                     return Ok(());
                 }
 
+                let operand = *node.span();
                 self.emit(*node)?;
 
-                self.instructions.push(Instruction::new(op, span));
+                self.instructions
+                    .push_with_operands(Instruction::new(op, span), operand, operand);
             }
             NodeKind::If(cond, then, otherwise) => {
                 self.emit(*cond)?;
@@ -378,13 +406,10 @@ impl<'a> BytecodeEmitter<'a> {
             NodeKind::While(cond, body) => {
                 let start = self.instructions.len();
 
-                // Push loop context - for while loops, body handles its own scoping,
-                // so locals_at_start is the current count
                 self.loop_stack.push(LoopContext {
                     start,
                     breaks: Vec::new(),
                     has_stack_iterator: false,
-                    locals_at_start: self.instructions.local_len(),
                 });
 
                 self.emit(*cond)?;
@@ -396,7 +421,6 @@ impl<'a> BytecodeEmitter<'a> {
 
                 self.emit(*body)?;
 
-                let back_edge = self.instructions.len();
                 self.instructions
                     .push(Instruction::new(Opcode::Jump(start as u32), span));
 
@@ -405,10 +429,6 @@ impl<'a> BytecodeEmitter<'a> {
                     jump,
                     Instruction::new(Opcode::JumpIfFalse(exit_ip as u32), span),
                 );
-
-                // JIT: Register the while loop for hot-spot detection
-                self.instructions
-                    .register_loop(start, back_edge, exit_ip, false);
 
                 // Pop loop context and patch break jumps
                 if let Some(loop_ctx) = self.loop_stack.pop() {
@@ -469,7 +489,6 @@ impl<'a> BytecodeEmitter<'a> {
                         start: jump,
                         breaks: Vec::new(),
                         has_stack_iterator: false,
-                        locals_at_start: self.instructions.local_len(),
                     });
 
                     self.emit(*body)?;
@@ -477,29 +496,19 @@ impl<'a> BytecodeEmitter<'a> {
                     let loop_ctx = self.loop_stack.pop();
 
                     // Only pop body locals, not range locals
-                    self.dec_depth(span);
+                    self.dec_depth();
 
-                    let back_edge = self.instructions.len();
                     self.instructions
                         .push(Instruction::new(Opcode::Jump(jump as u32), span));
 
-                    // Patch the ForRangeNext to jump past the loop AND pop 3 locals (range_start, range_end, var)
+                    // Patch the ForRangeNext to jump past the loop.
                     let end_pos = self.instructions.len();
                     self.instructions.set(
                         jump,
                         Instruction::new(Opcode::ForRangeNext(end_pos as u32, range_idx), span),
                     );
 
-                    // JIT: Register the range-based for loop for hot-spot detection
-                    // The header is at 'jump' where ForRangeNext is
-                    self.instructions
-                        .register_loop(jump, back_edge, end_pos, true);
-
-                    // Pop the 3 range locals at the end
-                    self.instructions
-                        .push(Instruction::new(Opcode::PopLocal(3), span));
-
-                    // Patch break jumps (they need to jump past the PopLocal too)
+                    // Patch break jumps
                     if let Some(loop_ctx) = loop_ctx {
                         let end = self.instructions.len();
                         for break_addr in loop_ctx.breaks {
@@ -508,7 +517,8 @@ impl<'a> BytecodeEmitter<'a> {
                         }
                     }
 
-                    // Remove the 3 locals from symbol table
+                    // The range locals go out of scope. Their slots are left
+                    // as they are, like every local slot (see `dec_depth`).
                     self.instructions.pop_locals(3);
                 } else {
                     // Generic iterator protocol path. IterNext branches on the
@@ -525,32 +535,22 @@ impl<'a> BytecodeEmitter<'a> {
 
                     self.inc_depth();
 
+                    // Each iteration gets a fresh loop variable.
                     let index = self.instructions.push_local(name);
-
                     self.instructions
-                        .push(Instruction::new(Opcode::StoreAt(index), span));
+                        .push(Instruction::new(Opcode::Define(index), span));
 
-                    // Push loop context AFTER defining loop variable
-                    // locals_at_start is the count including the loop variable,
-                    // so continue will pop body-declared vars but keep the loop var
                     self.loop_stack.push(LoopContext {
                         start: jump,
                         breaks: Vec::new(),
                         has_stack_iterator: true,
-                        locals_at_start: self.instructions.local_len(),
                     });
 
                     self.emit(*body)?;
 
-                    // Pop loop context before dec_depth so continue can reference it
                     let loop_ctx = self.loop_stack.pop();
+                    self.dec_depth();
 
-                    // Pop locals declared in the loop body (but not the loop variable itself)
-                    // This is crucial: without this, variables declared inside the loop body
-                    // would reuse their slots on subsequent iterations, seeing stale values
-                    self.dec_depth(span);
-
-                    let back_edge = self.instructions.len();
                     self.instructions
                         .push(Instruction::new(Opcode::Jump(jump as u32), span));
 
@@ -559,10 +559,6 @@ impl<'a> BytecodeEmitter<'a> {
                         jump,
                         Instruction::new(Opcode::IterNext(exit_ip as u32), span),
                     );
-
-                    // JIT: Register the iterator-based for loop for hot-spot detection
-                    self.instructions
-                        .register_loop(jump, back_edge, exit_ip, false);
 
                     // Patch break jumps
                     if let Some(loop_ctx) = loop_ctx {
@@ -592,14 +588,18 @@ impl<'a> BytecodeEmitter<'a> {
                 self.emit_anon_function_definition(args, *body, span, true)?;
             }
             NodeKind::FunctionCall(func, args) => {
-                self.emit_function_call(func, args, span, false)?;
+                self.emit_function_call(*func, args, span, false)?;
             }
             NodeKind::Index(node, index) => {
+                let (object_span, index_span) = (*node.span(), *index.span());
                 self.emit(*node)?;
                 self.emit(*index)?;
 
-                self.instructions
-                    .push(Instruction::new(Opcode::Index, span));
+                self.instructions.push_with_operands(
+                    Instruction::new(Opcode::Index, span),
+                    object_span,
+                    index_span,
+                );
             }
             NodeKind::Println(node) => {
                 self.emit(*node)?;
@@ -651,10 +651,10 @@ impl<'a> BytecodeEmitter<'a> {
                         .is_some_and(|methods| methods.contains(&name));
 
                     if !is_known_method {
-                        return Err(WalrusError::UndefinedVariable {
+                        return Err(Box::new(WalrusError::UndefinedVariable {
                             name,
                             context: self.source_ref.error_context(span),
-                        });
+                        }));
                     }
 
                     // Load the struct definition
@@ -670,10 +670,7 @@ impl<'a> BytecodeEmitter<'a> {
                         self.instructions.push(Instruction::new(opcode, span));
 
                         // Push the method name as a string
-                        let method_str = self
-                            .instructions
-                            .get_heap_mut()
-                            .push(HeapValue::String(&name));
+                        let method_str = self.heap.push(HeapValue::String(&name));
                         let index = self.instructions.push_constant(method_str);
                         let opcode = match index {
                             0 => Opcode::LoadConst0,
@@ -686,16 +683,16 @@ impl<'a> BytecodeEmitter<'a> {
                         self.instructions
                             .push(Instruction::new(Opcode::GetMethod, span));
                     } else {
-                        return Err(WalrusError::UndefinedVariable {
+                        return Err(Box::new(WalrusError::UndefinedVariable {
                             name,
                             context: self.source_ref.error_context(span),
-                        });
+                        }));
                     }
                 } else {
-                    return Err(WalrusError::UndefinedVariable {
+                    return Err(Box::new(WalrusError::UndefinedVariable {
                         name,
                         context: self.source_ref.error_context(span),
-                    });
+                    }));
                 }
             }
             NodeKind::Assign(name, node) => {
@@ -737,10 +734,10 @@ impl<'a> BytecodeEmitter<'a> {
                 } else if let Some(index) = self.instructions.resolve_global_index(name.value()) {
                     Target::Global(index as u32)
                 } else {
-                    return Err(WalrusError::UndefinedVariable {
+                    return Err(Box::new(WalrusError::UndefinedVariable {
                         name: name.value().to_string(),
                         context: self.source_ref.error_context(span),
-                    });
+                    }));
                 };
 
                 // Optimization: use specialized increment/decrement opcodes for local variables
@@ -775,9 +772,14 @@ impl<'a> BytecodeEmitter<'a> {
                         };
                         self.instructions.push(Instruction::new(opcode, span));
                         // Emit the right-hand side
+                        let rhs = *node.span();
                         self.emit(*node)?;
                         // Perform the operation
-                        self.instructions.push(Instruction::new(op, span));
+                        self.instructions.push_with_operands(
+                            Instruction::new(op, span),
+                            name.span(),
+                            rhs,
+                        );
                     }
                     _ => {
                         // Simple assignment (=), just emit the new value
@@ -832,7 +834,7 @@ impl<'a> BytecodeEmitter<'a> {
                     for node in nodes {
                         self.emit(node)?;
                     }
-                    self.dec_depth(span);
+                    self.dec_depth();
                 }
             }
             NodeKind::UnscopedStatements(nodes) => {
@@ -844,7 +846,7 @@ impl<'a> BytecodeEmitter<'a> {
                 // Check if this is a tail call (returning a function call directly)
                 if let NodeKind::FunctionCall(func, args) = node.kind().clone() {
                     // This is a tail call - emit TailCall instead of Call + Return
-                    self.emit_function_call(func, args, *node.span(), true)?;
+                    self.emit_function_call(*func, args, *node.span(), true)?;
                     return Ok(());
                 }
 
@@ -856,13 +858,6 @@ impl<'a> BytecodeEmitter<'a> {
             }
             NodeKind::Break => {
                 if let Some(loop_ctx) = self.loop_stack.last_mut() {
-                    // Pop any locals declared inside the loop body before breaking
-                    let current_locals = self.instructions.local_len();
-                    let to_pop = current_locals - loop_ctx.locals_at_start;
-                    if to_pop > 0 {
-                        self.instructions
-                            .push(Instruction::new(Opcode::PopLocal(to_pop as u32), span));
-                    }
                     // For iterator-based for-loops, pop the iterator from the stack before breaking
                     // Range-based for-loops don't have an iterator on the stack (they use locals)
                     if loop_ctx.has_stack_iterator {
@@ -874,28 +869,20 @@ impl<'a> BytecodeEmitter<'a> {
                         .push(Instruction::new(Opcode::Jump(0), span));
                     loop_ctx.breaks.push(jump_addr);
                 } else {
-                    return Err(WalrusError::BreakOutsideLoop {
+                    return Err(Box::new(WalrusError::BreakOutsideLoop {
                         context: self.source_ref.error_context(span),
-                    });
+                    }));
                 }
             }
             NodeKind::Continue => {
                 if let Some(loop_ctx) = self.loop_stack.last() {
-                    // Pop any locals declared inside the loop body before jumping back
-                    // This ensures the locals vector is in the correct state for the next iteration
-                    let current_locals = self.instructions.local_len();
-                    let to_pop = current_locals - loop_ctx.locals_at_start;
-                    if to_pop > 0 {
-                        self.instructions
-                            .push(Instruction::new(Opcode::PopLocal(to_pop as u32), span));
-                    }
                     // Jump back to the loop start
                     self.instructions
                         .push(Instruction::new(Opcode::Jump(loop_ctx.start as u32), span));
                 } else {
-                    return Err(WalrusError::ContinueOutsideLoop {
+                    return Err(Box::new(WalrusError::ContinueOutsideLoop {
                         context: self.source_ref.error_context(span),
-                    });
+                    }));
                 }
             }
             NodeKind::StructDefinition(name, members) => {
@@ -931,7 +918,6 @@ impl<'a> BytecodeEmitter<'a> {
 
                 // Process struct members (methods)
                 for member in members {
-                    let member_kind = member.kind().to_string();
                     match member.into_kind() {
                         NodeKind::StructFunctionDefinition(method_name, args, body) => {
                             // Create a child emitter for the method with struct context
@@ -952,29 +938,27 @@ impl<'a> BytecodeEmitter<'a> {
                             emitter.emit_return(span);
 
                             // Create the method function
-                            let func = crate::function::WalrusFunction::Vm(
+                            let func = crate::function::WalrusFunction::Vm(Rc::new(
                                 crate::function::VmFunction::new(
                                     format!("{}::{}", name, method_name),
                                     arg_len,
                                     emitter.instruction_set(),
                                 ),
-                            );
+                            ));
 
-                            struct_def.add_method(method_name, func);
+                            let method_key = self.heap.intern(&method_name);
+                            struct_def.add_method(method_key, func);
                         }
-                        _ => {
-                            return Err(WalrusError::TodoError {
-                                message: format!("Unexpected struct member type: {}", member_kind),
-                            });
+                        other => {
+                            return Err(Box::new(WalrusError::GenericError {
+                                message: format!("Unexpected struct member type: {other}"),
+                            }));
                         }
                     }
                 }
 
                 // Push the struct definition to the heap
-                let struct_value = self
-                    .instructions
-                    .get_heap_mut()
-                    .push(HeapValue::StructDef(struct_def));
+                let struct_value = self.heap.push(HeapValue::StructDef(struct_def));
 
                 // Load the struct definition constant
                 let index = self.instructions.push_constant(struct_value);
@@ -986,31 +970,27 @@ impl<'a> BytecodeEmitter<'a> {
                 self.instructions.push(Instruction::new(opcode, span));
 
                 // Store the struct definition in the appropriate scope
-                if is_global {
-                    let struct_index = struct_global_index.unwrap();
-                    self.instructions
-                        .push(Instruction::new(Opcode::StoreGlobal(struct_index), span));
-                } else {
-                    self.define_variable(name, span)?;
+                match struct_global_index {
+                    Some(struct_index) => self
+                        .instructions
+                        .push(Instruction::new(Opcode::StoreGlobal(struct_index), span)),
+                    None => self.define_variable(name, span)?,
                 }
             }
             NodeKind::StructFunctionDefinition(name, _, _) => {
-                return Err(WalrusError::TodoError {
+                return Err(Box::new(WalrusError::GenericError {
                     message: format!(
                         "Struct function '{}' should only appear inside struct definitions",
                         name
                     ),
-                });
+                }));
             }
             NodeKind::MemberAccess(object, member) => {
                 // Emit the object (should be a struct definition or instance)
                 self.emit(*object)?;
 
                 // Push the member name as a string constant
-                let member_str = self
-                    .instructions
-                    .get_heap_mut()
-                    .push(HeapValue::String(&member));
+                let member_str = self.heap.push(HeapValue::String(&member));
                 let index = self.instructions.push_constant(member_str);
                 let opcode = match index {
                     0 => Opcode::LoadConst0,
@@ -1024,6 +1004,7 @@ impl<'a> BytecodeEmitter<'a> {
                     .push(Instruction::new(Opcode::GetMethod, span));
             }
             NodeKind::IndexAssign(object, index, value) => {
+                let (object_span, index_span) = (*object.span(), *index.span());
                 // Emit the object to index into
                 self.emit(*object)?;
                 // Emit the index
@@ -1031,8 +1012,11 @@ impl<'a> BytecodeEmitter<'a> {
                 // Emit the value to store
                 self.emit(*value)?;
                 // Emit the StoreIndex opcode (pops value, index, object; performs assignment)
-                self.instructions
-                    .push(Instruction::new(Opcode::StoreIndex, span));
+                self.instructions.push_with_operands(
+                    Instruction::new(Opcode::StoreIndex, span),
+                    object_span,
+                    index_span,
+                );
             }
             NodeKind::Throw(value) => {
                 self.emit(*value)?;
@@ -1067,7 +1051,7 @@ impl<'a> BytecodeEmitter<'a> {
                 self.inc_depth();
                 self.define_variable(catch_var, span)?;
                 self.emit(*catch_block)?;
-                self.dec_depth(span);
+                self.dec_depth();
 
                 let end_ip = self.instructions.len();
                 self.instructions.set(
@@ -1077,10 +1061,7 @@ impl<'a> BytecodeEmitter<'a> {
             }
             NodeKind::ModuleImport(module_name, alias) => {
                 // Push the module name as a string constant
-                let name_val = self
-                    .instructions
-                    .get_heap_mut()
-                    .push(HeapValue::String(&module_name));
+                let name_val = self.heap.push(HeapValue::String(&module_name));
                 let index = self.instructions.push_constant(name_val);
                 let opcode = match index {
                     0 => Opcode::LoadConst0,
@@ -1105,10 +1086,7 @@ impl<'a> BytecodeEmitter<'a> {
             NodeKind::PackageImport(package_name, alias) => {
                 // Lower package imports to "@package" module spec strings.
                 let module_spec = format!("@{package_name}");
-                let name_val = self
-                    .instructions
-                    .get_heap_mut()
-                    .push(HeapValue::String(&module_spec));
+                let name_val = self.heap.push(HeapValue::String(&module_spec));
                 let index = self.instructions.push_constant(name_val);
                 let opcode = match index {
                     0 => Opcode::LoadConst0,
@@ -1126,7 +1104,11 @@ impl<'a> BytecodeEmitter<'a> {
                     self.define_variable(var_name, span)?;
                 }
             }
-            _ => unimplemented!("{}", kind),
+            other => {
+                return Err(Box::new(WalrusError::GenericError {
+                    message: format!("Cannot compile '{other}' in this position"),
+                }));
+            }
         }
 
         Ok(())
@@ -1160,13 +1142,12 @@ impl<'a> BytecodeEmitter<'a> {
         self.instructions.inc_depth();
     }
 
-    fn dec_depth(&mut self, span: Span) {
-        let popped = self.instructions.dec_depth();
-
-        if popped > 0 {
-            self.instructions
-                .push(Instruction::new(Opcode::PopLocal(popped as u32), span));
-        }
+    /// Leave a block scope. Its variables go out of scope, but their slots
+    /// keep their values until a later variable reuses them or the call
+    /// returns: a frame's slots are allocated once (see
+    /// `InstructionSet::frame_size`), so leaving a scope costs nothing.
+    fn dec_depth(&mut self) {
+        self.instructions.dec_depth();
     }
 
     fn define_variable(&mut self, name: String, span: Span) -> WalrusResult<()> {
@@ -1176,10 +1157,9 @@ impl<'a> BytecodeEmitter<'a> {
             return Err(self.redefined_variable(name, span));
         }
 
-        self.instructions.push_local(name);
-
+        let index = self.instructions.push_local(name);
         self.instructions
-            .push(Instruction::new(Opcode::Store, span));
+            .push(Instruction::new(Opcode::Define(index), span));
         Ok(())
     }
 
@@ -1195,11 +1175,11 @@ impl<'a> BytecodeEmitter<'a> {
         Ok(())
     }
 
-    fn redefined_variable(&self, name: String, span: Span) -> WalrusError {
-        WalrusError::RedefinedVariable {
+    fn redefined_variable(&self, name: String, span: Span) -> Box<WalrusError> {
+        Box::new(WalrusError::RedefinedVariable {
             name,
             context: self.source_ref.error_context(span),
-        }
+        })
     }
 
     fn define_parameter(&mut self, name: String) {
@@ -1248,8 +1228,10 @@ impl<'a> BytecodeEmitter<'a> {
 
         let captures = emitter.captures.clone();
         let func_instructions = emitter.instruction_set();
-        self.instructions
-            .register_function(name.clone(), 0, arg_len);
+        self.note_captures(&captures);
+        // A function that calls itself captures its own slot, so the slot
+        // must hold a fresh cell, not one left by an earlier variable.
+        let captures_itself = captures.contains(&CaptureSource::Local(func_index));
 
         let vm_function = if is_async {
             VmFunction::new_async(name.clone(), arg_len, func_instructions).with_captures(captures)
@@ -1257,20 +1239,32 @@ impl<'a> BytecodeEmitter<'a> {
             VmFunction::new(name.clone(), arg_len, func_instructions).with_captures(captures)
         };
         let func = self
-            .instructions
-            .get_heap_mut()
-            .push(HeapValue::Function(WalrusFunction::Vm(vm_function)));
+            .heap
+            .push(HeapValue::Function(WalrusFunction::Vm(Rc::new(
+                vm_function,
+            ))));
 
         let index = self.instructions.push_constant(func);
-        self.instructions
-            .push(Instruction::new(Opcode::Closure(index), span));
-
         if is_global {
             self.instructions
+                .push(Instruction::new(Opcode::Closure(index), span));
+            self.instructions
                 .push(Instruction::new(Opcode::StoreGlobal(func_index), span));
-        } else {
+        } else if captures_itself {
+            // Start the variable before the closure captures it, then store
+            // the closure through the captured cell.
+            self.emit_void(span);
+            self.instructions
+                .push(Instruction::new(Opcode::Define(func_index), span));
+            self.instructions
+                .push(Instruction::new(Opcode::Closure(index), span));
             self.instructions
                 .push(Instruction::new(Opcode::StoreAt(func_index), span));
+        } else {
+            self.instructions
+                .push(Instruction::new(Opcode::Closure(index), span));
+            self.instructions
+                .push(Instruction::new(Opcode::Define(func_index), span));
         }
 
         Ok(())
@@ -1294,17 +1288,20 @@ impl<'a> BytecodeEmitter<'a> {
         emitter.emit_void(span);
         emitter.emit_return(span);
 
-        let name = format!("[{:p}]", &emitter.instructions);
+        let name = "<anonymous>";
         let captures = emitter.captures.clone();
+        let func_instructions = emitter.instruction_set();
+        self.note_captures(&captures);
         let vm_function = if is_async {
-            VmFunction::new_async(name, arg_len, emitter.instruction_set()).with_captures(captures)
+            VmFunction::new_async(name, arg_len, func_instructions).with_captures(captures)
         } else {
-            VmFunction::new(name, arg_len, emitter.instruction_set()).with_captures(captures)
+            VmFunction::new(name, arg_len, func_instructions).with_captures(captures)
         };
         let func = self
-            .instructions
-            .get_heap_mut()
-            .push(HeapValue::Function(WalrusFunction::Vm(vm_function)));
+            .heap
+            .push(HeapValue::Function(WalrusFunction::Vm(Rc::new(
+                vm_function,
+            ))));
 
         let index = self.instructions.push_constant(func);
         self.instructions
@@ -1318,7 +1315,7 @@ impl<'a> BytecodeEmitter<'a> {
     /// Otherwise emits regular Call opcode.
     fn emit_function_call(
         &mut self,
-        func: Box<Node>,
+        func: Node,
         args: Vec<Node>,
         span: Span,
         is_tail_call: bool,
@@ -1335,22 +1332,12 @@ impl<'a> BytecodeEmitter<'a> {
                 self.emit(arg)?;
             }
 
-            // Push the method name as a string constant
-            let method_str = self
-                .instructions
-                .get_heap_mut()
-                .push(HeapValue::String(method_name));
-            let index = self.instructions.push_constant(method_str);
-            let opcode = match index {
-                0 => Opcode::LoadConst0,
-                1 => Opcode::LoadConst1,
-                _ => Opcode::LoadConst(index),
-            };
-            self.instructions.push(Instruction::new(opcode, span));
-
-            // Emit CallMethod with argument count
-            self.instructions
-                .push(Instruction::new(Opcode::CallMethod(arg_len as u32), span));
+            let method_str = self.heap.push(HeapValue::String(method_name));
+            let name = self.instructions.push_constant(method_str);
+            self.instructions.push(Instruction::new(
+                Opcode::CallMethod(name, arg_len as u32),
+                span,
+            ));
 
             // Method calls can't be tail-optimized (for now)
             if is_tail_call {
@@ -1367,7 +1354,7 @@ impl<'a> BytecodeEmitter<'a> {
             self.emit(arg)?;
         }
 
-        self.emit(*func)?;
+        self.emit(func)?;
 
         if is_tail_call {
             self.instructions
@@ -1380,9 +1367,22 @@ impl<'a> BytecodeEmitter<'a> {
         Ok(())
     }
 
-    pub fn instruction_set(self) -> InstructionSet {
-        self.instructions.disassemble();
+    /// Finish compiling: fuse instruction sequences and, if requested, build
+    /// the debugger's line table for the final instruction stream.
+    pub fn instruction_set(mut self) -> InstructionSet {
+        self.instructions.lower_definitions(&self.captured_slots);
+        peephole::fuse(&mut self.instructions);
+        if self.debug_info {
+            self.build_debug_info();
+        }
+        self.instructions.log_disassembly();
         self.instructions
+    }
+
+    /// Record debug information (a line table and variable names) when the
+    /// instruction set is finished.
+    pub fn enable_debug_info(&mut self) {
+        self.debug_info = true;
     }
 
     pub fn emit_void(&mut self, span: Span) {
@@ -1397,10 +1397,10 @@ impl<'a> BytecodeEmitter<'a> {
     /// Emit a constant value (used by constant folding).
     fn emit_constant(&mut self, value: Value, span: Span) {
         match value {
-            Value::Bool(true) => {
+            Value::Bool(Bool::True) => {
                 self.instructions.push(Instruction::new(Opcode::True, span));
             }
-            Value::Bool(false) => {
+            Value::Bool(Bool::False) => {
                 self.instructions
                     .push(Instruction::new(Opcode::False, span));
             }
@@ -1418,7 +1418,7 @@ impl<'a> BytecodeEmitter<'a> {
 
     /// Build debug information for the instruction set.
     /// This maps instruction pointers to source line numbers and stores variable names.
-    pub fn build_debug_info(&mut self) {
+    fn build_debug_info(&mut self) {
         use crate::vm::instruction_set::{DebugInfo, LineTable};
 
         let source = self.source_ref.source();
@@ -1441,9 +1441,8 @@ impl<'a> BytecodeEmitter<'a> {
         let mut current_line: Option<usize> = None;
         let mut line_start_ip: usize = 0;
 
-        for (ip, instr) in self.instructions.instructions.iter().enumerate() {
-            let span = instr.span();
-            let line = byte_to_line(span.0);
+        for ip in 0..self.instructions.len() {
+            let line = byte_to_line(self.instructions.span(ip).0);
 
             match current_line {
                 None => {
@@ -1462,7 +1461,7 @@ impl<'a> BytecodeEmitter<'a> {
 
         // Close final line entry
         if let Some(line) = current_line {
-            line_table.add_entry(line, line_start_ip, self.instructions.instructions.len());
+            line_table.add_entry(line, line_start_ip, self.instructions.len());
         }
 
         // Copy variable names from symbol tables

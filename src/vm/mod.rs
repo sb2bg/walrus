@@ -1,86 +1,131 @@
-use std::cell::RefCell;
+//! The Walrus bytecode virtual machine.
+//!
+//! # Execution model
+//!
+//! The VM is a stack machine with one value stack shared by all call frames.
+//! A frame's locals are the fixed-size slice of the stack that starts at its
+//! `frame_pointer`, and expressions push and pop its operands above them. A
+//! call's arguments are pushed where the callee's first locals go, so entering
+//! a function copies nothing (as in Lua). Calls push a [`CallFrame`] instead
+//! of recursing on the native stack, so the depth of Walrus recursion is
+//! bounded by [`MAX_CALL_DEPTH`], not by the Rust stack.
+//!
+//! # Memory
+//!
+//! The VM owns the heap ([`ValueHolder`]). Garbage is only collected at
+//! safepoints (backward jumps and function entry) and the root set is built
+//! explicitly by [`VM::collect_roots`]: the running context, execution contexts
+//! set aside by the scheduler, globals, tasks, and the roots of any VM further
+//! up an import chain. Nothing on the heap is reachable through a Rust local
+//! at a safepoint, which is what makes this precise collection sound.
+//!
+//! # Layout of this module
+//!
+//! - `mod.rs`: the dispatch loop and simple opcodes.
+//! - `state.rs`: construction, stack and local access, roots, exceptions.
+//! - `calls.rs`: calls, returns, method dispatch and member access.
+//! - `ops.rs`: arithmetic, comparison and indexing.
+//! - `modules.rs`: globals, module bindings and imports.
+//! - `scheduler.rs`: async tasks and channels.
+//! - `methods.rs`: built-in methods of lists, strings and dicts.
+
 use std::collections::VecDeque;
-use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
-use float_ord::FloatOrd;
 use log::{debug, log_enabled};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use instruction_set::InstructionSet;
 
 use crate::WalrusResult;
-use crate::arenas::{DictKey, FuncKey, HeapValue};
+use crate::arenas::{HeapValue, ListKey, StructInstKey, TaskKey, ValueHolder};
 use crate::error::WalrusError;
-use crate::function::{CaptureSource, VmModuleBinding, WalrusFunction};
-use crate::iter::ValueIterator;
+use crate::function::VmFunction;
 use crate::jit::{HotSpotDetector, TypeProfile, WalrusType};
-use crate::range::RangeValue;
 use crate::source_ref::SourceRef;
-use crate::span::Span;
-use crate::value::{AsyncTask, IoChannel, IoResult, Value};
-use crate::vm::opcode::Opcode;
+use crate::value::Value;
+use crate::vm::opcode::{BinaryOp, Opcode};
 
+mod calls;
 pub mod compiler;
 mod debug_runtime;
 pub mod debugger;
 pub mod instruction_set;
 mod io_pool;
+#[cfg(feature = "jit")]
+mod jit_support;
 pub mod methods;
 mod modules;
 pub mod opcode;
+mod ops;
 pub mod optimize;
+mod peephole;
 mod scheduler;
 mod state;
 mod symbol_table;
 
-/// Represents a single call frame on the call stack.
-///
-/// Each function invocation creates a new CallFrame which tracks:
-/// - Where to return to after the function completes
-/// - Where this function's local variables start in the shared locals vector
-/// - Where the operand stack was at call time (for cleanup on return)
-/// - The function's bytecode (via Rc to avoid cloning)
-/// - The function name for debugging/stack traces
+/// Maximum number of nested Walrus calls. Deeper recursion raises a catchable
+/// error instead of exhausting memory.
+pub const MAX_CALL_DEPTH: usize = 100_000;
+
+/// One function invocation.
 #[derive(Debug, Clone)]
 struct CallFrame {
-    /// Instruction pointer to return to after this frame completes
+    /// Instruction to resume at in the caller.
     return_ip: usize,
-    /// Index into the shared `locals` vector where this frame's variables start
+    /// Index into the stack where this frame's locals start.
     frame_pointer: usize,
-    /// Index into the operand stack where this frame started (for cleanup on return)
+    /// Operand stack height to restore when this frame returns.
     stack_pointer: usize,
-    /// Reference to the function's InstructionSet (shared via Rc to avoid cloning)
-    instructions: Rc<InstructionSet>,
-    /// Function name for debugging and stack traces
-    function_name: String,
-    /// Optional value to return instead of the callee's explicit return value.
-    /// Used by struct constructors so `init` can return the new instance.
-    return_override: Option<Value>,
-    /// Optional module binding context for exported module VM functions.
-    module_binding: Option<Rc<VmModuleBinding>>,
-    /// The task that this frame is currently resolving via `await`, if any.
-    awaiting_task: Option<crate::arenas::TaskKey>,
-    /// Closed-over cells available to this invocation.
-    upvalues: Vec<crate::arenas::ListKey>,
+    /// The function being executed: its bytecode, name, closed-over cells
+    /// and, for functions defined in an imported module, the module whose
+    /// globals it reads.
+    function: Rc<VmFunction>,
+    /// Struct constructors return the new instance instead of the result
+    /// of `init`.
+    return_override: Option<StructInstKey>,
+    /// The task this frame completes when it returns (root frames of tasks).
+    awaiting_task: Option<TaskKey>,
+}
+
+const _: () = assert!(std::mem::size_of::<CallFrame>() == 48);
+
+impl CallFrame {
+    fn new(
+        function: Rc<VmFunction>,
+        return_ip: usize,
+        frame_pointer: usize,
+        stack_pointer: usize,
+    ) -> Self {
+        Self {
+            return_ip,
+            frame_pointer,
+            stack_pointer,
+            function,
+            return_override: None,
+            awaiting_task: None,
+        }
+    }
+
+    #[inline]
+    fn code(&self) -> &Rc<InstructionSet> {
+        &self.function.code
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ExceptionHandler {
     /// Frame index where this handler was installed.
     frame_index: usize,
-    /// Inclusive start IP for the protected lexical region.
+    /// Inclusive start of the protected instruction range.
     start_ip: usize,
-    /// Exclusive end IP for the protected lexical region (catch block start).
+    /// Exclusive end of the protected range (the catch block entry).
     end_ip: usize,
-    /// IP of the catch block entry.
+    /// Instruction where the catch block starts.
     catch_ip: usize,
-    /// Operand stack length to restore before entering catch.
+    /// Stack height to restore before entering the catch block.
     stack_len: usize,
-    /// Locals length to restore before entering catch.
-    locals_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +136,10 @@ enum TaskResolution {
     Cancelled,
 }
 
+/// Everything needed to resume a suspended computation.
 #[derive(Debug, Default, Clone)]
 struct ExecutionContext {
     stack: Vec<Value>,
-    stack_origins: Vec<Span>,
-    locals: Vec<Value>,
     call_stack: Vec<CallFrame>,
     exception_handlers: Vec<ExceptionHandler>,
     ip: usize,
@@ -104,90 +148,52 @@ struct ExecutionContext {
 #[derive(Debug, Clone)]
 struct SuspendedExecution {
     context: ExecutionContext,
-    waiting_on: crate::arenas::TaskKey,
+    waiting_on: TaskKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunSignal {
     Returned(Value),
-    Suspended(crate::arenas::TaskKey),
+    Suspended(TaskKey),
 }
 
-/// The Walrus Virtual Machine executes compiled bytecode.
-///
-/// # Architecture
-///
-/// ## Stack-Based Execution
-/// The VM uses a value stack for expression evaluation. Operations pop operands
-/// from the stack and push results back.
-///
-/// ## Local Variables
-/// Local variables are stored in a shared `locals` vector, indexed by compile-time
-/// assigned indices plus the current frame pointer. Each call frame has a frame_pointer
-/// that indicates where its local variables begin in this shared vector.
-///
-/// ## Call Frames
-/// Function calls use a call frame stack instead of creating child VMs. Each frame
-/// tracks:
-/// - `return_ip`: where to resume execution after the function returns
-/// - `frame_pointer`: where this frame's locals start in the shared locals vector
-/// - `instructions`: the function's bytecode (shared via Rc, avoiding clones)
-/// - `function_name`: for debugging and stack traces
-///
-/// This is more memory-efficient than creating child VMs and supports deep recursion.
-///
-/// ## Global Variables
-/// Globals are stored in a shared vector across all call frames.
-///
-/// ## Memory Model
-/// Heap-allocated values (strings, lists, dicts, functions) are stored in a global
-/// arena (`ARENA`) and referenced by keys. The VM never directly holds heap data,
-/// only keys that index into the arena.
-///
-/// ## JIT Compilation (Phase 2)
-/// A user-facing async channel for task-to-task communication.
-/// Single-threaded: uses Rc<RefCell<...>> since the VM is not Send.
-struct UserChannel {
-    buffer: Rc<RefCell<VecDeque<Value>>>,
-    closed: Rc<RefCell<bool>>,
-}
-
-/// The VM tracks type information and execution counts at key points:
-/// - Loop headers (for hot loop detection)
-/// - Function calls (for hot function detection)
-/// - Arithmetic operations (for type specialization)
-///
-/// When a loop becomes "hot" (>1000 iterations), it is compiled to native code
-/// using Cranelift and executed directly, bypassing the interpreter.
+/// The Walrus virtual machine. See the module documentation for an overview.
 pub struct VM<'a> {
-    stack: Vec<Value>,          // Operand stack for expression evaluation
-    stack_origins: Vec<Span>,   // Source span that produced each operand stack value
-    locals: Vec<Value>,         // Shared across all call frames
-    call_stack: Vec<CallFrame>, // Stack of call frames
+    // State of the running execution context.
+    /// Locals and operands of every frame. A frame's locals start at its
+    /// frame pointer, and its operands go above them.
+    stack: Vec<Value>,
+    call_stack: Vec<CallFrame>,
     exception_handlers: Vec<ExceptionHandler>,
-    ip: usize,            // Current instruction pointer
-    current_span: Span,   // Source span for the instruction currently executing
-    gc_poll_counter: u32, // Throttle GC checks to avoid per-instruction overhead
+    ip: usize,
+
+    heap: ValueHolder,
     globals: Vec<Value>,
     global_names: Vec<String>,
-    async_task_queue: VecDeque<crate::arenas::TaskKey>,
+    /// Roots owned by the VMs that are importing this one.
+    inherited_roots: Vec<Value>,
+    /// Contexts set aside while another one runs on this VM (for example the
+    /// caller of `asyncx.yield` while queued tasks run). They are GC roots.
+    saved_contexts: Vec<ExecutionContext>,
+
+    // Scheduler state.
+    async_task_queue: VecDeque<TaskKey>,
     suspended_main: Option<SuspendedExecution>,
-    suspended_tasks: FxHashMap<crate::arenas::TaskKey, SuspendedExecution>,
-    task_waiters: FxHashMap<crate::arenas::TaskKey, Vec<crate::arenas::TaskKey>>,
-    source_ref: SourceRef<'a>,
-    // I/O wakeup channel: worker threads send () to wake the event loop
+    suspended_tasks: FxHashMap<TaskKey, SuspendedExecution>,
+    task_waiters: FxHashMap<TaskKey, Vec<TaskKey>>,
+    /// Worker threads send `()` here to wake the event loop.
     io_wakeup_tx: mpsc::Sender<()>,
     io_wakeup_rx: mpsc::Receiver<()>,
-    // User-facing async channels for task-to-task communication
-    user_channels: Vec<UserChannel>,
-    // Debugger state
+
+    source_ref: SourceRef<'a>,
+
     debugger: Option<debugger::Debugger>,
     debug_mode: bool,
-    // JIT profiling
+
+    // JIT profiling and compilation.
     hotspot_detector: HotSpotDetector,
     type_profile: TypeProfile,
     profiling_enabled: bool,
-    // JIT compiler (Phase 2)
     #[cfg(feature = "jit")]
     jit_compiler: Option<crate::jit::JitCompiler>,
     #[cfg(feature = "jit")]
@@ -195,7 +201,14 @@ pub struct VM<'a> {
 }
 
 impl<'a> VM<'a> {
-    /// Run the VM and add stack trace information to any errors
+    /// Values on the stack: locals and operands.
+    #[cfg(test)]
+    pub(crate) fn stack_len(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Run the program to completion, driving the async scheduler whenever the
+    /// main context waits on a task.
     pub fn run(&mut self) -> WalrusResult<Value> {
         loop {
             match self.run_until_signal() {
@@ -213,7 +226,7 @@ impl<'a> VM<'a> {
                         }
 
                         if let Some(task_key) = self.next_runnable_task()? {
-                            self.run_pending_task_to_completion(task_key, Span::default())?;
+                            self.run_pending_task_to_completion(task_key)?;
                             continue;
                         }
 
@@ -225,2540 +238,696 @@ impl<'a> VM<'a> {
                     return if stack_trace.is_empty() {
                         Err(err)
                     } else {
-                        Err(WalrusError::RuntimeErrorWithStackTrace {
-                            error: Box::new(err),
+                        Err(Box::new(WalrusError::RuntimeErrorWithStackTrace {
+                            error: err,
                             stack_trace,
-                        })
+                        }))
                     };
                 }
             }
         }
     }
 
-    /// Execute until the current context returns or suspends, translating runtime
-    /// failures into catchable string values when a lexical handler is active.
+    /// Execute until the current context returns or suspends. Runtime errors
+    /// raised while a `try` block is active become catchable string values.
     fn run_until_signal(&mut self) -> WalrusResult<RunSignal> {
         loop {
             match self.run_inner() {
                 Err(err) if !self.exception_handlers.is_empty() => {
                     let message = err.to_string();
-                    let value = self.get_heap_mut().push(HeapValue::String(&message));
-                    self.throw_value(value, self.current_span)?;
+                    let value = self.heap.push(HeapValue::String(&message));
+                    self.throw_value(value)?;
                 }
                 outcome => return outcome,
             }
         }
     }
 
+    /// Run the dispatch loop. Tracing, profiling and the debugger run in a
+    /// separate instantiation, so the common case pays nothing for them.
     fn run_inner(&mut self) -> WalrusResult<RunSignal> {
-        let debug_logging_enabled = log_enabled!(log::Level::Debug);
-        let profiling_enabled = self.profiling_enabled;
+        if self.debug_mode || self.profiling_enabled || log_enabled!(log::Level::Debug) {
+            self.dispatch::<true>()
+        } else {
+            self.dispatch::<false>()
+        }
+    }
 
-        'vm: loop {
-            // Poll GC periodically instead of every instruction.
-            self.gc_poll_counter = self.gc_poll_counter.wrapping_add(1);
-            if self.gc_poll_counter & 0xFF == 0 {
-                self.maybe_collect_garbage();
-            }
+    /// The dispatch loop.
+    ///
+    /// The instruction pointer, the current frame's code and its frame
+    /// pointer are kept in locals. `self.ip` always holds the address of the
+    /// next instruction while one executes, for helpers that save it or
+    /// report errors; instructions that change frames update it, and the
+    /// locals are then reloaded from the new frame.
+    fn dispatch<const INSTRUMENTED: bool>(&mut self) -> WalrusResult<RunSignal> {
+        let trace = INSTRUMENTED && log_enabled!(log::Level::Debug);
+        let profiling = INSTRUMENTED && self.profiling_enabled;
+        let debugging = INSTRUMENTED && self.debug_mode;
 
-            // Drop handlers that became unreachable because control flow
-            // moved outside their protected lexical try range.
-            self.prune_exception_handlers();
+        let mut code = Rc::clone(self.frame().code());
+        let mut fp = self.frame().frame_pointer;
+        // Whether the current code reads its globals through a module
+        // binding rather than from `self.globals`.
+        let mut module_globals = self.frame().function.module_binding.is_some();
+        // The next instruction to execute.
+        let mut pc = self.ip;
 
-            // Check if we've reached the end of the current frame's instructions
-            if self.ip >= self.current_frame().instructions.instructions.len() {
-                // If we're in the main frame, we're done
-                if self.call_stack.len() == 1 {
-                    return Err(WalrusError::UnknownError {
-                        message: "Instruction pointer out of bounds".to_string(),
-                    });
+        macro_rules! reload_frame {
+            () => {{
+                let frame = self.frame();
+                // Recursion and returns into the same function keep their
+                // code: skip the reference count traffic.
+                if !Rc::ptr_eq(&code, frame.code()) {
+                    code = Rc::clone(frame.code());
                 }
-                // Otherwise this shouldn't happen (Return should have been called)
-                return Err(WalrusError::UnknownError {
-                    message: "Function ended without return".to_string(),
-                });
-            }
+                fp = frame.frame_pointer;
+                module_globals = frame.function.module_binding.is_some();
+                pc = self.ip;
+            }};
+        }
 
-            if debug_logging_enabled {
-                let instructions = self.current_frame().instructions.as_ref();
-                instructions.disassemble_single(self.ip, self.function_name());
-            }
+        macro_rules! load_global {
+            ($index:expr) => {{
+                let index = $index;
+                let value = match self.globals.get(index) {
+                    Some(&value) if !module_globals => value,
+                    _ => self.load_global(index)?,
+                };
+                self.push(value);
+            }};
+        }
 
-            // Check if debugger should pause
-            if self.debug_mode
-                && let Some(ref mut dbg) = self.debugger
-            {
-                let call_depth = self.call_stack.len();
-                if dbg.should_break(self.ip, call_depth) || dbg.should_prompt {
-                    dbg.trigger_prompt();
-                    let instructions = Rc::clone(&self.current_frame().instructions);
-                    if let debugger::DebuggerCommand::Quit =
-                        self.run_debugger_prompt(instructions.as_ref())?
-                    {
-                        return Err(WalrusError::UnknownError {
-                            message: "Debugger quit".to_string(),
-                        });
-                    }
+        // Replace the top two stack values `a` and `b` (pushed in that order)
+        // with the value of `$result`, without popping and pushing.
+        macro_rules! binary {
+            (|$a:ident, $b:ident| $result:expr) => {{
+                let len = self.stack.len();
+                if len < 2 {
+                    return Err(self.stack_underflow());
+                }
+                let $a = self.stack[len - 2];
+                let $b = self.stack[len - 1];
+                let result: Value = $result;
+                self.stack[len - 2] = result;
+                self.stack.truncate(len - 1);
+            }};
+        }
+
+        // Jump back to `$target` in the loop headed by `$header`. A backward
+        // jump closes a loop iteration: count it, and collect garbage if due.
+        macro_rules! back_edge {
+            ($target:expr, $header:expr) => {{
+                let target: usize = $target;
+                if profiling {
+                    // `pc` is still the instruction after the back edge.
+                    self.profile_loop(&code, $header, pc - 1, pc);
+                }
+                self.safepoint();
+                pc = target;
+            }};
+        }
+
+        // Replace the top stack value `a` with `a op b`.
+        macro_rules! binary_with_top {
+            ($op:expr, $b:expr) => {{
+                let b = $b;
+                let Some(&a) = self.stack.last() else {
+                    return Err(self.stack_underflow());
+                };
+                let result = self.binary_op($op, a, b)?;
+                if let Some(top) = self.stack.last_mut() {
+                    *top = result;
+                }
+            }};
+        }
+
+        loop {
+            let ip = pc;
+            let Some(&opcode) = code.opcodes().get(ip) else {
+                return Err(ip_out_of_bounds(ip));
+            };
+
+            if debugging {
+                self.ip = ip;
+                if self.debugger_should_quit(&code)? {
+                    return Err(Box::new(WalrusError::UnknownError {
+                        message: "Debugger quit".to_string(),
+                    }));
                 }
             }
+            if trace {
+                code.disassemble_single(ip, self.function_name());
+            }
 
-            let instruction = self.current_frame().instructions.get(self.ip);
-            let opcode = instruction.opcode();
-            let span = instruction.span();
-            self.current_span = span;
-
-            self.ip += 1;
+            pc = ip + 1;
+            self.ip = pc;
 
             match opcode {
-                Opcode::LoadConst(index) => {
-                    self.push(self.current_frame().instructions.get_constant(index));
-                }
-                Opcode::LoadConst0 => {
-                    self.push(self.current_frame().instructions.get_constant(0));
-                }
-                Opcode::LoadConst1 => {
-                    self.push(self.current_frame().instructions.get_constant(1));
-                }
+                // ---------------------------------------------------------
+                // Constants and literals
+                // ---------------------------------------------------------
+                Opcode::LoadConst(index) => self.push(code.get_constant(index)),
+                Opcode::LoadConst0 => self.push(code.get_constant(0)),
+                Opcode::LoadConst1 => self.push(code.get_constant(1)),
+                Opcode::True => self.push(Value::bool(true)),
+                Opcode::False => self.push(Value::bool(false)),
+                Opcode::Void => self.push(Value::Void),
                 Opcode::Closure(index) => {
-                    let template = self.current_frame().instructions.get_constant(index);
-                    let Value::Function(key) = template else {
-                        return Err(WalrusError::NotCallable {
-                            value: template.get_type().to_string(),
-                            context: self.source_ref.error_context(span),
-                        });
-                    };
-                    let WalrusFunction::Vm(mut function) =
-                        self.get_heap().get_function(key)?.clone()
-                    else {
-                        self.push(template);
-                        continue;
-                    };
-
-                    let mut upvalues = Vec::with_capacity(function.captures.len());
-                    for capture in function.captures.iter().copied() {
-                        let cell = match capture {
-                            CaptureSource::Local(index) => self.capture_local(index)?,
-                            CaptureSource::Upvalue(index) => {
-                                self.current_frame().upvalues[index as usize]
-                            }
-                        };
-                        upvalues.push(cell);
-                    }
-                    function.upvalues = upvalues;
-                    let closure = self
-                        .get_heap_mut()
-                        .push(HeapValue::Function(WalrusFunction::Vm(function)));
+                    let closure = self.make_closure(code.get_constant(index), fp)?;
                     self.push(closure);
                 }
+                Opcode::List(count) => {
+                    let items = self.pop_many(count as usize)?;
+                    let list = self.heap.push(HeapValue::List(items));
+                    self.push(list);
+                }
+                Opcode::Tuple(count) => {
+                    let start = self.stack_start_of(count as usize)?;
+                    let tuple = self.heap.push(HeapValue::Tuple(&self.stack[start..]));
+                    self.stack.truncate(start);
+                    self.push(tuple);
+                }
+                Opcode::Dict(count) => {
+                    let dict = self.build_dict(count as usize)?;
+                    self.push(dict);
+                }
+                Opcode::Range => {
+                    let range = self.build_range()?;
+                    self.push(range);
+                }
+
+                // ---------------------------------------------------------
+                // Locals, upvalues and globals
+                // ---------------------------------------------------------
                 Opcode::Load(index) => {
-                    let value = self.read_local(index)?;
+                    let value = self.read_local(fp, index)?;
                     self.push(value);
                 }
                 Opcode::LoadLocal0 => {
-                    let value = self.read_local(0)?;
+                    let value = self.read_local(fp, 0)?;
                     self.push(value);
                 }
                 Opcode::LoadLocal1 => {
-                    let value = self.read_local(1)?;
+                    let value = self.read_local(fp, 1)?;
                     self.push(value);
                 }
                 Opcode::LoadLocal2 => {
-                    let value = self.read_local(2)?;
+                    let value = self.read_local(fp, 2)?;
                     self.push(value);
                 }
                 Opcode::LoadLocal3 => {
-                    let value = self.read_local(3)?;
+                    let value = self.read_local(fp, 3)?;
                     self.push(value);
                 }
+                Opcode::StoreAt(index) | Opcode::Reassign(index) => {
+                    let value = self.pop()?;
+                    self.write_local(fp, index, value)?;
+                }
+                Opcode::Define(index) => {
+                    let value = self.pop()?;
+                    self.define_local(fp, index, value)?;
+                }
+                Opcode::IncrementLocal(index) => self.add_to_local(fp, index, 1)?,
+                Opcode::DecrementLocal(index) => self.add_to_local(fp, index, -1)?,
                 Opcode::LoadUpvalue(index) => {
                     let value = self.read_upvalue(index)?;
                     self.push(value);
                 }
-                // Specialized increment/decrement for loop counters (hot path)
-                Opcode::IncrementLocal(index) => {
-                    let local = self.read_local(index)?;
-                    if let Value::Int(v) = local {
-                        self.write_local(index, Value::Int(v.wrapping_add(1)))?;
-                    } else {
-                        return Err(WalrusError::TypeMismatch {
-                            expected: "int".to_string(),
-                            found: local.get_type().to_string(),
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-                }
-                Opcode::DecrementLocal(index) => {
-                    let local = self.read_local(index)?;
-                    if let Value::Int(v) = local {
-                        self.write_local(index, Value::Int(v.wrapping_sub(1)))?;
-                    } else {
-                        return Err(WalrusError::TypeMismatch {
-                            expected: "int".to_string(),
-                            found: local.get_type().to_string(),
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-                }
-                // Optimized range loop - no heap allocation!
-                Opcode::ForRangeInit(local_idx) => {
-                    // Stack: [start, end] -> locals[idx] = start, locals[idx+1] = end
-                    let end = self.pop_unchecked();
-                    let start = self.pop_unchecked();
-                    let fp = self.frame_pointer();
-                    let idx = fp + local_idx as usize;
-                    // Ensure we have space for both values
-                    while self.locals.len() <= idx + 1 {
-                        self.locals.push(Value::Void);
-                    }
-                    self.locals[idx] = start;
-                    self.locals[idx + 1] = end;
-                }
-                Opcode::ForRangeNext(jump_target, local_idx) => {
-                    let loop_header_ip = self.ip - 1;
-                    let exit_ip = jump_target as usize;
-
-                    if profiling_enabled {
-                        // Profile for hotspot detection
-                        self.profile_loop_iteration(loop_header_ip, exit_ip);
-
-                        // Try JIT execution if available
-                        #[cfg(feature = "jit")]
-                        if let Some(jit_exit) =
-                            self.try_jit_range_loop(loop_header_ip, local_idx, jump_target)
-                        {
-                            self.ip = jit_exit;
-                            continue;
-                        }
-
-                        // Try to compile hot loops
-                        #[cfg(feature = "jit")]
-                        self.try_compile_hot_range_loop(loop_header_ip, exit_ip);
-                    }
-
-                    // Standard execution
-                    let fp = self.frame_pointer();
-                    let idx = fp + local_idx as usize;
-                    // SAFETY: compiler guarantees range-loop locals are allocated at idx and idx+1.
-                    let current_value = unsafe { *self.locals.get_unchecked(idx) };
-                    // SAFETY: see above.
-                    let end_value = unsafe { *self.locals.get_unchecked(idx + 1) };
-                    if let (Value::Int(current), Value::Int(end)) = (current_value, end_value) {
-                        if current < end {
-                            self.push(Value::Int(current));
-                            // SAFETY: idx is valid (see above).
-                            unsafe {
-                                *self.locals.get_unchecked_mut(idx) =
-                                    Value::Int(current.wrapping_add(1));
-                            }
-                        } else {
-                            self.ip = jump_target as usize;
-                        }
-                    } else {
-                        return Err(WalrusError::TypeMismatch {
-                            expected: "int and int (range bounds)".to_string(),
-                            found: format!(
-                                "{} and {}",
-                                current_value.get_type(),
-                                end_value.get_type()
-                            ),
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-                }
-                Opcode::LoadGlobal(index) => {
-                    let value = self.load_global_value(index as usize, span)?;
-                    self.push(value);
-                }
-                Opcode::LoadGlobal0 => {
-                    let value = self.load_global_value(0, span)?;
-                    self.push(value);
-                }
-                Opcode::LoadGlobal1 => {
-                    let value = self.load_global_value(1, span)?;
-                    self.push(value);
-                }
-                Opcode::LoadGlobal2 => {
-                    let value = self.load_global_value(2, span)?;
-                    self.push(value);
-                }
-                Opcode::LoadGlobal3 => {
-                    let value = self.load_global_value(3, span)?;
-                    self.push(value);
-                }
-                Opcode::Store => {
-                    // SAFETY: valid bytecode guarantees stack has a value to store.
-                    let value = self.pop_unchecked();
-                    self.locals.push(value);
-                }
-                Opcode::StoreAt(index) => {
-                    // SAFETY: valid bytecode guarantees stack has a value to store.
-                    let value = self.pop_unchecked();
-                    self.write_local(index, value)?;
-                }
-                Opcode::StoreGlobal(index) => {
-                    // SAFETY: valid bytecode guarantees stack has a value to store.
-                    let value = self.pop_unchecked();
-                    self.store_global_value(index as usize, value, span)?;
-                }
-                Opcode::Reassign(index) => {
-                    // SAFETY: valid bytecode guarantees stack has a value to assign.
-                    let value = self.pop_unchecked();
-                    self.write_local(index, value)?;
-                }
                 Opcode::StoreUpvalue(index) => {
-                    let value = self.pop_unchecked();
+                    let value = self.pop()?;
                     self.write_upvalue(index, value)?;
                 }
-                Opcode::ReassignGlobal(index) => {
-                    // SAFETY: valid bytecode guarantees stack has a value to assign.
-                    let value = self.pop_unchecked();
-                    self.store_global_value(index as usize, value, span)?;
+                Opcode::LoadGlobal(index) => load_global!(index as usize),
+                Opcode::LoadGlobal0 => load_global!(0),
+                Opcode::LoadGlobal1 => load_global!(1),
+                Opcode::LoadGlobal2 => load_global!(2),
+                Opcode::LoadGlobal3 => load_global!(3),
+                Opcode::StoreGlobal(index) | Opcode::ReassignGlobal(index) => {
+                    let value = self.pop()?;
+                    self.store_global(index as usize, value)?;
                 }
-                Opcode::List(cap) => {
-                    let cap = cap as usize;
 
-                    // Check we have enough items on the stack
-                    if self.stack.len() < cap {
-                        return Err(WalrusError::StackUnderflow {
-                            op: opcode,
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-
-                    // Extract items from stack without reverse
-                    // split_off gives us the last cap items in correct order
-                    let split_at = self.stack.len() - cap;
-                    self.stack_origins.truncate(split_at);
-                    let list = self.stack.split_off(split_at);
-
-                    let value = self.get_heap_mut().push(HeapValue::List(list));
-                    self.push(value);
-                }
-                Opcode::Tuple(cap) => {
-                    let cap = cap as usize;
-                    if self.stack.len() < cap {
-                        return Err(WalrusError::StackUnderflow {
-                            op: opcode,
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-
-                    let split_at = self.stack.len() - cap;
-                    self.stack_origins.truncate(split_at);
-                    let items = self.stack.split_off(split_at);
-                    let value = self.get_heap_mut().push(HeapValue::Tuple(&items));
-                    self.push(value);
-                }
-                Opcode::Dict(cap) => {
-                    let cap = cap as usize;
-                    let mut dict = FxHashMap::with_capacity_and_hasher(cap, Default::default());
-
-                    for _ in 0..cap {
-                        let value = self.pop(opcode, span)?;
-                        let key = self.pop(opcode, span)?;
-
-                        if !key.is_hashable_key() {
-                            return Err(WalrusError::UnhashableKey {
-                                type_name: key.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-
-                        dict.insert(key, value);
-                    }
-
-                    let value = self.get_heap_mut().push(HeapValue::Dict(dict));
-                    self.push(value);
-                }
-                Opcode::Range => {
-                    let (left, left_span) = self.pop_with_origin(opcode, span)?;
-                    let (right, right_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (left, right) {
-                        (Value::Void, Value::Void) => {
-                            self.push(Value::Range(RangeValue::new(0, span, -1, span)));
-                        }
-                        (Value::Void, Value::Int(right)) => {
-                            self.push(Value::Range(RangeValue::new(0, span, right, right_span)));
-                        }
-                        (Value::Int(left), Value::Void) => {
-                            self.push(Value::Range(RangeValue::new(left, left_span, -1, span)));
-                        }
-                        (Value::Int(left), Value::Int(right)) => {
-                            self.push(Value::Range(RangeValue::new(
-                                left, left_span, right, right_span,
-                            )));
-                        }
-                        (left, right) => {
-                            return Err(self.construct_err(
-                                opcode,
-                                left,
-                                left_span,
-                                Some((right, right_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::True => self.push(Value::Bool(true)),
-                Opcode::False => self.push(Value::Bool(false)),
-                Opcode::Void => self.push(Value::Void),
+                // ---------------------------------------------------------
+                // Stack manipulation
+                // ---------------------------------------------------------
                 Opcode::Pop => {
-                    // SAFETY: valid bytecode guarantees stack has a value to pop.
-                    self.pop_unchecked();
+                    self.pop()?;
                 }
-                Opcode::PopLocal(num) => {
-                    for _ in 0..num {
-                        self.locals.pop();
+                Opcode::Dup => {
+                    let value = self.peek()?;
+                    self.push(value);
+                }
+
+                // ---------------------------------------------------------
+                // Control flow
+                // ---------------------------------------------------------
+                Opcode::Jump(target) => {
+                    let target = target as usize;
+                    if target < ip {
+                        back_edge!(target, target);
+                    } else {
+                        pc = target;
                     }
                 }
-                Opcode::JumpIfFalse(offset) => {
-                    // SAFETY: compiler guarantees conditional jump has a condition value.
-                    let value = self.pop_unchecked();
-
-                    if !self.get_heap().is_truthy(value)? {
-                        self.ip = offset as usize;
+                Opcode::JumpIfFalse(target) => {
+                    let condition = self.pop()?;
+                    if !self.truthy(condition)? {
+                        pc = target as usize;
                     }
                 }
-                Opcode::Jump(offset) => {
-                    // JIT PROFILING: Backward jumps indicate loops (while loops)
-                    if profiling_enabled && (offset as usize) < self.ip {
-                        let loop_header_ip = offset as usize;
-
-                        // Register while loop dynamically
-                        if !self.hotspot_detector.is_loop_header(loop_header_ip) {
-                            // For while loops, the back edge is here (current IP - 1)
-                            // and the header is the jump target
-                            self.hotspot_detector.register_loop(
-                                loop_header_ip,
-                                self.ip - 1,
-                                self.ip, // Exit is right after this jump
-                            );
-                        }
-
-                        if self.hotspot_detector.record_loop_iteration(loop_header_ip) {
-                            debug!("Hot while loop detected at IP {}", loop_header_ip);
-                        }
+                Opcode::ForRangeInit(index) => {
+                    let end = self.pop()?;
+                    let start = self.pop()?;
+                    // The counter, the end bound and the loop variable.
+                    self.define_local(fp, index, start)?;
+                    self.define_local(fp, index + 1, end)?;
+                    self.define_local(fp, index + 2, Value::Void)?;
+                }
+                Opcode::ForRangeNext(exit, index) => {
+                    #[cfg(feature = "jit")]
+                    if profiling
+                        && let Some(exit_ip) = self.try_jit_range_loop(&code, ip, fp, index, exit)
+                    {
+                        pc = exit_ip;
+                        continue;
                     }
 
-                    self.ip = offset as usize;
+                    match self.range_step(fp, index)? {
+                        Some(index) => self.push(Value::Int(index)),
+                        None => pc = exit as usize,
+                    }
                 }
                 Opcode::GetIter => {
-                    let value = self.pop(opcode, span)?;
-                    match value {
-                        Value::StructInst(inst_key) => {
-                            let (struct_name, iter_method) = {
-                                let heap = self.get_heap();
-                                let inst = heap.get_struct_inst(inst_key)?;
-                                let struct_def = heap.get_struct_def(inst.struct_def())?;
-                                (
-                                    struct_def.name().to_string(),
-                                    struct_def.get_method("iter").cloned(),
-                                )
-                            };
-
-                            if let Some(WalrusFunction::Vm(func)) = iter_method {
-                                let expected_without_self = func.arity.saturating_sub(1);
-                                if expected_without_self != 0 {
-                                    return Err(WalrusError::InvalidArgCount {
-                                        name: format!("{}::iter", struct_name),
-                                        expected: expected_without_self,
-                                        got: 0,
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-
-                                let new_frame = CallFrame {
-                                    return_ip: self.ip,
-                                    frame_pointer: self.locals.len(),
-                                    stack_pointer: self.stack.len(),
-                                    instructions: Rc::clone(&func.code),
-                                    function_name: format!("{}::iter", struct_name),
-                                    return_override: None,
-                                    module_binding: func.module_binding.clone(),
-                                    awaiting_task: None,
-                                    upvalues: func.upvalues.clone(),
-                                };
-
-                                self.call_stack.push(new_frame);
-                                self.locals.push(Value::StructInst(inst_key));
-                                self.ip = 0;
-                                continue;
-                            } else if iter_method.is_some() {
-                                return Err(WalrusError::StructMethodMustBeVmFunction {
-                                    context: self.source_ref.error_context(span),
-                                });
-                            } else {
-                                return Err(WalrusError::NotIterable {
-                                    type_name: struct_name,
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        _ => {
-                            if !matches!(
-                                value,
-                                Value::List(_)
-                                    | Value::Tuple(_)
-                                    | Value::Dict(_)
-                                    | Value::String(_)
-                                    | Value::Range(_)
-                                    | Value::Iter(_)
-                            ) {
-                                return Err(WalrusError::NotIterable {
-                                    type_name: value.get_type().to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-
-                            let iter = self.get_heap_mut().value_to_iter(value)?;
-                            self.push(iter);
-                        }
+                    let value = self.pop()?;
+                    if self.get_iter(value)? {
+                        reload_frame!();
                     }
                 }
-                Opcode::IterNext(offset) => {
-                    // JIT PROFILING: This is also a loop header for iterator-based loops
-                    if profiling_enabled {
-                        let loop_header_ip = self.ip - 1;
-
-                        // Dynamic loop registration for iterator loops
-                        if !self.hotspot_detector.is_loop_header(loop_header_ip) {
-                            self.hotspot_detector.register_loop(
-                                loop_header_ip,
-                                loop_header_ip,
-                                offset as usize,
-                            );
-                        }
-
-                        if self.hotspot_detector.record_loop_iteration(loop_header_ip) {
-                            debug!("Hot iterator loop detected at IP {}", loop_header_ip);
-                        }
-                    }
-
-                    let iter =
-                        self.stack
-                            .last()
-                            .copied()
-                            .ok_or_else(|| WalrusError::StackUnderflow {
-                                op: opcode,
-                                context: self.source_ref.error_context(span),
-                            })?;
-
+                Opcode::IterNext(exit) => {
+                    let iter = self.peek()?;
                     let Value::Iter(key) = iter else {
-                        return Err(WalrusError::NotIterable {
+                        return Err(Box::new(WalrusError::NotIterable {
                             type_name: iter.get_type().to_string(),
-                            context: self.source_ref.error_context(span),
-                        });
+                            context: self.error_context(),
+                        }));
                     };
-
-                    unsafe {
-                        let mut ptr = NonNull::from(self.get_heap_mut());
-                        let iter = ptr.as_mut().get_mut_iter(key)?;
-
-                        if let Some(value) = iter.next(self.get_heap_mut()) {
-                            // Keep iterator on stack and push only the next item.
-                            self.push(value);
-                        } else {
-                            // Iterator exhausted: pop it and jump to loop exit.
-                            self.pop_unchecked();
-                            self.ip = offset as usize;
+                    match self.heap.iter_next(key)? {
+                        Some(item) => self.push(item),
+                        None => {
+                            self.pop()?;
+                            pc = exit as usize;
                         }
                     }
                 }
-                Opcode::Call(args) => {
-                    let arg_count = args as usize;
-                    let func = self.pop(opcode, span)?;
 
-                    if self.stack.len() < arg_count {
-                        return Err(WalrusError::StackUnderflow {
-                            op: opcode,
-                            context: self.source_ref.error_context(span),
-                        });
+                // ---------------------------------------------------------
+                // Calls
+                // ---------------------------------------------------------
+                Opcode::Call(argc) => {
+                    let callee = self.pop()?;
+                    if profiling {
+                        let call_site = crate::jit::CodeLocation::new(code.id(), ip);
+                        self.profile_call(call_site, callee, argc as usize);
                     }
-
-                    // JIT PROFILING: Track function calls and argument types
-                    if profiling_enabled
-                        && let Value::Function(key) = func
-                        && let Ok(func_ref) = self.get_heap().get_function(key)
-                    {
-                        let name = match func_ref {
-                            WalrusFunction::Vm(f) => f.name.clone(),
-                            WalrusFunction::Native(f) => f.name().to_string(),
-                        };
-                        if self.hotspot_detector.record_function_call(&name) {
-                            debug!("Hot function detected: {}", name);
-                        }
-                        // Track argument types
-                        let args_start = self.stack.len() - arg_count;
-                        for (i, arg) in self.stack[args_start..].iter().enumerate() {
-                            let arg_type = WalrusType::from_value(arg);
-                            self.type_profile.observe(self.ip - 1 + i, arg_type);
-                        }
-                    }
-
-                    match func {
-                        Value::Function(key) => {
-                            let func = self.get_heap().get_function(key)?;
-
-                            match func {
-                                WalrusFunction::Vm(func) => {
-                                    let expected = func.call_arity();
-                                    if arg_count != expected {
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: func.name.clone(),
-                                            expected,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    if func.is_async {
-                                        let args = self.pop_n(arg_count, opcode, span)?;
-                                        let task = self.create_task_for_function_key(key, args);
-                                        self.push(task);
-                                        continue;
-                                    }
-                                    let bound_receiver = func.bound_receiver;
-
-                                    // Create a new call frame instead of a child VM
-                                    let new_frame = CallFrame {
-                                        return_ip: self.ip,                          // Where to return after this function
-                                        frame_pointer: self.locals.len(), // New frame starts at current locals end
-                                        stack_pointer: self.stack.len() - arg_count, // Operand stack position for cleanup on return
-                                        instructions: Rc::clone(&func.code), // Share the instruction set via Rc
-                                        function_name: String::new(),
-                                        return_override: None,
-                                        module_binding: func.module_binding.clone(),
-                                        awaiting_task: None,
-                                        upvalues: func.upvalues.clone(),
-                                    };
-
-                                    // Push the new frame
-                                    self.call_stack.push(new_frame);
-
-                                    // Move arguments directly from operand stack to locals.
-                                    let args_start = self.stack.len() - arg_count;
-                                    self.stack_origins.drain(args_start..);
-                                    if let Some(receiver) = bound_receiver {
-                                        self.locals.push(receiver);
-                                    }
-                                    self.locals.extend(self.stack.drain(args_start..));
-
-                                    // Start execution at the beginning of the new function
-                                    self.ip = 0;
-                                }
-                                WalrusFunction::Native(native_fn) => {
-                                    let native_fn = *native_fn;
-                                    let args = self.pop_n(arg_count, opcode, span)?;
-                                    let result = self.call_native(native_fn, args, span)?;
-                                    self.push(result);
-                                }
-                            }
-                        }
-                        Value::StructDef(struct_def_key) => {
-                            let (struct_name, init_method) = {
-                                let struct_def = self.get_heap().get_struct_def(struct_def_key)?;
-                                (
-                                    struct_def.name().to_string(),
-                                    struct_def.get_method("init").cloned(),
-                                )
-                            };
-
-                            match init_method {
-                                Some(WalrusFunction::Vm(init_func)) => {
-                                    let expected_without_self = init_func.arity.saturating_sub(1);
-                                    if arg_count != expected_without_self {
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: format!("{}::init", struct_name),
-                                            expected: expected_without_self,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    let instance = crate::structs::StructInstance::new(
-                                        struct_name.clone(),
-                                        struct_def_key,
-                                    );
-                                    let instance_value =
-                                        self.get_heap_mut().push(HeapValue::StructInst(instance));
-
-                                    let new_frame = CallFrame {
-                                        return_ip: self.ip,
-                                        frame_pointer: self.locals.len(),
-                                        stack_pointer: self.stack.len() - arg_count,
-                                        instructions: Rc::clone(&init_func.code),
-                                        function_name: format!("{}::init", struct_name),
-                                        return_override: Some(instance_value),
-                                        module_binding: init_func.module_binding.clone(),
-                                        awaiting_task: None,
-                                        upvalues: init_func.upvalues.clone(),
-                                    };
-
-                                    self.call_stack.push(new_frame);
-
-                                    self.locals.push(instance_value);
-                                    let args_start = self.stack.len() - arg_count;
-                                    self.stack_origins.drain(args_start..);
-                                    self.locals.extend(self.stack.drain(args_start..));
-                                    self.ip = 0;
-                                }
-                                Some(_) => {
-                                    return Err(WalrusError::StructMethodMustBeVmFunction {
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-                                None => {
-                                    if arg_count != 0 {
-                                        // Preserve stack semantics: consume arguments for this failed call.
-                                        self.pop_n(arg_count, opcode, span)?;
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: struct_name,
-                                            expected: 0,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    let instance = crate::structs::StructInstance::new(
-                                        struct_name,
-                                        struct_def_key,
-                                    );
-                                    let instance_value =
-                                        self.get_heap_mut().push(HeapValue::StructInst(instance));
-                                    self.push(instance_value);
-                                }
-                            }
-                        }
-                        _ => {
-                            // Preserve stack semantics: consume arguments for this failed call.
-                            self.pop_n(arg_count, opcode, span)?;
-                            return Err(WalrusError::NotCallable {
-                                value: func.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    }
+                    self.call_value(callee, argc as usize)?;
+                    reload_frame!();
                 }
-                Opcode::TailCall(args) => {
-                    // Tail Call Optimization: reuse the current frame instead of pushing a new one.
-                    // This prevents stack overflow for tail-recursive functions.
-                    let arg_count = args as usize;
-                    let func = self.pop(opcode, span)?;
-
-                    if self.stack.len() < arg_count {
-                        return Err(WalrusError::StackUnderflow {
-                            op: opcode,
-                            context: self.source_ref.error_context(span),
-                        });
+                Opcode::TailCall(argc) => {
+                    let callee = self.pop()?;
+                    if let Some(signal) = self.tail_call_value(callee, argc as usize)? {
+                        return Ok(signal);
                     }
-
-                    match func {
-                        Value::Function(key) => {
-                            let func = self.get_heap().get_function(key)?;
-
-                            match func {
-                                WalrusFunction::Native(native_fn) => {
-                                    let native_fn = *native_fn;
-                                    let args = self.pop_n(arg_count, opcode, span)?;
-                                    let result = self.call_native(native_fn, args, span)?;
-
-                                    // For a tail call, we need to return this result
-                                    let frame = self
-                                        .call_stack
-                                        .pop()
-                                        .expect("Call stack should never be empty on tail call");
-                                    self.clear_exception_handlers_from_frame(self.call_stack.len());
-                                    self.complete_task_on_frame_return(
-                                        frame.awaiting_task,
-                                        result,
-                                    )?;
-
-                                    if self.call_stack.is_empty() {
-                                        return Ok(RunSignal::Returned(result));
-                                    }
-
-                                    self.locals.truncate(frame.frame_pointer);
-                                    self.ip = frame.return_ip;
-                                    self.push(result);
-                                }
-                                WalrusFunction::Vm(func) => {
-                                    let expected = func.call_arity();
-                                    if arg_count != expected {
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: func.name.clone(),
-                                            expected,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    if func.is_async {
-                                        let args = self.pop_n(arg_count, opcode, span)?;
-                                        let result = self.create_task_for_function_key(key, args);
-                                        let frame = self.call_stack.pop().expect(
-                                            "Call stack should never be empty on tail call",
-                                        );
-                                        self.clear_exception_handlers_from_frame(
-                                            self.call_stack.len(),
-                                        );
-                                        self.complete_task_on_frame_return(
-                                            frame.awaiting_task,
-                                            result,
-                                        )?;
-
-                                        if self.call_stack.is_empty() {
-                                            return Ok(RunSignal::Returned(result));
-                                        }
-
-                                        self.locals.truncate(frame.frame_pointer);
-                                        self.ip = frame.return_ip;
-                                        self.push(result);
-                                        continue;
-                                    }
-
-                                    // Clone what we need before mutating self
-                                    let new_instructions = Rc::clone(&func.code);
-                                    let new_name = String::new();
-                                    let new_module_binding = func.module_binding.clone();
-                                    let new_upvalues = func.upvalues.clone();
-                                    let bound_receiver = func.bound_receiver;
-                                    let frame_index = self.current_frame_index();
-                                    self.clear_exception_handlers_from_frame(frame_index);
-
-                                    // Get the current frame pointer before modifying
-                                    let frame_pointer = self.frame_pointer();
-
-                                    // Truncate locals to our frame pointer (clear current frame's locals)
-                                    self.locals.truncate(frame_pointer);
-
-                                    // Move the new arguments from operand stack to locals.
-                                    let args_start = self.stack.len() - arg_count;
-                                    self.stack_origins.drain(args_start..);
-                                    if let Some(receiver) = bound_receiver {
-                                        self.locals.push(receiver);
-                                    }
-                                    self.locals.extend(self.stack.drain(args_start..));
-
-                                    // Update the current frame in place (reuse it)
-                                    // Keep the same return_ip and frame_pointer, just update instructions and name
-                                    if let Some(current_frame) = self.call_stack.last_mut() {
-                                        current_frame.instructions = new_instructions;
-                                        current_frame.function_name = new_name;
-                                        current_frame.return_override = None;
-                                        current_frame.module_binding = new_module_binding;
-                                        current_frame.upvalues = new_upvalues;
-                                    }
-
-                                    // Reset IP to start of the new function
-                                    self.ip = 0;
-                                }
-                            }
-                        }
-                        Value::StructDef(struct_def_key) => {
-                            let (struct_name, init_method) = {
-                                let struct_def = self.get_heap().get_struct_def(struct_def_key)?;
-                                (
-                                    struct_def.name().to_string(),
-                                    struct_def.get_method("init").cloned(),
-                                )
-                            };
-
-                            match init_method {
-                                Some(WalrusFunction::Vm(init_func)) => {
-                                    let expected_without_self = init_func.arity.saturating_sub(1);
-                                    if arg_count != expected_without_self {
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: format!("{}::init", struct_name),
-                                            expected: expected_without_self,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    let instance = crate::structs::StructInstance::new(
-                                        struct_name.clone(),
-                                        struct_def_key,
-                                    );
-                                    let instance_value =
-                                        self.get_heap_mut().push(HeapValue::StructInst(instance));
-
-                                    let new_instructions = Rc::clone(&init_func.code);
-                                    let frame_index = self.current_frame_index();
-                                    self.clear_exception_handlers_from_frame(frame_index);
-                                    let frame_pointer = self.frame_pointer();
-                                    self.locals.truncate(frame_pointer);
-                                    self.locals.push(instance_value);
-
-                                    let args_start = self.stack.len() - arg_count;
-                                    self.stack_origins.drain(args_start..);
-                                    self.locals.extend(self.stack.drain(args_start..));
-
-                                    if let Some(current_frame) = self.call_stack.last_mut() {
-                                        current_frame.instructions = new_instructions;
-                                        current_frame.function_name =
-                                            format!("{}::init", struct_name);
-                                        current_frame.return_override = Some(instance_value);
-                                        current_frame.module_binding =
-                                            init_func.module_binding.clone();
-                                    }
-
-                                    self.ip = 0;
-                                }
-                                Some(_) => {
-                                    return Err(WalrusError::StructMethodMustBeVmFunction {
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-                                None => {
-                                    if arg_count != 0 {
-                                        // Preserve stack semantics: consume arguments for this failed call.
-                                        self.pop_n(arg_count, opcode, span)?;
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: struct_name,
-                                            expected: 0,
-                                            got: arg_count,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    let instance = crate::structs::StructInstance::new(
-                                        struct_name,
-                                        struct_def_key,
-                                    );
-                                    let result =
-                                        self.get_heap_mut().push(HeapValue::StructInst(instance));
-
-                                    let frame = self
-                                        .call_stack
-                                        .pop()
-                                        .expect("Call stack should never be empty on tail call");
-                                    self.clear_exception_handlers_from_frame(self.call_stack.len());
-                                    self.complete_task_on_frame_return(
-                                        frame.awaiting_task,
-                                        result,
-                                    )?;
-
-                                    if self.call_stack.is_empty() {
-                                        return Ok(RunSignal::Returned(result));
-                                    }
-
-                                    self.locals.truncate(frame.frame_pointer);
-                                    self.ip = frame.return_ip;
-                                    self.push(result);
-                                }
-                            }
-                        }
-                        _ => {
-                            // Preserve stack semantics: consume arguments for this failed call.
-                            self.pop_n(arg_count, opcode, span)?;
-                            return Err(WalrusError::NotCallable {
-                                value: func.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    }
+                    reload_frame!();
                 }
+                Opcode::CallMethod(name, argc) => {
+                    self.call_method(code.get_constant(name), argc as usize)?;
+                    reload_frame!();
+                }
+                Opcode::Return => {
+                    let value = self.pop()?;
+                    if let Some(signal) = self.return_from_frame(value)? {
+                        return Ok(signal);
+                    }
+                    reload_frame!();
+                }
+                Opcode::GetMethod => {
+                    let member = self.pop()?;
+                    let object = self.pop()?;
+                    let value = self.get_member(object, member)?;
+                    self.push(value);
+                }
+
+                // ---------------------------------------------------------
+                // Exceptions and async
+                // ---------------------------------------------------------
                 Opcode::PushExceptionHandler(catch_ip) => {
-                    let catch_ip = catch_ip as usize;
-                    let handler = ExceptionHandler {
-                        frame_index: self.current_frame_index(),
+                    self.prune_exception_handlers();
+                    self.exception_handlers.push(ExceptionHandler {
+                        frame_index: self.call_stack.len() - 1,
                         start_ip: self.ip,
-                        end_ip: catch_ip,
-                        catch_ip,
+                        end_ip: catch_ip as usize,
+                        catch_ip: catch_ip as usize,
                         stack_len: self.stack.len(),
-                        locals_len: self.locals.len(),
-                    };
-                    self.exception_handlers.push(handler);
+                    });
                 }
                 Opcode::PopExceptionHandler => {
-                    if let Some(handler) = self.exception_handlers.last().copied()
-                        && handler.frame_index == self.current_frame_index()
+                    self.prune_exception_handlers();
+                    if self
+                        .exception_handlers
+                        .last()
+                        .is_some_and(|handler| handler.frame_index == self.call_stack.len() - 1)
                     {
                         self.exception_handlers.pop();
                     }
                 }
                 Opcode::Throw => {
-                    let value = self.pop(opcode, span)?;
-                    self.throw_value(value, span)?;
-                }
-                // Specialized integer arithmetic (hot path - skips type checking)
-                // SAFETY: Compiler guarantees stack has operands and both are integers
-                Opcode::AddInt => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-                    if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a.wrapping_add(b)));
-                    } else {
-                        // Fallback for safety (shouldn't happen with correct compilation)
-                        return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
-                    }
-                }
-                Opcode::SubtractInt => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-                    if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Int(a.wrapping_sub(b)));
-                    } else {
-                        return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
-                    }
-                }
-                Opcode::LessInt => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-                    if let (Value::Int(a), Value::Int(b)) = (a, b) {
-                        self.push(Value::Bool(a < b));
-                    } else {
-                        return Err(self.construct_err(opcode, a, a_span, Some((b, b_span)), span));
-                    }
-                }
-                Opcode::Add => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    // JIT TYPE PROFILING: Track operand types for arithmetic
-                    if profiling_enabled {
-                        let type_a = WalrusType::from_value(&a);
-                        let type_b = WalrusType::from_value(&b);
-                        // Record both operand types at this IP
-                        self.type_profile.observe(self.ip - 1, type_a);
-                        self.type_profile.observe(self.ip - 1, type_b);
-                    }
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a.wrapping_add(b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a + b)));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a as f64 + b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a + b as f64)));
-                        }
-                        (Value::String(a), Value::String(b)) => {
-                            let a = self.get_heap().get_string(a)?;
-                            let b = self.get_heap().get_string(b)?;
-
-                            let mut s = String::with_capacity(a.len() + b.len());
-                            s.push_str(a);
-                            s.push_str(b);
-
-                            let value = self.get_heap_mut().push(HeapValue::String(&s));
-                            self.push(value);
-                        }
-                        (Value::List(a), Value::List(b)) => {
-                            let mut a = self.get_heap().get_list(a)?.to_vec();
-                            let b = self.get_heap().get_list(b)?;
-                            a.extend(b);
-
-                            let value = self.get_heap_mut().push(HeapValue::List(a));
-                            self.push(value);
-                        }
-                        (Value::Dict(a), Value::Dict(b)) => {
-                            let mut a = self.get_heap().get_dict(a)?.clone();
-                            let b = self.get_heap().get_dict(b)?;
-                            a.extend(b);
-
-                            let value = self.get_heap_mut().push(HeapValue::Dict(a));
-                            self.push(value);
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Subtract => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a.wrapping_sub(b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a - b)));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a as f64 - b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a - b as f64)));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Multiply => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Int(a.wrapping_mul(b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a * b)));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a as f64 * b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a * b as f64)));
-                        }
-                        (Value::List(a), Value::Int(b)) | (Value::Int(b), Value::List(a)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let mut list = Vec::with_capacity(a.len() * b as usize);
-
-                            for _ in 0..b {
-                                list.extend(a);
-                            }
-
-                            let value = self.get_heap_mut().push(HeapValue::List(list));
-                            self.push(value);
-                        }
-                        (Value::String(a), Value::Int(b)) | (Value::Int(b), Value::String(a)) => {
-                            let a = self.get_heap().get_string(a)?;
-                            let mut s = String::with_capacity(a.len() * b as usize);
-
-                            for _ in 0..b {
-                                s.push_str(a);
-                            }
-
-                            let value = self.get_heap_mut().push(HeapValue::String(&s));
-                            self.push(value);
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Divide => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            if b == 0 {
-                                return Err(WalrusError::DivisionByZero {
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                            self.push(Value::Int(a.wrapping_div(b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a / b)));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a as f64 / b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a / b as f64)));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Power => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            if b < 0 {
-                                // Convert to float for negative exponents
-                                let result = (a as f64).powf(b as f64);
-                                self.push(Value::Float(FloatOrd(result)));
-                            } else {
-                                self.push(Value::Int(a.wrapping_pow(b as u32)));
-                            }
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a.powf(b))));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd((a as f64).powf(b))));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a.powf(b as f64))));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Modulo => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            if b == 0 {
-                                return Err(WalrusError::DivisionByZero {
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                            self.push(Value::Int(a.wrapping_rem(b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a % b)));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Float(FloatOrd(a as f64 % b)));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Float(FloatOrd(a % b as f64)));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Negate => {
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match a {
-                        Value::Int(a) => {
-                            self.push(Value::Int(a.wrapping_neg()));
-                        }
-                        Value::Float(FloatOrd(a)) => {
-                            self.push(Value::Float(FloatOrd(-a)));
-                        }
-                        _ => return Err(self.construct_err(opcode, a, a_span, None, span)),
-                    }
-                }
-                Opcode::Not => {
-                    let a = self.pop(opcode, span)?;
-                    self.push(Value::Bool(!self.get_heap().is_truthy(a)?));
-                }
-                Opcode::And => {
-                    let b = self.pop(opcode, span)?;
-                    let a = self.pop(opcode, span)?;
-                    self.push(Value::Bool(
-                        self.get_heap().is_truthy(a)? && self.get_heap().is_truthy(b)?,
-                    ));
-                }
-                Opcode::Or => {
-                    let b = self.pop(opcode, span)?;
-                    let a = self.pop(opcode, span)?;
-                    self.push(Value::Bool(
-                        self.get_heap().is_truthy(a)? || self.get_heap().is_truthy(b)?,
-                    ));
-                }
-                Opcode::Equal => {
-                    let b = self.pop(opcode, span)?;
-                    let a = self.pop(opcode, span)?;
-                    let equal = self.get_heap().values_equal(a, b)?;
-                    self.push(Value::Bool(equal));
-                }
-                Opcode::NotEqual => {
-                    let b = self.pop(opcode, span)?;
-                    let a = self.pop(opcode, span)?;
-                    let equal = self.get_heap().values_equal(a, b)?;
-                    self.push(Value::Bool(!equal));
-                }
-                Opcode::Greater => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Bool(a > b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a > b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a > b as f64));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool((a as f64) > b));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::GreaterEqual => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Bool(a >= b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a >= b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a >= b as f64));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool((a as f64) >= b));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Less => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Bool(a < b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a < b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a < b as f64));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool((a as f64) < b));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::LessEqual => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-
-                    match (a, b) {
-                        (Value::Int(a), Value::Int(b)) => {
-                            self.push(Value::Bool(a <= b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool(a <= b));
-                        }
-                        (Value::Float(FloatOrd(a)), Value::Int(b)) => {
-                            self.push(Value::Bool(a <= b as f64));
-                        }
-                        (Value::Int(a), Value::Float(FloatOrd(b))) => {
-                            self.push(Value::Bool((a as f64) <= b));
-                        }
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::Index => {
-                    let (b, b_span) = self.pop_unchecked_with_origin();
-                    let (a, a_span) = self.pop_unchecked_with_origin();
-
-                    // Fast path for the hottest case in numeric code: list[int]
-                    if let (Value::List(list_key), Value::Int(idx)) = (a, b) {
-                        let list = self.get_heap().get_list(list_key)?;
-                        if idx >= 0 {
-                            let idx_usize = idx as usize;
-                            if idx_usize < list.len() {
-                                // SAFETY: bounds checked above
-                                self.push(unsafe { *list.get_unchecked(idx_usize) });
-                                continue;
-                            }
-                        }
-
-                        let mut normalized = idx;
-                        let original = idx;
-                        if normalized < 0 {
-                            normalized += list.len() as i64;
-                        }
-
-                        if normalized < 0 || normalized >= list.len() as i64 {
-                            return Err(WalrusError::IndexOutOfBounds {
-                                index: original,
-                                len: list.len(),
-                                index_span: Some(b_span),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-
-                        self.push(list[normalized as usize]);
-                        continue;
-                    }
-
-                    match (a, b) {
-                        (Value::List(_), Value::Int(_)) => unreachable!(),
-                        (Value::String(a), Value::Int(b)) => {
-                            let a = self.get_heap().get_string(a)?;
-                            let char_len = a.chars().count();
-                            let original = b;
-
-                            let Some(char_idx) = Self::normalize_index(b, char_len) else {
-                                return Err(WalrusError::IndexOutOfBounds {
-                                    index: original,
-                                    len: char_len,
-                                    index_span: Some(b_span),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            };
-
-                            let res = a
-                                .chars()
-                                .nth(char_idx)
-                                .map(|ch| ch.to_string())
-                                .ok_or_else(|| WalrusError::IndexOutOfBounds {
-                                    index: original,
-                                    len: char_len,
-                                    index_span: Some(b_span),
-                                    context: self.source_ref.error_context(span),
-                                })?;
-                            let value = self.get_heap_mut().push(HeapValue::String(&res));
-
-                            self.push(value);
-                        }
-                        (Value::Tuple(tuple_key), Value::Int(index)) => {
-                            let tuple = self.get_heap().get_tuple(tuple_key)?;
-                            let original = index;
-                            let Some(index) = Self::normalize_index(index, tuple.len()) else {
-                                return Err(WalrusError::IndexOutOfBounds {
-                                    index: original,
-                                    len: tuple.len(),
-                                    index_span: Some(b_span),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            };
-                            self.push(tuple[index]);
-                        }
-                        (Value::Dict(a), b) => {
-                            if !b.is_hashable_key() {
-                                return Err(WalrusError::UnhashableKey {
-                                    type_name: b.get_type().to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                            let a = self.get_heap().get_dict(a)?;
-
-                            if let Some(value) = a.get(&b) {
-                                self.push(*value);
-                            } else {
-                                // fixme: sometimes this is thrown even when the key exists
-                                // this is because it compares the key, not the value, which
-                                // means while the key may be different, the contents of the
-                                // key may be the same
-                                let b_str = b.stringify()?;
-
-                                return Err(WalrusError::KeyNotFound {
-                                    key: b_str,
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        (Value::Module(a), b) => {
-                            let a = self.get_heap().get_module(a)?;
-
-                            if let Some(value) = a.get(&b) {
-                                self.push(*value);
-                            } else {
-                                let b_str = b.stringify()?;
-
-                                return Err(WalrusError::KeyNotFound {
-                                    key: b_str,
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        (Value::String(a), Value::Range(range)) => {
-                            let a = self.get_heap().get_string(a)?;
-                            let a_len = a.chars().count();
-
-                            let start = if range.start < 0 {
-                                a_len as i64 + range.start + 1
-                            } else {
-                                range.start
-                            };
-
-                            let end = if range.end < 0 {
-                                a_len as i64 + range.end + 1
-                            } else {
-                                range.end
-                            };
-
-                            if start < 0
-                                || end < 0
-                                || start as usize > a_len
-                                || end as usize > a_len
-                            {
-                                return Err(WalrusError::IndexOutOfBounds {
-                                    index: range.start,
-                                    len: a_len,
-                                    index_span: Some(range.start_span()),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-
-                            if start > end {
-                                return Err(WalrusError::InvalidRange {
-                                    start: range.start,
-                                    end: range.end,
-                                    start_span: Some(range.start_span()),
-                                    end_span: Some(range.end_span()),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-
-                            let start = start as usize;
-                            let end = end as usize;
-
-                            let start_byte =
-                                Self::char_to_byte_offset(a, start).ok_or_else(|| {
-                                    WalrusError::IndexOutOfBounds {
-                                        index: range.start,
-                                        len: a_len,
-                                        index_span: Some(range.start_span()),
-                                        context: self.source_ref.error_context(span),
-                                    }
-                                })?;
-                            let end_byte = Self::char_to_byte_offset(a, end).ok_or_else(|| {
-                                WalrusError::IndexOutOfBounds {
-                                    index: range.end,
-                                    len: a_len,
-                                    index_span: Some(range.end_span()),
-                                    context: self.source_ref.error_context(span),
-                                }
-                            })?;
-
-                            let res = a[start_byte..end_byte].to_string();
-                            let value = self.get_heap_mut().push(HeapValue::String(&res));
-
-                            self.push(value);
-                        }
-                        (Value::List(a), Value::Range(range)) => {
-                            let a = self.get_heap().get_list(a)?;
-                            let a_len = a.len();
-
-                            let start = if range.start < 0 {
-                                a_len as i64 + range.start + 1
-                            } else {
-                                range.start
-                            };
-
-                            let end = if range.end < 0 {
-                                a_len as i64 + range.end + 1
-                            } else {
-                                range.end
-                            };
-
-                            if start < 0
-                                || end < 0
-                                || start as usize > a_len
-                                || end as usize > a_len
-                            {
-                                return Err(WalrusError::IndexOutOfBounds {
-                                    index: range.start,
-                                    len: a.len(),
-                                    index_span: Some(range.start_span()),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-
-                            if start > end {
-                                return Err(WalrusError::InvalidRange {
-                                    start: range.start,
-                                    end: range.end,
-                                    start_span: Some(range.start_span()),
-                                    end_span: Some(range.end_span()),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-
-                            let res = a[start as usize..end as usize].to_vec();
-                            let value = self.get_heap_mut().push(HeapValue::List(res));
-
-                            self.push(value);
-                        }
-                        // maybe add dict range indexing later
-                        _ => {
-                            return Err(self.construct_err(
-                                opcode,
-                                a,
-                                a_span,
-                                Some((b, b_span)),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                Opcode::StoreIndex => {
-                    // Stack: [object, index, value]
-                    let (value, _) = self.pop_unchecked_with_origin();
-                    let (index, index_span) = self.pop_unchecked_with_origin();
-                    let (object, object_span) = self.pop_unchecked_with_origin();
-
-                    // Fast path for hottest assignment case: list[int] = value
-                    if let (Value::List(list_key), Value::Int(idx)) = (object, index) {
-                        let list = self.get_heap_mut().get_mut_list(list_key)?;
-                        if idx >= 0 {
-                            let idx_usize = idx as usize;
-                            if idx_usize < list.len() {
-                                // SAFETY: bounds checked above
-                                unsafe {
-                                    *list.get_unchecked_mut(idx_usize) = value;
-                                }
-                                self.push(Value::Void);
-                                continue;
-                            }
-                        }
-
-                        let mut normalized = idx;
-                        let original = idx;
-                        if normalized < 0 {
-                            normalized += list.len() as i64;
-                        }
-
-                        if normalized < 0 || normalized >= list.len() as i64 {
-                            return Err(WalrusError::IndexOutOfBounds {
-                                index: original,
-                                len: list.len(),
-                                index_span: Some(index_span),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-
-                        list[normalized as usize] = value;
-                        self.push(Value::Void);
-                        continue;
-                    }
-
-                    match (object, index) {
-                        (Value::List(_), Value::Int(_)) => unreachable!(),
-                        (Value::Dict(dict_key), key) => {
-                            if !key.is_hashable_key() {
-                                return Err(WalrusError::UnhashableKey {
-                                    type_name: key.get_type().to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                            let dict = self.get_heap_mut().get_mut_dict(dict_key)?;
-                            dict.insert(key, value);
-                            self.push(Value::Void);
-                        }
-                        (Value::StructInst(inst_key), Value::String(member_key)) => {
-                            let member_name = self.get_heap().get_string(member_key)?.to_string();
-                            let inst = self.get_heap_mut().get_mut_struct_inst(inst_key)?;
-                            inst.set_field(member_name, value);
-                            self.push(Value::Void);
-                        }
-                        _ => {
-                            return Err(WalrusError::InvalidIndexType {
-                                non_indexable: object.get_type().to_string(),
-                                index_type: index.get_type().to_string(),
-                                target_span: Some(object_span),
-                                index_span: Some(index_span),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    }
-                }
-                Opcode::Print => {
-                    let a = self.pop(opcode, span)?;
-                    print!("{}", self.stringify_value(a)?);
-                }
-                Opcode::Println => {
-                    let a = self.pop(opcode, span)?;
-                    println!("{}", self.stringify_value(a)?);
-                }
-                Opcode::Str => {
-                    let a = self.pop(opcode, span)?;
-                    let s = self.stringify_value(a)?;
-                    let value = self.get_heap_mut().push(HeapValue::String(&s));
-                    self.push(value);
-                }
-                // Import system - returns a module namespace with native functions
-                Opcode::Import => {
-                    let module_name = self.pop(opcode, span)?;
-                    match module_name {
-                        Value::String(name_key) => {
-                            let name_str = self.get_heap().get_string(name_key)?;
-                            if let Some(functions) = crate::stdlib::get_module_functions(name_str) {
-                                // Build a module where keys are function names and values are the functions
-                                let mut dict = FxHashMap::default();
-                                for native_fn in functions {
-                                    let key = self
-                                        .get_heap_mut()
-                                        .push(HeapValue::String(native_fn.name()));
-                                    let func = self.get_heap_mut().push(HeapValue::Function(
-                                        WalrusFunction::Native(native_fn),
-                                    ));
-                                    dict.insert(key, func);
-                                }
-                                let module = self.get_heap_mut().push(HeapValue::Module(dict));
-                                self.push(module);
-                            } else {
-                                let module = crate::program::load_module_for_vm(
-                                    name_str,
-                                    self.source_ref.filename(),
-                                    self.source_ref.source_map(),
-                                )?;
-                                self.push(module);
-                            }
-                        }
-                        _ => {
-                            return Err(WalrusError::TypeMismatch {
-                                expected: "string".to_string(),
-                                found: module_name.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    }
+                    let value = self.pop()?;
+                    self.throw_value(value)?;
+                    reload_frame!();
                 }
                 Opcode::Await => {
-                    let awaited = self.pop(opcode, span)?;
-                    let task_key = match awaited {
-                        Value::Task(task_key) => task_key,
-                        other => {
-                            return Err(WalrusError::TypeMismatch {
-                                expected: "task".to_string(),
-                                found: other.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
+                    let awaited = self.pop()?;
+                    let Value::Task(task_key) = awaited else {
+                        return Err(Box::new(WalrusError::TypeMismatch {
+                            expected: "task".to_string(),
+                            found: awaited.get_type().to_string(),
+                            context: self.error_context(),
+                        }));
                     };
                     match self.poll_task_resolution(task_key)? {
-                        TaskResolution::Ready(value) => {
-                            self.push(value);
-                        }
-                        TaskResolution::Failed(error_value) => {
-                            self.throw_value(error_value, span)?;
-                            continue 'vm;
+                        TaskResolution::Ready(value) => self.push(value),
+                        TaskResolution::Failed(error) => {
+                            self.throw_value(error)?;
+                            reload_frame!();
                         }
                         TaskResolution::Cancelled => {
-                            let cancelled = self.cancelled_task_error_value();
-                            self.throw_value(cancelled, span)?;
-                            continue 'vm;
+                            let error = self.cancelled_task_error_value();
+                            self.throw_value(error)?;
+                            reload_frame!();
                         }
                         TaskResolution::Pending => {
-                            self.ip -= 1;
-                            self.push(Value::Task(task_key));
+                            // Re-execute the await once the task resolves.
+                            self.ip = ip;
+                            self.push(awaited);
                             return Ok(RunSignal::Suspended(task_key));
                         }
                     }
                 }
-                Opcode::Return => {
-                    let mut return_value = self.pop(opcode, span)?;
 
-                    // Pop the current call frame
-                    let frame = self
-                        .call_stack
-                        .pop()
-                        .expect("Call stack should never be empty on return");
-                    self.clear_exception_handlers_from_frame(self.call_stack.len());
-
-                    if let Some(override_value) = frame.return_override {
-                        return_value = override_value;
+                // ---------------------------------------------------------
+                // Operators
+                // ---------------------------------------------------------
+                Opcode::Add => binary!(|a, b| {
+                    if profiling {
+                        self.profile_operands(&code, ip, a, b);
                     }
-                    self.complete_task_on_frame_return(frame.awaiting_task, return_value)?;
-
-                    // If this was the last frame (main), return the value
-                    if self.call_stack.is_empty() {
-                        return Ok(RunSignal::Returned(return_value));
-                    }
-
-                    // Truncate locals back to the frame pointer (cleanup this frame's locals)
-                    self.locals.truncate(frame.frame_pointer);
-
-                    // Truncate operand stack back to where it was at call time
-                    // This cleans up any leftover values (e.g., iterators from loops)
-                    self.stack.truncate(frame.stack_pointer);
-                    self.stack_origins.truncate(frame.stack_pointer);
-
-                    // Restore the instruction pointer to where we should continue
-                    self.ip = frame.return_ip;
-
-                    // Push return value onto operand stack for the caller
-                    self.push(return_value);
-                }
-                // Stack manipulation opcodes
-                Opcode::Dup => {
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-                    self.push_with_origin(a, a_span);
-                    self.push_with_origin(a, a_span);
-                }
-                Opcode::Swap => {
-                    let (b, b_span) = self.pop_with_origin(opcode, span)?;
-                    let (a, a_span) = self.pop_with_origin(opcode, span)?;
-                    self.push_with_origin(b, b_span);
-                    self.push_with_origin(a, a_span);
-                }
-                Opcode::Pop2 => {
-                    self.pop(opcode, span)?;
-                    self.pop(opcode, span)?;
-                }
-                Opcode::Pop3 => {
-                    self.pop(opcode, span)?;
-                    self.pop(opcode, span)?;
-                    self.pop(opcode, span)?;
-                }
-                Opcode::Nop => {}
-                Opcode::MakeStruct => {
-                    // Pop struct definition from stack and create an instance
-                    let struct_def_value = self.pop(opcode, span)?;
-
-                    if let Value::StructDef(struct_def_key) = struct_def_value {
-                        let struct_def = self.get_heap().get_struct_def(struct_def_key)?;
-                        let struct_name = struct_def.name().to_string();
-
-                        // Create a new struct instance
-                        let instance =
-                            crate::structs::StructInstance::new(struct_name, struct_def_key);
-                        let instance_value =
-                            self.get_heap_mut().push(HeapValue::StructInst(instance));
-
-                        self.push(instance_value);
-                    } else {
-                        return Err(WalrusError::TypeMismatch {
-                            expected: "struct definition".to_string(),
-                            found: struct_def_value.get_type().to_string(),
-                            context: self.source_ref.error_context(span),
-                        });
-                    }
-                }
-                Opcode::GetMethod => {
-                    // Pop member name (string) and object from stack
-                    let member_name_value = self.pop(opcode, span)?;
-                    let object_value = self.pop(opcode, span)?;
-
-                    match (member_name_value, object_value) {
-                        // Struct method access
-                        (Value::String(method_name_sym), Value::StructDef(struct_def_key)) => {
-                            let method_name = self.get_heap().get_string(method_name_sym)?;
-                            let method_clone = {
-                                let struct_def = self.get_heap().get_struct_def(struct_def_key)?;
-                                if let Some(method) = struct_def.get_method(method_name) {
-                                    method.clone()
-                                } else {
-                                    return Err(WalrusError::MethodNotFound {
-                                        type_name: struct_def.name().to_string(),
-                                        method: method_name.to_string(),
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-                            };
-
-                            // Push the method as a function value
-                            let func_value =
-                                self.get_heap_mut().push(HeapValue::Function(method_clone));
-                            self.push(func_value);
-                        }
-                        // Struct instance member access: field first, then method lookup
-                        (Value::String(member_name_sym), Value::StructInst(struct_inst_key)) => {
-                            enum ResolvedInstanceMember {
-                                Field(Value),
-                                Method(WalrusFunction),
-                            }
-
-                            let member_name =
-                                self.get_heap().get_string(member_name_sym)?.to_string();
-                            let resolved = {
-                                let heap = self.get_heap();
-                                let inst = heap.get_struct_inst(struct_inst_key)?;
-
-                                if let Some(value) = inst.get_field(&member_name).copied() {
-                                    ResolvedInstanceMember::Field(value)
-                                } else {
-                                    let struct_def = heap.get_struct_def(inst.struct_def())?;
-                                    if let Some(method) = struct_def.get_method(&member_name) {
-                                        ResolvedInstanceMember::Method(method.clone())
-                                    } else {
-                                        return Err(WalrusError::MemberNotFound {
-                                            type_name: inst.struct_name().to_string(),
-                                            member: member_name,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-                                }
-                            };
-
-                            match resolved {
-                                ResolvedInstanceMember::Field(value) => self.push(value),
-                                ResolvedInstanceMember::Method(method) => {
-                                    let method = match method {
-                                        WalrusFunction::Vm(function) => WalrusFunction::Vm(
-                                            function.bind(Value::StructInst(struct_inst_key)),
-                                        ),
-                                        native => native,
-                                    };
-                                    let func_value =
-                                        self.get_heap_mut().push(HeapValue::Function(method));
-                                    self.push(func_value);
-                                }
-                            }
-                        }
-                        (Value::String(member_name_sym), Value::Module(module_key)) => {
-                            let module = self.get_heap().get_module(module_key)?;
-                            if let Some(&value) = module.get(&Value::String(member_name_sym)) {
-                                self.push(value);
-                            } else {
-                                let member_name = self.get_heap().get_string(member_name_sym)?;
-                                return Err(WalrusError::MemberNotFound {
-                                    type_name: "module".to_string(),
-                                    member: member_name.to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        (Value::String(member_name_sym), Value::Dict(dict_key)) => {
-                            let dict = self.get_heap().get_dict(dict_key)?;
-                            if let Some(&value) = dict.get(&Value::String(member_name_sym)) {
-                                self.push(value);
-                            } else {
-                                let member_name = self.get_heap().get_string(member_name_sym)?;
-                                return Err(WalrusError::MemberNotFound {
-                                    type_name: "dict".to_string(),
-                                    member: member_name.to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        (member, object) => {
-                            return Err(WalrusError::InvalidMemberAccessTarget {
-                                object_type: object.get_type().to_string(),
-                                member_type: member.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    }
-                }
-                Opcode::CallMethod(arg_count) => {
-                    // Stack layout: [object, arg1, arg2, ..., argN, method_name]
-                    // Pop method name first
-                    let method_name_val = self.pop(opcode, span)?;
-                    let method_name_sym = match method_name_val {
-                        Value::String(sym) => sym,
-                        other => {
-                            return Err(WalrusError::TypeMismatch {
-                                expected: "string".to_string(),
-                                found: other.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    };
-
-                    let arg_count = arg_count as usize;
-
-                    // Fast path for struct VM methods:
-                    // avoid creating an args Vec and move arguments directly into locals.
-                    if self.stack.len() > arg_count {
-                        let object_idx = self.stack.len() - arg_count - 1;
-                        match self.stack[object_idx] {
-                            Value::StructDef(key) => {
-                                let method_name =
-                                    self.get_heap().get_string(method_name_sym)?.to_string();
-                                let (method_arity, method_code, method_binding) = {
-                                    let struct_def = self.get_heap().get_struct_def(key)?;
-                                    match struct_def.get_method(&method_name) {
-                                        Some(WalrusFunction::Vm(func)) => (
-                                            func.arity,
-                                            Rc::clone(&func.code),
-                                            func.module_binding.clone(),
-                                        ),
-                                        Some(_) => {
-                                            return Err(
-                                                WalrusError::StructMethodMustBeVmFunction {
-                                                    context: self.source_ref.error_context(span),
-                                                },
-                                            );
-                                        }
-                                        None => {
-                                            return Err(WalrusError::MethodNotFound {
-                                                type_name: struct_def.name().to_string(),
-                                                method: method_name,
-                                                context: self.source_ref.error_context(span),
-                                            });
-                                        }
-                                    }
-                                };
-
-                                if arg_count != method_arity {
-                                    return Err(WalrusError::InvalidArgCount {
-                                        name: method_name,
-                                        expected: method_arity,
-                                        got: arg_count,
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-
-                                let new_frame = CallFrame {
-                                    return_ip: self.ip,
-                                    frame_pointer: self.locals.len(),
-                                    stack_pointer: object_idx,
-                                    instructions: method_code,
-                                    function_name: String::new(),
-                                    return_override: None,
-                                    module_binding: method_binding,
-                                    awaiting_task: None,
-                                    upvalues: Vec::new(),
-                                };
-
-                                self.call_stack.push(new_frame);
-
-                                let args_start = object_idx + 1;
-                                self.stack_origins.drain(args_start..);
-                                self.locals.extend(self.stack.drain(args_start..));
-                                self.stack.truncate(object_idx);
-                                self.stack_origins.truncate(object_idx);
-
-                                self.ip = 0;
-                                continue; // Function frame takes control
-                            }
-                            Value::StructInst(inst_key) => {
-                                let method_name =
-                                    self.get_heap().get_string(method_name_sym)?.to_string();
-                                let (method, type_name) = {
-                                    let heap = self.get_heap();
-                                    let inst = heap.get_struct_inst(inst_key)?;
-                                    let struct_def = heap.get_struct_def(inst.struct_def())?;
-                                    (
-                                        struct_def.get_method(&method_name).cloned(),
-                                        struct_def.name().to_string(),
-                                    )
-                                };
-
-                                let (method_arity, method_code, method_binding) = match method {
-                                    Some(WalrusFunction::Vm(func)) => (
-                                        func.arity,
-                                        Rc::clone(&func.code),
-                                        func.module_binding.clone(),
-                                    ),
-                                    Some(_) => {
-                                        return Err(WalrusError::StructMethodMustBeVmFunction {
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-                                    None => {
-                                        // No method found — check if there's a field holding a callable function
-                                        let field_func = {
-                                            let inst = self.get_heap().get_struct_inst(inst_key)?;
-                                            inst.get_field(&method_name).copied()
-                                        };
-
-                                        if let Some(Value::Function(func_key)) = field_func {
-                                            // Field holds a function — call it (no self prepended)
-                                            let args = self.pop_n(arg_count, opcode, span)?;
-                                            let _ = self.pop(opcode, span)?; // pop object
-
-                                            let func =
-                                                self.get_heap().get_function(func_key)?.clone();
-                                            if let Some(result) =
-                                                self.call_exported_function(func, args, span)?
-                                            {
-                                                self.push(result);
-                                            }
-                                            continue;
-                                        }
-
-                                        return Err(WalrusError::MemberNotFound {
-                                            type_name,
-                                            member: method_name,
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-                                };
-
-                                let expected_without_self = method_arity.saturating_sub(1);
-                                if arg_count != expected_without_self {
-                                    return Err(WalrusError::InvalidArgCount {
-                                        name: format!("{}::{}", type_name, method_name),
-                                        expected: expected_without_self,
-                                        got: arg_count,
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-
-                                let new_frame = CallFrame {
-                                    return_ip: self.ip,
-                                    frame_pointer: self.locals.len(),
-                                    stack_pointer: object_idx,
-                                    instructions: method_code,
-                                    function_name: String::new(),
-                                    return_override: None,
-                                    module_binding: method_binding,
-                                    awaiting_task: None,
-                                    upvalues: Vec::new(),
-                                };
-
-                                self.call_stack.push(new_frame);
-
-                                self.locals.push(Value::StructInst(inst_key));
-                                let args_start = object_idx + 1;
-                                self.stack_origins.drain(args_start..);
-                                self.locals.extend(self.stack.drain(args_start..));
-                                self.stack.truncate(object_idx);
-                                self.stack_origins.truncate(object_idx);
-
-                                self.ip = 0;
-                                continue; // Function frame takes control
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Pop arguments
-                    let args = self.pop_n(arg_count, opcode, span)?;
-
-                    // Pop the object
-                    let object = self.pop(opcode, span)?;
-
-                    let source_ref = self.source_ref.clone();
-
-                    // Dispatch based on object type
-                    let result = match object {
-                        Value::List(key) => methods::dispatch_list_method(
-                            self.get_heap_mut(),
-                            key,
-                            method_name_sym,
-                            args,
-                            span,
-                            &source_ref,
-                        )?,
-                        Value::String(key) => methods::dispatch_string_method(
-                            self.get_heap_mut(),
-                            key,
-                            method_name_sym,
-                            args,
-                            span,
-                            &source_ref,
-                        )?,
-                        Value::Dict(key) => {
-                            let method_key = Value::String(method_name_sym);
-                            let dict = self.get_heap().get_dict(key)?;
-
-                            if let Some(func_val) = dict.get(&method_key).copied() {
-                                let Value::Function(func_key) = func_val else {
-                                    return Err(WalrusError::NotCallable {
-                                        value: func_val.get_type().to_string(),
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                };
-
-                                let function = self.get_heap().get_function(func_key)?.clone();
-                                if let Some(result) =
-                                    self.call_exported_function(function, args, span)?
-                                {
-                                    self.push(result);
-                                }
-                                continue;
-                            }
-
-                            methods::dispatch_dict_method(
-                                self.get_heap_mut(),
-                                key,
-                                method_name_sym,
-                                args,
-                                span,
-                                &source_ref,
-                            )?
-                        }
-                        Value::Module(key) => {
-                            let method_key = Value::String(method_name_sym);
-                            let module = self.get_heap().get_module(key)?;
-                            let Some(func_val) = module.get(&method_key).copied() else {
-                                let method_name = self.get_heap().get_string(method_name_sym)?;
-                                return Err(WalrusError::MemberNotFound {
-                                    type_name: "module".to_string(),
-                                    member: method_name.to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            };
-
-                            let Value::Function(func_key) = func_val else {
-                                return Err(WalrusError::NotCallable {
-                                    value: func_val.get_type().to_string(),
-                                    context: self.source_ref.error_context(span),
-                                });
-                            };
-
-                            let function = self.get_heap().get_function(func_key)?.clone();
-                            if let Some(result) =
-                                self.call_exported_function(function, args, span)?
-                            {
-                                self.push(result);
-                            }
-                            continue;
-                        }
-                        Value::Iter(iter_key) => {
-                            let method_name =
-                                self.get_heap().get_string(method_name_sym)?.to_string();
-                            match method_name.as_str() {
-                                "next" => {
-                                    if !args.is_empty() {
-                                        return Err(WalrusError::InvalidArgCount {
-                                            name: "next".to_string(),
-                                            expected: 0,
-                                            got: args.len(),
-                                            context: self.source_ref.error_context(span),
-                                        });
-                                    }
-
-                                    unsafe {
-                                        let mut ptr = NonNull::from(self.get_heap_mut());
-                                        let iter = ptr.as_mut().get_mut_iter(iter_key)?;
-                                        iter.next(self.get_heap_mut()).unwrap_or(Value::Void)
-                                    }
-                                }
-                                _ => {
-                                    return Err(WalrusError::MethodNotFound {
-                                        type_name: "iter".to_string(),
-                                        method: method_name,
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-                            }
-                        }
-                        Value::StructDef(key) => {
-                            // For struct definitions, look up the method and call it
-                            let method_name = self.get_heap().get_string(method_name_sym)?;
-                            let method = {
-                                let struct_def = self.get_heap().get_struct_def(key)?;
-                                if let Some(method) = struct_def.get_method(method_name) {
-                                    method.clone()
-                                } else {
-                                    return Err(WalrusError::MethodNotFound {
-                                        type_name: struct_def.name().to_string(),
-                                        method: method_name.to_string(),
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-                            };
-
-                            // Call the struct method
-                            if let WalrusFunction::Vm(func) = method {
-                                if args.len() != func.arity {
-                                    return Err(WalrusError::InvalidArgCount {
-                                        name: func.name.clone(),
-                                        expected: func.arity,
-                                        got: args.len(),
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-
-                                let new_frame = CallFrame {
-                                    return_ip: self.ip,
-                                    frame_pointer: self.locals.len(),
-                                    stack_pointer: self.stack.len(),
-                                    instructions: Rc::clone(&func.code),
-                                    function_name: String::new(),
-                                    return_override: None,
-                                    module_binding: func.module_binding.clone(),
-                                    awaiting_task: None,
-                                    upvalues: func.upvalues.clone(),
-                                };
-
-                                self.call_stack.push(new_frame);
-
-                                for arg in args {
-                                    self.locals.push(arg);
-                                }
-
-                                self.ip = 0;
-                                continue; // Skip pushing result, function handles its own return
-                            } else {
-                                return Err(WalrusError::StructMethodMustBeVmFunction {
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        Value::StructInst(inst_key) => {
-                            // For struct instances, look up method on the underlying struct
-                            // and inject the instance as implicit `self`.
-                            let method_name =
-                                self.get_heap().get_string(method_name_sym)?.to_string();
-                            let (method, type_name) = {
-                                let heap = self.get_heap();
-                                let inst = heap.get_struct_inst(inst_key)?;
-                                let struct_def = heap.get_struct_def(inst.struct_def())?;
-                                (
-                                    struct_def.get_method(&method_name).cloned(),
-                                    struct_def.name().to_string(),
-                                )
-                            };
-
-                            if let Some(WalrusFunction::Vm(func)) = method {
-                                let expected_without_self = func.arity.saturating_sub(1);
-                                if args.len() != expected_without_self {
-                                    return Err(WalrusError::InvalidArgCount {
-                                        name: format!("{}::{}", type_name, method_name),
-                                        expected: expected_without_self,
-                                        got: args.len(),
-                                        context: self.source_ref.error_context(span),
-                                    });
-                                }
-
-                                let new_frame = CallFrame {
-                                    return_ip: self.ip,
-                                    frame_pointer: self.locals.len(),
-                                    stack_pointer: self.stack.len(),
-                                    instructions: Rc::clone(&func.code),
-                                    function_name: String::new(),
-                                    return_override: None,
-                                    module_binding: func.module_binding.clone(),
-                                    awaiting_task: None,
-                                    upvalues: func.upvalues.clone(),
-                                };
-
-                                self.call_stack.push(new_frame);
-                                self.locals.push(Value::StructInst(inst_key));
-                                for arg in args {
-                                    self.locals.push(arg);
-                                }
-
-                                self.ip = 0;
-                                continue; // Skip pushing result, function handles its own return
-                            } else if method.is_some() {
-                                return Err(WalrusError::StructMethodMustBeVmFunction {
-                                    context: self.source_ref.error_context(span),
-                                });
-                            } else {
-                                return Err(WalrusError::MethodNotFound {
-                                    type_name,
-                                    method: method_name,
-                                    context: self.source_ref.error_context(span),
-                                });
-                            }
-                        }
-                        _ => {
-                            return Err(WalrusError::InvalidMethodReceiver {
-                                method: self.get_heap().get_string(method_name_sym)?.to_string(),
-                                type_name: object.get_type().to_string(),
-                                context: self.source_ref.error_context(span),
-                            });
-                        }
-                    };
+                    self.binary_op(BinaryOp::Add, a, b)?
+                }),
+                Opcode::Subtract => binary!(|a, b| self.binary_op(BinaryOp::Subtract, a, b)?),
+                Opcode::Multiply => binary!(|a, b| self.binary_op(BinaryOp::Multiply, a, b)?),
+                Opcode::Divide => binary!(|a, b| self.binary_op(BinaryOp::Divide, a, b)?),
+                Opcode::Modulo => binary!(|a, b| self.binary_op(BinaryOp::Modulo, a, b)?),
+                Opcode::Power => binary!(|a, b| self.binary_op(BinaryOp::Power, a, b)?),
+                Opcode::Negate => {
+                    let a = self.pop()?;
+                    let result = self.negate(a)?;
                     self.push(result);
                 }
-            }
+                Opcode::Not => {
+                    let a = self.pop()?;
+                    let truthy = self.truthy(a)?;
+                    self.push(Value::bool(!truthy));
+                }
+                Opcode::And => binary!(|a, b| Value::bool(self.truthy(a)? && self.truthy(b)?)),
+                Opcode::Or => binary!(|a, b| Value::bool(self.truthy(a)? || self.truthy(b)?)),
+                Opcode::Equal => binary!(|a, b| self.binary_op(BinaryOp::Equal, a, b)?),
+                Opcode::NotEqual => binary!(|a, b| self.binary_op(BinaryOp::NotEqual, a, b)?),
+                Opcode::Less => binary!(|a, b| self.binary_op(BinaryOp::Less, a, b)?),
+                Opcode::LessEqual => binary!(|a, b| self.binary_op(BinaryOp::LessEqual, a, b)?),
+                Opcode::Greater => binary!(|a, b| self.binary_op(BinaryOp::Greater, a, b)?),
+                Opcode::GreaterEqual => {
+                    binary!(|a, b| self.binary_op(BinaryOp::GreaterEqual, a, b)?)
+                }
+                Opcode::Index => binary!(|object, index| self.index(object, index)?),
+                // `object[index] = value` is a statement: it leaves nothing.
+                Opcode::StoreIndex => {
+                    let value = self.pop()?;
+                    let (object, index) = self.pop2()?;
+                    self.store_index(object, index, value)?;
+                }
 
-            if debug_logging_enabled {
-                self.stack_trace();
-            }
-        }
-        // Note: This is unreachable because the loop only exits via return statements
-        // (either from Return opcode, errors, or end of main frame)
-    }
-
-    fn construct_err(
-        &self,
-        op: Opcode,
-        a: Value,
-        a_span: Span,
-        b: Option<(Value, Span)>,
-        span: Span,
-    ) -> WalrusError {
-        if let Some((b, b_span)) = b {
-            WalrusError::InvalidOperation {
-                op,
-                left: a.get_type().to_string(),
-                right: b.get_type().to_string(),
-                left_span: Some(a_span),
-                right_span: Some(b_span),
-                context: self.source_ref.error_context(span),
-            }
-        } else {
-            WalrusError::InvalidUnaryOperation {
-                op,
-                operand: a.get_type().to_string(),
-                operand_span: Some(a_span),
-                context: self.source_ref.error_context(span),
-            }
-        }
-    }
-
-    /// Profile a loop iteration for hotspot detection.
-    /// Returns true if the loop just became hot.
-    fn profile_loop_iteration(&mut self, loop_header_ip: usize, exit_ip: usize) -> bool {
-        if !self.profiling_enabled {
-            return false;
-        }
-
-        // Dynamic loop registration: if this is the first time seeing this loop,
-        // register it with the hotspot detector
-        if !self.hotspot_detector.is_loop_header(loop_header_ip) {
-            self.hotspot_detector.register_loop(
-                loop_header_ip,
-                loop_header_ip, // back edge is also at header for ForRangeNext
-                exit_ip,
-            );
-        }
-
-        let became_hot = self.hotspot_detector.record_loop_iteration(loop_header_ip);
-        if became_hot {
-            debug!("Hot range loop detected at IP {}", loop_header_ip);
-        }
-        became_hot
-    }
-
-    /// Try to execute a JIT-compiled range loop.
-    /// Returns Some(exit_ip) if the loop was handled by JIT, None otherwise.
-    #[cfg(feature = "jit")]
-    fn try_jit_range_loop(
-        &mut self,
-        loop_header_ip: usize,
-        local_idx: u32,
-        jump_target: u32,
-    ) -> Option<usize> {
-        if !self.jit_enabled {
-            return None;
-        }
-
-        let jit_compiler = self.jit_compiler.as_ref()?;
-        if !jit_compiler.is_compiled(loop_header_ip) {
-            return None;
-        }
-
-        let fp = self.frame_pointer();
-        let loop_var_idx = fp + local_idx as usize;
-
-        // Verify we have integer bounds
-        let (current, end) = match (self.locals[loop_var_idx], self.locals[loop_var_idx + 1]) {
-            (Value::Int(c), Value::Int(e)) => (c, e),
-            _ => return None,
-        };
-
-        let compiled = jit_compiler.get_compiled(loop_header_ip)?;
-
-        // Get the initial accumulator value from the correct local
-        let initial_acc = compiled
-            .accumulator_local
-            .and_then(|acc_local| {
-                let acc_idx = fp + acc_local as usize;
-                if acc_idx < self.locals.len() {
-                    match self.locals[acc_idx] {
-                        Value::Int(v) => Some(v),
-                        _ => None,
+                // ---------------------------------------------------------
+                // Superinstructions (see peephole.rs)
+                // ---------------------------------------------------------
+                Opcode::BinaryLL(op, a, b) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = self.read_local(fp, b)?;
+                    if profiling && op == BinaryOp::Add {
+                        self.profile_operands(&code, ip, a, b);
                     }
+                    let result = self.binary_op(op, a, b)?;
+                    self.push(result);
+                }
+                Opcode::BinaryLK(op, a, k) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = code.get_constant(k);
+                    if profiling && op == BinaryOp::Add {
+                        self.profile_operands(&code, ip, a, b);
+                    }
+                    let result = self.binary_op(op, a, b)?;
+                    self.push(result);
+                }
+                Opcode::BinaryLLTo(op, a, b, dst) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = self.read_local(fp, b)?;
+                    if profiling && op == BinaryOp::Add {
+                        self.profile_operands(&code, ip, a, b);
+                    }
+                    let result = self.binary_op(op, a, b)?;
+                    self.write_local(fp, dst, result)?;
+                }
+                Opcode::BinaryLKTo(op, a, k, dst) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = code.get_constant(k);
+                    if profiling && op == BinaryOp::Add {
+                        self.profile_operands(&code, ip, a, b);
+                    }
+                    let result = self.binary_op(op, a, b)?;
+                    self.write_local(fp, dst, result)?;
+                }
+                Opcode::BinarySL(op, b) => binary_with_top!(op, self.read_local(fp, b)?),
+                Opcode::BinarySK(op, k) => binary_with_top!(op, code.get_constant(k)),
+                Opcode::JumpUnlessLL(op, a, b, target) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = self.read_local(fp, b)?;
+                    if !self.compare_op(op, a, b)? {
+                        pc = target as usize;
+                    }
+                }
+                Opcode::JumpUnlessLK(op, a, k, target) => {
+                    let a = self.read_local(fp, a)?;
+                    if !self.compare_op(op, a, code.get_constant(k))? {
+                        pc = target as usize;
+                    }
+                }
+                Opcode::JumpIfLL(op, a, b, body) => {
+                    let a = self.read_local(fp, a)?;
+                    let b = self.read_local(fp, b)?;
+                    if self.compare_op(op, a, b)? {
+                        back_edge!(body as usize, body as usize - 1);
+                    }
+                }
+                Opcode::JumpIfLK(op, a, k, body) => {
+                    let a = self.read_local(fp, a)?;
+                    if self.compare_op(op, a, code.get_constant(k))? {
+                        back_edge!(body as usize, body as usize - 1);
+                    }
+                }
+                Opcode::JumpUnless(op, target) => {
+                    let (a, b) = self.pop2()?;
+                    if !self.compare_op(op, a, b)? {
+                        pc = target as usize;
+                    }
+                }
+                Opcode::ForRangeStep(exit, counter, var) => {
+                    #[cfg(feature = "jit")]
+                    if profiling
+                        && let Some(exit_ip) = self.try_jit_range_loop(&code, ip, fp, counter, exit)
+                    {
+                        pc = exit_ip;
+                        continue;
+                    }
+
+                    match self.range_step(fp, counter)? {
+                        Some(index) => self.write_local(fp, var, Value::Int(index))?,
+                        None => pc = exit as usize,
+                    }
+                }
+                Opcode::ForRangeLoop(body, counter, var) => {
+                    let header = body as usize - 1;
+                    #[cfg(feature = "jit")]
+                    if profiling
+                        && let Some(exit_ip) =
+                            self.try_jit_range_loop(&code, header, fp, counter, pc as u32)
+                    {
+                        pc = exit_ip;
+                        continue;
+                    }
+
+                    if let Some(index) = self.range_step(fp, counter)? {
+                        self.write_local(fp, var, Value::Int(index))?;
+                        back_edge!(body as usize, header);
+                    }
+                }
+                Opcode::Move(dst, src) => {
+                    let value = self.read_local(fp, src)?;
+                    self.write_local(fp, dst, value)?;
+                }
+                Opcode::ReturnLocal(index) => {
+                    let value = self.read_local(fp, index)?;
+                    if let Some(signal) = self.return_from_frame(value)? {
+                        return Ok(signal);
+                    }
+                    reload_frame!();
+                }
+                Opcode::CallGlobal(index, argc) => {
+                    let index = index as usize;
+                    let callee = match self.globals.get(index) {
+                        Some(&value) if !module_globals => value,
+                        _ => self.load_global(index)?,
+                    };
+                    if profiling {
+                        let call_site = crate::jit::CodeLocation::new(code.id(), ip);
+                        self.profile_call(call_site, callee, argc as usize);
+                    }
+                    self.call_value(callee, argc as usize)?;
+                    reload_frame!();
+                }
+
+                // ---------------------------------------------------------
+                // Output and runtime helpers
+                // ---------------------------------------------------------
+                Opcode::Print => {
+                    let value = self.pop()?;
+                    print!("{}", self.heap.stringify(value)?);
+                }
+                Opcode::Println => {
+                    let value = self.pop()?;
+                    println!("{}", self.heap.stringify(value)?);
+                }
+                Opcode::Str => {
+                    let value = self.pop()?;
+                    let string = match value {
+                        Value::String(_) => value,
+                        other => {
+                            let text = self.heap.stringify(other)?;
+                            self.heap.push(HeapValue::String(&text))
+                        }
+                    };
+                    self.push(string);
+                }
+                Opcode::Import => {
+                    let name = self.pop()?;
+                    let module = self.import(name)?;
+                    self.push(module);
+                }
+            }
+
+            if trace {
+                self.log_stack();
+            }
+        }
+    }
+
+    /// Record a loop iteration for hot-spot detection.
+    fn profile_loop(
+        &mut self,
+        code: &InstructionSet,
+        header_ip: usize,
+        back_edge_ip: usize,
+        exit_ip: usize,
+    ) {
+        let location = crate::jit::CodeLocation::new(code.id(), header_ip);
+        if self
+            .hotspot_detector
+            .record_loop_iteration(location, back_edge_ip, exit_ip)
+        {
+            debug!("Hot loop detected at {location}");
+        }
+    }
+
+    /// Advance the range loop whose counter is local `counter` (its end bound
+    /// is the next local). Returns the index for this iteration, or `None`
+    /// when the loop is done.
+    #[inline(always)]
+    fn range_step(&mut self, fp: usize, counter: u32) -> WalrusResult<Option<i64>> {
+        let slot = fp + counter as usize;
+        match (self.stack.get(slot), self.stack.get(slot + 1)) {
+            (Some(&Value::Int(current)), Some(&Value::Int(end))) => {
+                if current < end {
+                    // `current < end <= i64::MAX`, so this cannot overflow.
+                    self.stack[slot] = Value::Int(current + 1);
+                    Ok(Some(current))
                 } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-
-        // Execute the JIT compiled function
-        let result = unsafe { compiled.call_int_range_accum(current, end, initial_acc) };
-
-        // Store the result back to the accumulator local
-        if let Some(acc_local) = compiled.accumulator_local {
-            let acc_idx = fp + acc_local as usize;
-            while self.locals.len() <= acc_idx {
-                self.locals.push(Value::Void);
-            }
-            self.locals[acc_idx] = Value::Int(result);
-        }
-
-        // Set the loop counter to the end value (loop is complete)
-        self.locals[loop_var_idx] = Value::Int(end);
-
-        // Ensure locals vector has space for any locals the loop body would have created
-        let min_locals_needed = fp + local_idx as usize + 3;
-        while self.locals.len() < min_locals_needed {
-            self.locals.push(Value::Void);
-        }
-
-        Some(jump_target as usize)
-    }
-
-    /// Try to compile a hot range loop.
-    #[cfg(feature = "jit")]
-    fn try_compile_hot_range_loop(&mut self, loop_header_ip: usize, exit_ip: usize) {
-        if !self.jit_enabled {
-            return;
-        }
-
-        // Check if already compiled or not hot
-        let should_compile = self
-            .jit_compiler
-            .as_ref()
-            .map(|jit| {
-                !jit.is_compiled(loop_header_ip)
-                    && self.hotspot_detector.is_loop_hot(loop_header_ip)
-            })
-            .unwrap_or(false);
-
-        if !should_compile {
-            return;
-        }
-
-        let instructions = self.current_frame().instructions.clone();
-
-        if let Some(ref mut jit_compiler) = self.jit_compiler {
-            match jit_compiler.compile_int_range_sum_loop(&instructions, loop_header_ip, exit_ip) {
-                Ok(_) => {
-                    self.hotspot_detector.mark_compiled(loop_header_ip);
-                    debug!("JIT: Compiled loop at IP {}", loop_header_ip);
-                }
-                Err(e) => {
-                    debug!(
-                        "JIT: Failed to compile loop at IP {}: {}",
-                        loop_header_ip, e
-                    );
+                    Ok(None)
                 }
             }
+            (current, end) => Err(self.range_bounds_error(current.copied(), end.copied())),
         }
     }
+
+    #[cold]
+    fn range_bounds_error(&self, current: Option<Value>, end: Option<Value>) -> Box<WalrusError> {
+        let found = format!(
+            "{} and {}",
+            current.as_ref().map_or("nothing", Value::get_type),
+            end.as_ref().map_or("nothing", Value::get_type)
+        );
+        Box::new(WalrusError::TypeMismatch {
+            expected: "int and int (range bounds)".to_string(),
+            found,
+            context: self.error_context(),
+        })
+    }
+
+    /// Record the operand types of an addition.
+    fn profile_operands(&mut self, code: &InstructionSet, ip: usize, a: Value, b: Value) {
+        let location = crate::jit::CodeLocation::new(code.id(), ip);
+        self.type_profile
+            .observe(location, WalrusType::from_value(&a));
+        self.type_profile
+            .observe(location, WalrusType::from_value(&b));
+    }
+
+    /// Record a call, and the argument types seen at its call site.
+    fn profile_call(&mut self, call_site: crate::jit::CodeLocation, callee: Value, argc: usize) {
+        let Value::Function(key) = callee else {
+            return;
+        };
+        let Ok(crate::function::WalrusFunction::Vm(function)) = self.heap.get_function(key) else {
+            return;
+        };
+        if self
+            .hotspot_detector
+            .record_function_call(function.code.id(), &function.name)
+        {
+            debug!("Hot function detected: {}", function.name);
+        }
+        let args_start = self.stack.len().saturating_sub(argc);
+        for arg in &self.stack[args_start..] {
+            self.type_profile
+                .observe(call_site, WalrusType::from_value(arg));
+        }
+    }
+}
+
+/// Taking the address in the dispatch loop's own error path would keep it in
+/// memory on every instruction, so the error is built out of line.
+#[cold]
+#[inline(never)]
+fn ip_out_of_bounds(ip: usize) -> Box<WalrusError> {
+    Box::new(WalrusError::UnknownError {
+        message: format!("Instruction pointer {ip} is out of bounds"),
+    })
 }

@@ -10,9 +10,9 @@ use crate::value::Value;
 use super::NET_TABLE;
 pub fn ensure_valid_port(port: i64, op: &str) -> WalrusResult<u16> {
     if !(0..=65535).contains(&port) {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("net.{op}: invalid port {port} (expected 0..65535)"),
-        });
+        }));
     }
 
     Ok(port as u16)
@@ -28,29 +28,27 @@ pub fn tcp_bind(host: &str, port: i64, _span: Span) -> WalrusResult<Value> {
             let handle = NET_TABLE.with(|table| table.borrow_mut().insert_listener(listener));
             Ok(Value::Int(handle))
         }
-        Err(err) => Err(WalrusError::GenericError {
+        Err(err) => Err(Box::new(WalrusError::GenericError {
             message: format!("net.tcp_bind: failed to bind '{addr}': {err}"),
-        }),
+        })),
     }
 }
 
 /// Return the bound local port for a listener handle.
 pub fn tcp_local_port(listener_handle: i64, _span: Span) -> WalrusResult<i64> {
     NET_TABLE.with(|table| {
-        let listener =
-            table
-                .borrow()
-                .listener(listener_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!(
-                        "net.tcp_local_port: invalid listener handle {listener_handle}"
-                    ),
-                })?;
+        let listener = table.borrow().listener(listener_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!("net.tcp_local_port: invalid listener handle {listener_handle}"),
+            })
+        })?;
 
         let port = listener
             .local_addr()
-            .map_err(|err| WalrusError::GenericError {
-                message: format!("net.tcp_local_port: failed to read local addr: {err}"),
+            .map_err(|err| {
+                Box::new(WalrusError::GenericError {
+                    message: format!("net.tcp_local_port: failed to read local addr: {err}"),
+                })
             })?
             .port() as i64;
 
@@ -60,46 +58,50 @@ pub fn tcp_local_port(listener_handle: i64, _span: Span) -> WalrusResult<i64> {
 
 pub fn tcp_peer_addr(stream_handle: i64, _span: Span) -> WalrusResult<String> {
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!("net.tcp_peer_addr: invalid stream handle {stream_handle}"),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_peer_addr: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!("net.tcp_peer_addr: invalid stream handle {stream_handle}"),
+            })
+        })?;
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_peer_addr: stream lock poisoned".to_string(),
+            })
         })?;
         stream
             .stream
             .peer_addr()
             .map(|addr| addr.to_string())
-            .map_err(|err| WalrusError::GenericError {
-                message: format!("net.tcp_peer_addr: failed to read peer addr: {err}"),
+            .map_err(|err| {
+                Box::new(WalrusError::GenericError {
+                    message: format!("net.tcp_peer_addr: failed to read peer addr: {err}"),
+                })
             })
     })
 }
 
 pub fn tcp_stream_local_addr(stream_handle: i64, _span: Span) -> WalrusResult<String> {
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!(
-                        "net.tcp_stream_local_addr: invalid stream handle {stream_handle}"
-                    ),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_stream_local_addr: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!(
+                    "net.tcp_stream_local_addr: invalid stream handle {stream_handle}"
+                ),
+            })
+        })?;
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_stream_local_addr: stream lock poisoned".to_string(),
+            })
         })?;
         stream
             .stream
             .local_addr()
             .map(|addr| addr.to_string())
-            .map_err(|err| WalrusError::GenericError {
-                message: format!("net.tcp_stream_local_addr: failed to read local addr: {err}"),
+            .map_err(|err| {
+                Box::new(WalrusError::GenericError {
+                    message: format!("net.tcp_stream_local_addr: failed to read local addr: {err}"),
+                })
             })
     })
 }
@@ -110,23 +112,23 @@ pub fn tcp_set_read_timeout(
     _span: Span,
 ) -> WalrusResult<()> {
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!(
-                        "net.tcp_set_read_timeout: invalid stream handle {stream_handle}"
-                    ),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_set_read_timeout: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!("net.tcp_set_read_timeout: invalid stream handle {stream_handle}"),
+            })
+        })?;
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_set_read_timeout: stream lock poisoned".to_string(),
+            })
         })?;
         stream
             .stream
             .set_read_timeout(timeout_ms.map(Duration::from_millis))
-            .map_err(|err| WalrusError::GenericError {
-                message: format!("net.tcp_set_read_timeout: failed: {err}"),
+            .map_err(|err| {
+                Box::new(WalrusError::GenericError {
+                    message: format!("net.tcp_set_read_timeout: failed: {err}"),
+                })
             })
     })
 }
@@ -137,45 +139,46 @@ pub fn tcp_set_write_timeout(
     _span: Span,
 ) -> WalrusResult<()> {
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!(
-                        "net.tcp_set_write_timeout: invalid stream handle {stream_handle}"
-                    ),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_set_write_timeout: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!(
+                    "net.tcp_set_write_timeout: invalid stream handle {stream_handle}"
+                ),
+            })
+        })?;
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_set_write_timeout: stream lock poisoned".to_string(),
+            })
         })?;
         stream
             .stream
             .set_write_timeout(timeout_ms.map(Duration::from_millis))
-            .map_err(|err| WalrusError::GenericError {
-                message: format!("net.tcp_set_write_timeout: failed: {err}"),
+            .map_err(|err| {
+                Box::new(WalrusError::GenericError {
+                    message: format!("net.tcp_set_write_timeout: failed: {err}"),
+                })
             })
     })
 }
 
 pub fn tcp_set_nodelay(stream_handle: i64, enabled: bool, _span: Span) -> WalrusResult<()> {
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!("net.tcp_set_nodelay: invalid stream handle {stream_handle}"),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_set_nodelay: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!("net.tcp_set_nodelay: invalid stream handle {stream_handle}"),
+            })
         })?;
-        stream
-            .stream
-            .set_nodelay(enabled)
-            .map_err(|err| WalrusError::GenericError {
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_set_nodelay: stream lock poisoned".to_string(),
+            })
+        })?;
+        stream.stream.set_nodelay(enabled).map_err(|err| {
+            Box::new(WalrusError::GenericError {
                 message: format!("net.tcp_set_nodelay: failed: {err}"),
             })
+        })
     })
 }
 
@@ -185,31 +188,30 @@ pub fn tcp_shutdown(stream_handle: i64, how: &str, _span: Span) -> WalrusResult<
         "write" => Shutdown::Write,
         "both" => Shutdown::Both,
         _ => {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "net.tcp_shutdown: invalid mode '{how}', expected 'read', 'write', or 'both'"
                 ),
-            });
+            }));
         }
     };
 
     NET_TABLE.with(|table| {
-        let stream =
-            table
-                .borrow()
-                .stream(stream_handle)
-                .ok_or_else(|| WalrusError::GenericError {
-                    message: format!("net.tcp_shutdown: invalid stream handle {stream_handle}"),
-                })?;
-        let stream = stream.lock().map_err(|_| WalrusError::GenericError {
-            message: "net.tcp_shutdown: stream lock poisoned".to_string(),
+        let stream = table.borrow().stream(stream_handle).ok_or_else(|| {
+            Box::new(WalrusError::GenericError {
+                message: format!("net.tcp_shutdown: invalid stream handle {stream_handle}"),
+            })
         })?;
-        stream
-            .stream
-            .shutdown(shutdown)
-            .map_err(|err| WalrusError::GenericError {
+        let stream = stream.lock().map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: "net.tcp_shutdown: stream lock poisoned".to_string(),
+            })
+        })?;
+        stream.stream.shutdown(shutdown).map_err(|err| {
+            Box::new(WalrusError::GenericError {
                 message: format!("net.tcp_shutdown: failed: {err}"),
             })
+        })
     })
 }
 
@@ -223,9 +225,9 @@ pub fn tcp_close(stream_handle: i64, _span: Span) -> WalrusResult<()> {
             }
             Ok(())
         } else {
-            Err(WalrusError::GenericError {
+            Err(Box::new(WalrusError::GenericError {
                 message: format!("net.tcp_close: invalid stream handle {stream_handle}"),
-            })
+            }))
         }
     })
 }
@@ -237,11 +239,11 @@ pub fn tcp_close_listener(listener_handle: i64, _span: Span) -> WalrusResult<()>
         if table.remove_listener(listener_handle).is_some() {
             Ok(())
         } else {
-            Err(WalrusError::GenericError {
+            Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "net.tcp_close_listener: invalid listener handle {listener_handle}"
                 ),
-            })
+            }))
         }
     })
 }

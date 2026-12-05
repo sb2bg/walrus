@@ -5,10 +5,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 
-use crate::function::NativeFunction;
 mod http;
 mod io;
 mod math;
@@ -84,10 +83,7 @@ impl Write for SharedTcpStream {
 }
 
 fn new_rng() -> StdRng {
-    let mut seeder = rand::thread_rng();
-    let mut seed = [0u8; 32];
-    seeder.fill(&mut seed);
-    StdRng::from_seed(seed)
+    StdRng::from_os_rng()
 }
 
 impl FileTable {
@@ -157,8 +153,4 @@ impl NetState {
     fn remove_stream(&mut self, handle: i64) -> Option<Arc<Mutex<SharedTcpStream>>> {
         self.streams.remove(&handle)
     }
-}
-
-pub fn get_module_functions(module: &str) -> Option<Vec<NativeFunction>> {
-    crate::native_registry::module_functions(module)
 }
