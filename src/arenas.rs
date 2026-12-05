@@ -562,6 +562,13 @@ impl ValueHolder {
         self.gc.should_collect()
     }
 
+    /// The collection policy, whose counters native code reads to tell
+    /// whether a collection is due (see `gc::policy_offset`).
+    #[cfg(feature = "jit")]
+    pub fn gc_policy(&self) -> *const crate::gc::GcPolicy {
+        &self.gc
+    }
+
     pub fn set_allocation_threshold(&mut self, threshold: usize) -> usize {
         self.gc.set_allocation_threshold(threshold)
     }

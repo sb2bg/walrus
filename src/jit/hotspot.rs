@@ -66,7 +66,6 @@ impl fmt::Display for HotSpotKind {
 struct HotSpot {
     kind: HotSpotKind,
     execution_count: u32,
-    compiled: bool,
 }
 
 impl HotSpot {
@@ -74,7 +73,6 @@ impl HotSpot {
         Self {
             kind,
             execution_count: 0,
-            compiled: false,
         }
     }
 
@@ -145,19 +143,12 @@ impl HotSpotDetector {
         self.loops.get(&header).is_some_and(HotSpot::is_hot)
     }
 
-    pub fn mark_compiled(&mut self, header: CodeLocation) {
-        if let Some(hot_spot) = self.loops.get_mut(&header) {
-            hot_spot.compiled = true;
-        }
-    }
-
     pub fn stats(&self) -> HotSpotStats {
         let all = || self.loops.values().chain(self.functions.values());
         HotSpotStats {
             total_tracked: self.loops.len() + self.functions.len(),
             hot_loops: self.loops.values().filter(|spot| spot.is_hot()).count(),
             hot_functions: self.functions.values().filter(|spot| spot.is_hot()).count(),
-            compiled_regions: self.loops.values().filter(|spot| spot.compiled).count(),
             hottest_spot: all()
                 .max_by_key(|spot| spot.execution_count)
                 .map(|spot| (spot.kind.clone(), spot.execution_count)),
@@ -171,7 +162,6 @@ pub struct HotSpotStats {
     pub total_tracked: usize,
     pub hot_loops: usize,
     pub hot_functions: usize,
-    pub compiled_regions: usize,
     pub hottest_spot: Option<(HotSpotKind, u32)>,
 }
 
@@ -181,7 +171,6 @@ impl fmt::Display for HotSpotStats {
         writeln!(f, "  Total tracked regions: {}", self.total_tracked)?;
         writeln!(f, "  Hot loops: {}", self.hot_loops)?;
         writeln!(f, "  Hot functions: {}", self.hot_functions)?;
-        writeln!(f, "  JIT compiled regions: {}", self.compiled_regions)?;
         if let Some((kind, count)) = &self.hottest_spot {
             writeln!(f, "  Hottest spot: {kind} ({count}x)")?;
         }

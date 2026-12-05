@@ -38,7 +38,7 @@ pub struct JitOpts {
     pub show_stats: bool,
     /// Disable profiling entirely.
     pub disable_profiling: bool,
-    /// Compile hot loops to native code (requires the `jit` feature).
+    /// Compile hot code to native code (requires the `jit` feature).
     pub enable_jit: bool,
     /// Run under the interactive debugger.
     pub enable_debugger: bool,
@@ -46,8 +46,7 @@ pub struct JitOpts {
 
 impl JitOpts {
     fn profiling_enabled(&self) -> bool {
-        let jit_requested = cfg!(feature = "jit") && self.enable_jit;
-        !self.disable_profiling && (jit_requested || self.show_stats)
+        !self.disable_profiling && self.show_stats
     }
 
     fn configure(&self, vm: &mut VM) {

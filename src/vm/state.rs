@@ -53,9 +53,22 @@ impl<'a> VM<'a> {
             type_profile: TypeProfile::new(),
             profiling_enabled: false,
             #[cfg(feature = "jit")]
-            jit_compiler: crate::jit::JitCompiler::new().ok(),
-            #[cfg(feature = "jit")]
             jit_enabled: false,
+            #[cfg(feature = "jit")]
+            jit_threshold: jit_support::jit_threshold(),
+            #[cfg(feature = "jit")]
+            jit_pending: vec![
+                crate::jit::native::PendingFrame {
+                    function: std::ptr::null(),
+                    return_ip: 0,
+                    frame_pointer: 0,
+                    stack_pointer: 0,
+                };
+                jit_support::NATIVE_FRAME_LIMIT
+            ]
+            .into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_error: None,
         }
     }
 
@@ -74,7 +87,7 @@ impl<'a> VM<'a> {
         self.profiling_enabled = enabled;
     }
 
-    /// Enable or disable JIT compilation of hot loops.
+    /// Enable or disable compiling hot code to native code.
     #[cfg(feature = "jit")]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.jit_enabled = enabled;
@@ -82,7 +95,7 @@ impl<'a> VM<'a> {
 
     #[cfg(feature = "jit")]
     pub fn jit_stats(&self) -> Option<crate::jit::JitStats> {
-        self.jit_compiler.as_ref().map(|jit| jit.stats())
+        Some(jit_support::jit_stats())
     }
 
     pub fn hotspot_stats(&self) -> crate::jit::hotspot::HotSpotStats {

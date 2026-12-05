@@ -31,7 +31,7 @@ source ──► parser (LALRPOP) ──► AST ──► bytecode compiler ─�
 | `src/gc.rs`               | Collection policy (when to collect) and size estimates          |
 | `src/value.rs`            | `Value`, the VM's value representation                          |
 | `src/native_registry/`    | Native functions (the standard library) and their dispatch      |
-| `src/jit/`                | Hot-spot profiling and the Cranelift loop compiler              |
+| `src/jit/`                | Profiling, and the Cranelift JIT compiler for hot functions     |
 | `src/lsp_support.rs`      | Analysis used by the `walrus-lsp` language server               |
 
 ## Values and the heap
@@ -208,20 +208,54 @@ objects; their ends are opaque `Sender` / `Receiver` values.
 
 ## Profiling and the JIT
 
-With profiling enabled (`--jit` or `--jit-stats`), the VM counts loop
-iterations at backward jumps and calls per function, and records operand types
-at additions and call sites. Every count is keyed by `CodeLocation`, a code
-unit's `CodeId` plus an instruction offset. Offsets alone would be ambiguous,
-since every function's code starts at 0.
+With `--jit-stats`, the VM counts loop iterations at backward jumps and calls
+per function, and records operand types at additions and call sites. Every
+count is keyed by `CodeLocation`, a code unit's `CodeId` plus an instruction
+offset. Offsets alone would be ambiguous, since every function's code starts
+at 0.
 
-With the `jit` feature and `--jit`, an integer `for` range loop that becomes
-hot (1,000 iterations) is analysed. If its body only accumulates into an
-integer local (`acc = acc + i`, `acc += 1`) and/or prints the loop variable,
-Cranelift compiles it to native code. The compiled loop reads and writes the
-same locals as the interpreter. Integer additions are overflow-checked: if the
-next iteration would overflow, native code stops before it and the
-interpreter runs that iteration, raising the usual error. Loops that cannot be
-compiled are remembered and not analysed again.
+With the `jit` feature and `--jit`, whole functions are compiled to native
+code with Cranelift (`src/jit/`, driven by `vm/jit_support.rs`):
+
+- **When.** A code unit counts its entries and loop iterations; at 1,000
+  (`WALRUS_JIT_THRESHOLD` overrides it) it is analysed and queued for the
+  compiler thread (`jit/worker.rs`). The interpreter keeps running it
+  meanwhile and installs the code once it is ready. A threshold of 0
+  compiles everything at first sight and waits for it, for testing. The
+  types of a function's locals on entry are profiled for the last 100
+  entries before compiling.
+- **Analysis** (`jit/analysis.rs`). A forward type inference gives every
+  local and operand slot a type at every instruction (int, float, bool,
+  void or any), starting from the profiled entry types. It also finds the
+  resume points, where native code can be entered from the interpreter:
+  the start and every loop header.
+- **Code** (`jit/codegen.rs`). Every local and operand is a pair of
+  Cranelift variables (tag and payload), so values live in registers.
+  Integer and float arithmetic, comparisons and branches whose types are
+  known run inline; integer overflow and division by zero are checked.
+  Everything else calls a runtime helper (`Helper` in `jit/native.rs`).
+  Native code checks the types it assumed where it is entered. After 64
+  failed checks the code is recompiled without the profiled types.
+- **Exits.** Anything native code does not handle (`await`, `throw`,
+  imports, exception handlers, a helper that fails) writes the frame back
+  to the VM stack and hands the instruction to the interpreter, which runs
+  it (and raises the error, if there is one). The interpreter re-enters
+  native code at the next loop header.
+- **Calls.** Each call site has a cache of the compiled function it last
+  called: plain functions, and struct methods keyed by the receiver's
+  definition (an inline cache). A hit calls the callee's native code
+  directly, with no `CallFrame`: the caller records the frame in a pending
+  list in the `JitContext` (`PendingFrame`), and the runtime turns pending
+  frames into `CallFrame`s only when something needs them (a call through
+  the runtime, a collection, an error, an exit). A function calling itself
+  in tail position loops instead. List and string methods are called
+  without frames at all.
+- **Collection.** Native code polls the collector's counters inline at
+  function entry and loop back edges, and writes its state back to the
+  stack before collecting, so the roots are exact as in the interpreter.
+
+Code memory is never freed. Code that cannot be compiled (too large, or
+an analysis failure) stays interpreted.
 
 ## Testing
 
@@ -234,4 +268,5 @@ Optional `.stdin`, `.env` and `.exitcode` files configure a run, and
 `WALRUS_TEST_TMP` names a private scratch directory for files. Each fixture
 is a separate test, so `cargo test --test language_suite -- pass/async` runs a
 subset. With `--features jit`, pass fixtures also run under `--jit` and must
-produce the same output.
+produce the same output; set `WALRUS_JIT_THRESHOLD=0` to compile every
+function they run.

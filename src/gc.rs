@@ -93,6 +93,19 @@ pub struct GcPolicy {
     total_collections: usize,
 }
 
+/// Offsets of the counters [`GcPolicy::should_collect`] compares, for native
+/// code that checks them inline.
+#[cfg(feature = "jit")]
+pub mod policy_offset {
+    use super::GcPolicy;
+    use std::mem::offset_of;
+
+    pub const ALLOCATIONS: i32 = offset_of!(GcPolicy, allocations) as i32;
+    pub const NEXT_ALLOCATIONS: i32 = offset_of!(GcPolicy, next_allocations) as i32;
+    pub const BYTES: i32 = offset_of!(GcPolicy, bytes) as i32;
+    pub const NEXT_BYTES: i32 = offset_of!(GcPolicy, next_bytes) as i32;
+}
+
 impl Default for GcPolicy {
     fn default() -> Self {
         Self {

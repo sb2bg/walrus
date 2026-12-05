@@ -1,0 +1,16 @@
+// `return f()` inside a try body is not a tail call: the handler must stay
+// in place to catch what the callee throws.
+fn boom : n {
+    return [1][n];
+}
+
+fn guarded : n {
+    try {
+        return boom(n);
+    } catch e {
+        return -1;
+    }
+}
+
+println(guarded(0));
+println(guarded(5));

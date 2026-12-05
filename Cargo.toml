@@ -55,7 +55,9 @@ url = "2.5"
 # Cranelift JIT compilation (optional, enabled with --features jit)
 cranelift-codegen = { version = "0.112", optional = true }
 cranelift-frontend = { version = "0.112", optional = true }
-cranelift-jit = { version = "0.112", optional = true }
+# `selinux-fix` maps code memory with mmap rather than taking it from the
+# global allocator, which must not hand out (or purge) executable pages.
+cranelift-jit = { version = "0.112", optional = true, features = ["selinux-fix"] }
 cranelift-module = { version = "0.112", optional = true }
 cranelift-native = { version = "0.112", optional = true }
 target-lexicon = { version = "0.12", optional = true }

@@ -45,6 +45,10 @@ pub struct BytecodeEmitter<'a, 'h> {
     captured_slots: FxHashSet<u32>,
     /// Record a line table and variable names for the debugger.
     debug_info: bool,
+    /// How many `try` bodies enclose the code being emitted. A call there
+    /// cannot be a tail call: it would discard the frame whose handler
+    /// must catch what the callee throws.
+    try_depth: usize,
 }
 
 struct LoopContext {
@@ -68,6 +72,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             capture_lookup: FxHashMap::default(),
             captured_slots: FxHashSet::default(),
             debug_info: false,
+            try_depth: 0,
         }
     }
 
@@ -117,6 +122,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             capture_lookup: FxHashMap::default(),
             captured_slots: FxHashSet::default(),
             debug_info: false,
+            try_depth: 0,
         }
     }
 
@@ -844,7 +850,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             }
             NodeKind::Return(node) => {
                 // Check if this is a tail call (returning a function call directly)
-                if let NodeKind::FunctionCall(func, args) = node.kind().clone() {
+                if let NodeKind::FunctionCall(func, args) = node.kind().clone()
+                    && self.try_depth == 0
+                {
                     // This is a tail call - emit TailCall instead of Call + Return
                     self.emit_function_call(*func, args, *node.span(), true)?;
                     return Ok(());
@@ -1031,7 +1039,10 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     .push(Instruction::new(Opcode::PushExceptionHandler(0), span));
 
                 // Emit try body.
-                self.emit(*try_block)?;
+                self.try_depth += 1;
+                let body = self.emit(*try_block);
+                self.try_depth -= 1;
+                body?;
 
                 // Normal path: remove handler and skip catch block.
                 self.instructions

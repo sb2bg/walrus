@@ -127,30 +127,35 @@ impl AsyncTask {
 // pair of scalars, the tag and the payload, and moves it in two registers.
 // With mixed payload types it would be an opaque 16-byte aggregate, copied
 // with vector moves that stall on recently written stack slots.
+//
+// The layout is fixed (`repr(u64)`: a word-sized tag, then the payload
+// word, with the tags numbered explicitly) because JIT-compiled code reads
+// and writes values in place.
 #[derive(Debug, Copy, Clone)]
+#[repr(u64)]
 pub enum Value {
-    Int(i64),
-    Float(F64),
-    Bool(Bool),
+    Int(i64) = 0,
+    Float(F64) = 1,
+    Bool(Bool) = 2,
     /// An interned `start..end` range (see `ValueHolder::alloc_range`).
-    Range(RangeKey),
-    String(StringKey),
-    List(ListKey),
+    Range(RangeKey) = 3,
+    String(StringKey) = 4,
+    List(ListKey) = 5,
     /// Internal mutable cell used to keep a captured local alive after its frame exits.
-    Cell(ListKey),
-    Tuple(TupleKey),
-    Dict(DictKey),
-    Module(DictKey),
-    Function(FuncKey),
-    Iter(IterKey),
-    Task(TaskKey),
-    StructDef(StructDefKey),
-    StructInst(StructInstKey),
+    Cell(ListKey) = 6,
+    Tuple(TupleKey) = 7,
+    Dict(DictKey) = 8,
+    Module(DictKey) = 9,
+    Function(FuncKey) = 10,
+    Iter(IterKey) = 11,
+    Task(TaskKey) = 12,
+    StructDef(StructDefKey) = 13,
+    StructInst(StructInstKey) = 14,
     /// Sending half of an `asyncx.channel()`.
-    Sender(ChannelKey),
+    Sender(ChannelKey) = 15,
     /// Receiving half of an `asyncx.channel()`.
-    Receiver(ChannelKey),
-    Void,
+    Receiver(ChannelKey) = 16,
+    Void = 17,
 }
 
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
@@ -216,6 +221,35 @@ impl From<bool> for Bool {
 }
 
 impl Value {
+    // Tags of the variants JIT-compiled code creates or tests.
+    pub const TAG_INT: u64 = 0;
+    pub const TAG_FLOAT: u64 = 1;
+    pub const TAG_BOOL: u64 = 2;
+    pub const TAG_FUNCTION: u64 = 10;
+    pub const TAG_STRUCT_DEF: u64 = 13;
+    pub const TAG_STRUCT_INST: u64 = 14;
+    pub const TAG_VOID: u64 = 17;
+
+    /// The tag word of the value.
+    #[inline]
+    pub fn tag(&self) -> u64 {
+        // SAFETY: `Value` is `repr(u64)`, so every value starts with its
+        // tag as an initialized `u64`.
+        unsafe { *(self as *const Value).cast::<u64>() }
+    }
+
+    /// The payload word of the value: an integer, the bits of a float, a
+    /// boolean as 0 or 1, or a heap key. `Void` has none, and gives 0.
+    #[inline]
+    pub fn payload_bits(&self) -> u64 {
+        match self {
+            Value::Void => 0,
+            // SAFETY: every other variant stores its payload as an
+            // initialized word right after the tag (see `tag`).
+            _ => unsafe { *(self as *const Value).cast::<u64>().add(1) },
+        }
+    }
+
     #[inline]
     pub fn bool(value: bool) -> Value {
         Value::Bool(value.into())
@@ -408,5 +442,35 @@ impl Display for Value {
             Value::Void => write!(f, "void"),
             other => write!(f, "{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_match_the_layout_jit_code_assumes() {
+        assert_eq!(Value::Int(-1).tag(), Value::TAG_INT);
+        assert_eq!(Value::float(1.5).tag(), Value::TAG_FLOAT);
+        assert_eq!(Value::bool(true).tag(), Value::TAG_BOOL);
+        assert_eq!(Value::Void.tag(), Value::TAG_VOID);
+        assert_eq!(
+            Value::StructDef(StructDefKey::default()).tag(),
+            Value::TAG_STRUCT_DEF
+        );
+        assert_eq!(
+            Value::StructInst(StructInstKey::default()).tag(),
+            Value::TAG_STRUCT_INST
+        );
+        let words: [u64; 2] = unsafe { std::mem::transmute(Value::Int(-7)) };
+        assert_eq!(words, [Value::TAG_INT, -7i64 as u64]);
+        let words: [u64; 2] = unsafe { std::mem::transmute(Value::bool(true)) };
+        assert_eq!(words, [Value::TAG_BOOL, 1]);
+        let words: [u64; 2] = unsafe { std::mem::transmute(Value::float(2.0)) };
+        assert_eq!(words, [Value::TAG_FLOAT, 2.0f64.to_bits()]);
+        assert_eq!(Value::Int(-7).payload_bits(), -7i64 as u64);
+        assert_eq!(Value::bool(true).payload_bits(), 1);
+        assert_eq!(Value::Void.payload_bits(), 0);
     }
 }

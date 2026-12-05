@@ -42,7 +42,7 @@ pub(super) fn int_rem(a: i64, b: i64) -> i64 {
 }
 
 /// Resolve a possibly negative index against `len`.
-fn normalize_index(index: i64, len: usize) -> Option<usize> {
+pub(super) fn normalize_index(index: i64, len: usize) -> Option<usize> {
     let resolved = if index < 0 {
         index.checked_add(i64::try_from(len).ok()?)?
     } else {
@@ -67,8 +67,14 @@ impl<'a> VM<'a> {
     /// Build a dict from the top `count` key/value pairs.
     pub(super) fn build_dict(&mut self, count: usize) -> WalrusResult<Value> {
         let start = self.stack_start_of(count * 2)?;
-        let mut dict = FxHashMap::with_capacity_and_hasher(count, Default::default());
-        for pair in self.stack[start..].chunks_exact(2) {
+        let pairs = self.stack.split_off(start);
+        self.dict_from_pairs(&pairs)
+    }
+
+    /// A dict of the key/value pairs laid out one after the other in `items`.
+    pub(super) fn dict_from_pairs(&mut self, items: &[Value]) -> WalrusResult<Value> {
+        let mut dict = FxHashMap::with_capacity_and_hasher(items.len() / 2, Default::default());
+        for pair in items.chunks_exact(2) {
             let (key, value) = (pair[0], pair[1]);
             if !key.is_hashable_key() {
                 return Err(self.unhashable(key));
@@ -76,7 +82,6 @@ impl<'a> VM<'a> {
             // Later entries win, as in an assignment sequence.
             dict.insert(key, value);
         }
-        self.stack.truncate(start);
         Ok(self.heap.push(HeapValue::Dict(dict)))
     }
 
@@ -85,6 +90,11 @@ impl<'a> VM<'a> {
     pub(super) fn build_range(&mut self) -> WalrusResult<Value> {
         // The compiler emits the end bound first.
         let (end, start) = self.pop2()?;
+        self.range_from_bounds(start, end)
+    }
+
+    /// The range `start..end`, either bound possibly missing (void).
+    pub(super) fn range_from_bounds(&mut self, start: Value, end: Value) -> WalrusResult<Value> {
         let range = match (start, end) {
             (Value::Void, Value::Void) => RangeValue::new(0, -1),
             (Value::Void, Value::Int(end)) => RangeValue::new(0, end),

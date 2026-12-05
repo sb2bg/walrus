@@ -118,6 +118,10 @@ pub struct InstructionSet {
 
     /// Debug information for the debugger (variable names, line table)
     pub debug_info: Option<DebugInfo>,
+
+    /// How hot the code is, and its native code once compiled.
+    #[cfg(feature = "jit")]
+    pub(crate) jit: crate::jit::native::CodeJit,
 }
 
 impl Default for InstructionSet {
@@ -132,6 +136,8 @@ impl Default for InstructionSet {
             globals: SymbolTable::default(),
             frame_size: 0,
             debug_info: None,
+            #[cfg(feature = "jit")]
+            jit: Default::default(),
         }
     }
 }

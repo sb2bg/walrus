@@ -195,9 +195,16 @@ pub struct VM<'a> {
     type_profile: TypeProfile,
     profiling_enabled: bool,
     #[cfg(feature = "jit")]
-    jit_compiler: Option<crate::jit::JitCompiler>,
-    #[cfg(feature = "jit")]
     jit_enabled: bool,
+    /// Runs before a code unit is compiled (see `jit_support`).
+    #[cfg(feature = "jit")]
+    jit_threshold: u32,
+    /// Storage for the frames native code enters without a `CallFrame`.
+    #[cfg(feature = "jit")]
+    jit_pending: Box<[crate::jit::native::PendingFrame]>,
+    /// An error a native call raised, on its way to the dispatch loop.
+    #[cfg(feature = "jit")]
+    jit_error: Option<Box<WalrusError>>,
 }
 
 impl<'a> VM<'a> {
@@ -284,6 +291,9 @@ impl<'a> VM<'a> {
         let trace = INSTRUMENTED && log_enabled!(log::Level::Debug);
         let profiling = INSTRUMENTED && self.profiling_enabled;
         let debugging = INSTRUMENTED && self.debug_mode;
+        // Native code runs unless the debugger steps through the bytecode.
+        #[cfg(feature = "jit")]
+        let native = self.jit_enabled && !self.debug_mode;
 
         let mut code = Rc::clone(self.frame().code());
         let mut fp = self.frame().frame_pointer;
@@ -334,6 +344,36 @@ impl<'a> VM<'a> {
             }};
         }
 
+        // Run native code for the current frame from `pc`, if it has some
+        // that starts there (see `jit_support`).
+        macro_rules! enter_native {
+            () => {
+                #[cfg(feature = "jit")]
+                if native
+                    && code
+                        .jit
+                        .wants_native(self.jit_threshold, jit_support::ENTRY_PROFILE)
+                {
+                    self.ip = pc;
+                    match self.run_native()? {
+                        jit_support::Native::NotEntered => {}
+                        jit_support::Native::Reload => reload_frame!(),
+                        jit_support::Native::Finished(signal) => return Ok(signal),
+                    }
+                }
+            };
+        }
+
+        // After a call: run the callee natively if it got a frame (and so
+        // starts at 0), not a caller a built-in call returned to.
+        macro_rules! enter_callee {
+            () => {
+                if pc == 0 {
+                    enter_native!();
+                }
+            };
+        }
+
         // Jump back to `$target` in the loop headed by `$header`. A backward
         // jump closes a loop iteration: count it, and collect garbage if due.
         macro_rules! back_edge {
@@ -345,6 +385,7 @@ impl<'a> VM<'a> {
                 }
                 self.safepoint();
                 pc = target;
+                enter_native!();
             }};
         }
 
@@ -504,24 +545,15 @@ impl<'a> VM<'a> {
                     self.define_local(fp, index + 1, end)?;
                     self.define_local(fp, index + 2, Value::Void)?;
                 }
-                Opcode::ForRangeNext(exit, index) => {
-                    #[cfg(feature = "jit")]
-                    if profiling
-                        && let Some(exit_ip) = self.try_jit_range_loop(&code, ip, fp, index, exit)
-                    {
-                        pc = exit_ip;
-                        continue;
-                    }
-
-                    match self.range_step(fp, index)? {
-                        Some(index) => self.push(Value::Int(index)),
-                        None => pc = exit as usize,
-                    }
-                }
+                Opcode::ForRangeNext(exit, index) => match self.range_step(fp, index)? {
+                    Some(index) => self.push(Value::Int(index)),
+                    None => pc = exit as usize,
+                },
                 Opcode::GetIter => {
                     let value = self.pop()?;
                     if self.get_iter(value)? {
                         reload_frame!();
+                        enter_native!();
                     }
                 }
                 Opcode::IterNext(exit) => {
@@ -552,6 +584,7 @@ impl<'a> VM<'a> {
                     }
                     self.call_value(callee, argc as usize)?;
                     reload_frame!();
+                    enter_callee!();
                 }
                 Opcode::TailCall(argc) => {
                     let callee = self.pop()?;
@@ -559,16 +592,20 @@ impl<'a> VM<'a> {
                         return Ok(signal);
                     }
                     reload_frame!();
+                    enter_callee!();
                 }
                 Opcode::CallMethod(name, argc) => {
                     self.call_method(code.get_constant(name), argc as usize)?;
                     reload_frame!();
+                    enter_callee!();
                 }
                 Opcode::Return => {
                     let value = self.pop()?;
                     if let Some(signal) = self.return_from_frame(value)? {
                         return Ok(signal);
                     }
+                    // Native code is not entered where a call returns: the
+                    // caller continues natively from its next loop header.
                     reload_frame!();
                 }
                 Opcode::GetMethod => {
@@ -750,31 +787,12 @@ impl<'a> VM<'a> {
                         pc = target as usize;
                     }
                 }
-                Opcode::ForRangeStep(exit, counter, var) => {
-                    #[cfg(feature = "jit")]
-                    if profiling
-                        && let Some(exit_ip) = self.try_jit_range_loop(&code, ip, fp, counter, exit)
-                    {
-                        pc = exit_ip;
-                        continue;
-                    }
-
-                    match self.range_step(fp, counter)? {
-                        Some(index) => self.write_local(fp, var, Value::Int(index))?,
-                        None => pc = exit as usize,
-                    }
-                }
+                Opcode::ForRangeStep(exit, counter, var) => match self.range_step(fp, counter)? {
+                    Some(index) => self.write_local(fp, var, Value::Int(index))?,
+                    None => pc = exit as usize,
+                },
                 Opcode::ForRangeLoop(body, counter, var) => {
                     let header = body as usize - 1;
-                    #[cfg(feature = "jit")]
-                    if profiling
-                        && let Some(exit_ip) =
-                            self.try_jit_range_loop(&code, header, fp, counter, pc as u32)
-                    {
-                        pc = exit_ip;
-                        continue;
-                    }
-
                     if let Some(index) = self.range_step(fp, counter)? {
                         self.write_local(fp, var, Value::Int(index))?;
                         back_edge!(body as usize, header);
@@ -789,6 +807,8 @@ impl<'a> VM<'a> {
                     if let Some(signal) = self.return_from_frame(value)? {
                         return Ok(signal);
                     }
+                    // Native code is not entered where a call returns: the
+                    // caller continues natively from its next loop header.
                     reload_frame!();
                 }
                 Opcode::CallGlobal(index, argc) => {
@@ -803,6 +823,7 @@ impl<'a> VM<'a> {
                     }
                     self.call_value(callee, argc as usize)?;
                     reload_frame!();
+                    enter_callee!();
                 }
 
                 // ---------------------------------------------------------

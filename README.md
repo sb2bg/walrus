@@ -11,8 +11,8 @@ A fast, expressive programming language with a clean syntax and powerful feature
 
 Walrus is a dynamically typed language with a small, clean syntax. Programs
 compile to bytecode and run on a stack-based virtual machine with a precise
-garbage collector, cooperative async tasks, and an optional Cranelift JIT for
-hot integer loops.
+garbage collector, cooperative async tasks, and an optional Cranelift JIT that
+compiles hot functions to native code.
 
 ```walrus
 fn fib : n {
@@ -62,15 +62,15 @@ From a checkout, use `cargo run --release -- <args>` in place of `walrus`.
 
 ### JIT (optional)
 
-Build with the `jit` feature and pass `--jit` to compile hot integer `for`
-loops to native code; `--jit-stats` reports what was profiled and compiled:
+Build with the `jit` feature and pass `--jit` to compile hot functions to
+native code on a background thread; `--jit-stats` reports what was compiled:
 
 ```bash
 cargo build --release --features jit
 ./target/release/walrus --jit --jit-stats program.walrus
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md#profiling-and-the-jit) for which loops qualify.
+See [ARCHITECTURE.md](ARCHITECTURE.md#profiling-and-the-jit) for how it works.
 
 ### Editor support
 
