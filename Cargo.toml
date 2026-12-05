@@ -19,9 +19,11 @@ harness = false
 debug = true
 
 [features]
+default = ["jit"]
 # Profile heap usage with dhat instead of using mimalloc
 dhat-heap = ["dep:dhat"]
-# JIT compilation support
+# Compile hot code to native code with Cranelift (on by default; build with
+# --no-default-features for an interpreter-only binary)
 jit = ["cranelift-codegen", "cranelift-frontend", "cranelift-jit", "cranelift-module", "cranelift-native", "target-lexicon"]
 jit-profiling = []  # Enable profiling output for JIT analysis
 
@@ -35,7 +37,6 @@ git-version = "0.3.5"
 lalrpop-util = { version = "0.22", features = ["lexer", "unicode"] }
 snailquote = "0.3.1"
 float-ord = "0.3.2"
-slotmap = "1.0.6"
 hashbrown = { version = "0.16", default-features = false }
 once_cell = "1.17.0"
 mimalloc = { version = "0.1.34", default-features = false }
@@ -52,7 +53,7 @@ hyper = { version = "1.6", default-features = false, features = ["http1", "serve
 httparse = "1.10"
 url = "2.5"
 
-# Cranelift JIT compilation (optional, enabled with --features jit)
+# Cranelift JIT compilation (the default `jit` feature)
 cranelift-codegen = { version = "0.112", optional = true }
 cranelift-frontend = { version = "0.112", optional = true }
 # `selinux-fix` maps code memory with mmap rather than taking it from the

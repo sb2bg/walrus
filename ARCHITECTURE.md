@@ -214,8 +214,8 @@ count is keyed by `CodeLocation`, a code unit's `CodeId` plus an instruction
 offset. Offsets alone would be ambiguous, since every function's code starts
 at 0.
 
-With the `jit` feature and `--jit`, whole functions are compiled to native
-code with Cranelift (`src/jit/`, driven by `vm/jit_support.rs`):
+Unless `--no-jit` is given (or the binary was built without the default `jit`
+feature), whole functions are compiled to native code with Cranelift (`src/jit/`, driven by `vm/jit_support.rs`):
 
 - **When.** A code unit counts its entries and loop iterations; at 1,000
   (`WALRUS_JIT_THRESHOLD` overrides it) it is analysed and queued for the
@@ -236,6 +236,29 @@ code with Cranelift (`src/jit/`, driven by `vm/jit_support.rs`):
   Everything else calls a runtime helper (`Helper` in `jit/native.rs`).
   Native code checks the types it assumed where it is entered. After 64
   failed checks the code is recompiled without the profiled types.
+  Operands whose type is not known statically take an inline integer path,
+  then a float path, before any helper.
+- **Objects.** List and tuple elements, list `len()` and `push()` (when the
+  list has room), and struct instance fields are read and written in place.
+  The heap arenas (`src/arena.rs`) have a fixed layout that native code
+  reads: an entry is a version, a mark bit and the value, so a key's index
+  and version find and validate an object with two loads. The layouts of
+  `Vec` and of struct fields (`structs::layout`) are probed at startup.
+- **Bounds.** The analysis remembers compare-and-branch facts such as
+  `i < n` on integer locals until either side is stored to. A `+ 1` or
+  `- 1` on a local known to be below (or above) another value cannot
+  overflow, so it is generated without the overflow check. Native code
+  entered at a resume point checks the facts it relies on there.
+- **Inlining** (`jit/inline.rs`). Small leaf functions (up to 48
+  instructions, no calls, loops, closures or globals) called through a
+  global, or as the method of the one struct among the globals that
+  defines it, are generated in place in the caller. A guard checks that
+  the global holds the same function, or that the receiver has the same
+  struct definition, and makes the call as usual otherwise. Inlined code
+  does no helper calls: anything it cannot do in place writes the caller's
+  frame as it was at the call, writes a frame for the callee with a pending
+  frame record, and exits, so the interpreter carries on inside the callee
+  as if the call had been made.
 - **Exits.** Anything native code does not handle (`await`, `throw`,
   imports, exception handlers, a helper that fails) writes the frame back
   to the VM stack and hands the instruction to the interpreter, which runs
@@ -255,7 +278,11 @@ code with Cranelift (`src/jit/`, driven by `vm/jit_support.rs`):
   stack before collecting, so the roots are exact as in the interpreter.
 
 Code memory is never freed. Code that cannot be compiled (too large, or
-an analysis failure) stays interpreted.
+an analysis failure) stays interpreted. A panic in the compiler fails that
+one code unit, which stays interpreted, and the compiler thread carries on.
+`--jit-stats` reports how many code units were compiled and how many call
+sites were inlined; `WALRUS_JIT_DUMP=1` prints each unit's machine code to
+stderr.
 
 ## Testing
 
@@ -267,6 +294,6 @@ an analysis failure) stays interpreted.
 Optional `.stdin`, `.env` and `.exitcode` files configure a run, and
 `WALRUS_TEST_TMP` names a private scratch directory for files. Each fixture
 is a separate test, so `cargo test --test language_suite -- pass/async` runs a
-subset. With `--features jit`, pass fixtures also run under `--jit` and must
-produce the same output; set `WALRUS_JIT_THRESHOLD=0` to compile every
+subset. With the `jit` feature (the default), each pass fixture runs twice,
+with the JIT and with `--no-jit`, and both must produce the same output; set `WALRUS_JIT_THRESHOLD=0` to compile every
 function they run.

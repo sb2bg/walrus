@@ -14,9 +14,10 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use slotmap::{Key, KeyData, SlotMap};
 
 use crate::WalrusResult;
+pub(crate) use crate::arena::Arena;
+use crate::arena::heap_keys;
 use crate::error::WalrusError;
 use crate::function::{VmModuleBinding, WalrusFunction};
 use crate::gc::{
@@ -29,71 +30,6 @@ use crate::range::RangeValue;
 use crate::string_table::{Interned, StringTable};
 use crate::structs::{StructDefinition, StructInstance};
 use crate::value::{AsyncTask, F64, Value};
-
-/// Declares heap key types. A key is a slotmap key stored as one `u64`, so
-/// that every [`Value`] payload is a single machine word (see `Value`).
-/// Keys compare, order and hash exactly like the slotmap keys they encode.
-///
-/// The encoding is never zero (slotmap versions start at one), which gives
-/// `Option<Key>` a niche: it is one word too.
-macro_rules! heap_keys {
-    ($($name:ident),* $(,)?) => {$(
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        #[repr(transparent)]
-        pub struct $name(std::num::NonZeroU64);
-
-        impl From<KeyData> for $name {
-            #[inline]
-            fn from(data: KeyData) -> Self {
-                // The version occupies the high half and is non-zero.
-                Self(
-                    std::num::NonZeroU64::new(data.as_ffi())
-                        .expect("slotmap key versions are non-zero"),
-                )
-            }
-        }
-
-        // SAFETY: `data` returns the `KeyData` the key was created from;
-        // `KeyData::from_ffi` inverts `KeyData::as_ffi`.
-        unsafe impl Key for $name {
-            #[inline]
-            fn data(&self) -> KeyData {
-                KeyData::from_ffi(self.0.get())
-            }
-        }
-
-        /// The null key, like the default of a `slotmap::new_key_type!` key.
-        impl Default for $name {
-            fn default() -> Self {
-                KeyData::default().into()
-            }
-        }
-
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.data().cmp(&other.data())
-            }
-        }
-
-        impl std::hash::Hash for $name {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                self.data().hash(state);
-            }
-        }
-
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}({:?})", stringify!($name), self.data())
-            }
-        }
-    )*};
-}
 
 heap_keys!(
     ListKey,
@@ -112,88 +48,6 @@ heap_keys!(
 /// Maximum nesting depth followed when printing or comparing values. Deeper
 /// structures produce an error instead of exhausting the native stack.
 const MAX_VALUE_DEPTH: usize = 1_000;
-
-/// A heap object together with its mark bit.
-#[derive(Debug, Clone)]
-struct Slot<T> {
-    value: T,
-    marked: bool,
-}
-
-/// Storage for one kind of heap object.
-#[derive(Debug, Clone)]
-pub(crate) struct Arena<K: Key, T> {
-    slots: SlotMap<K, Slot<T>>,
-}
-
-impl<K: Key, T> Default for Arena<K, T> {
-    fn default() -> Self {
-        Self {
-            slots: SlotMap::with_key(),
-        }
-    }
-}
-
-impl<K: Key, T> Arena<K, T> {
-    #[inline]
-    pub(crate) fn insert(&mut self, value: T) -> K {
-        self.slots.insert(Slot {
-            value,
-            marked: false,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, key: K) -> Option<&T> {
-        self.slots.get(key).map(|slot| &slot.value)
-    }
-
-    #[inline]
-    fn get_mut(&mut self, key: K) -> Option<&mut T> {
-        self.slots.get_mut(key).map(|slot| &mut slot.value)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Set the mark bit, returning the object if it was not already marked.
-    #[inline]
-    pub(crate) fn mark(&mut self, key: K) -> Option<&T> {
-        let slot = self.slots.get_mut(key)?;
-        if slot.marked {
-            return None;
-        }
-        slot.marked = true;
-        Some(&slot.value)
-    }
-
-    /// Free every unmarked object and clear the marks of the survivors.
-    /// Returns the number of objects freed and their estimated size.
-    fn sweep(&mut self, mut size: impl FnMut(&T) -> usize) -> (usize, usize) {
-        self.sweep_with_keys(|_, value| size(value))
-    }
-
-    /// [`Self::sweep`], also passing the key of each freed object.
-    pub(crate) fn sweep_with_keys(
-        &mut self,
-        mut size: impl FnMut(K, &T) -> usize,
-    ) -> (usize, usize) {
-        let mut freed = 0;
-        let mut freed_bytes = 0;
-        self.slots.retain(|key, slot| {
-            if slot.marked {
-                slot.marked = false;
-                true
-            } else {
-                freed += 1;
-                freed_bytes += size(key, &slot.value);
-                false
-            }
-        });
-        (freed, freed_bytes)
-    }
-}
 
 /// A user-facing channel created by `asyncx.channel()`.
 #[derive(Debug, Clone, Default)]
@@ -560,6 +414,17 @@ impl ValueHolder {
     #[inline]
     pub fn should_collect(&self) -> bool {
         self.gc.should_collect()
+    }
+
+    /// The entries of the list, tuple and struct instance arenas, which
+    /// native code reads (see `arena::layout`).
+    #[cfg(feature = "jit")]
+    pub fn native_arenas(&self) -> (*const (), *const (), *const ()) {
+        (
+            self.lists.entries().cast(),
+            self.tuples.entries().cast(),
+            self.struct_instances.entries().cast(),
+        )
     }
 
     /// The collection policy, whose counters native code reads to tell

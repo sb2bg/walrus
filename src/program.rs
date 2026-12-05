@@ -32,16 +32,28 @@ pub enum Opts {
 }
 
 /// Runtime options for profiling, the JIT and the debugger.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct JitOpts {
     /// Print profiling statistics after execution.
     pub show_stats: bool,
     /// Disable profiling entirely.
     pub disable_profiling: bool,
-    /// Compile hot code to native code (requires the `jit` feature).
+    /// Compile hot code to native code (the default; without the `jit`
+    /// feature it has no effect).
     pub enable_jit: bool,
     /// Run under the interactive debugger.
     pub enable_debugger: bool,
+}
+
+impl Default for JitOpts {
+    fn default() -> Self {
+        Self {
+            show_stats: false,
+            disable_profiling: false,
+            enable_jit: true,
+            enable_debugger: false,
+        }
+    }
 }
 
 impl JitOpts {

@@ -13,6 +13,8 @@ pub mod analysis;
 pub mod codegen;
 pub mod hotspot;
 #[cfg(feature = "jit")]
+pub mod inline;
+#[cfg(feature = "jit")]
 pub mod native;
 pub mod types;
 #[cfg(feature = "jit")]

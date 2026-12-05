@@ -18,6 +18,25 @@ use crate::value::Value;
 use crate::vm::instruction_set::InstructionSet;
 use crate::vm::opcode::{BinaryOp, Opcode};
 
+/// The parts of a code unit the analysis reads: an `InstructionSet`, or the
+/// copy of one the compiler thread has.
+#[derive(Debug, Clone, Copy)]
+pub struct CodeView<'a> {
+    pub ops: &'a [Opcode],
+    pub constants: &'a [Value],
+    pub frame_size: usize,
+}
+
+impl<'a> From<&'a InstructionSet> for CodeView<'a> {
+    fn from(code: &'a InstructionSet) -> Self {
+        Self {
+            ops: code.opcodes(),
+            constants: code.constants.as_slice(),
+            frame_size: code.frame_size(),
+        }
+    }
+}
+
 /// What is known about the type of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ty {
@@ -88,9 +107,83 @@ pub fn binary_result(op: BinaryOp, a: Ty, b: Ty) -> Ty {
 pub struct State {
     pub locals: Vec<Ty>,
     pub stack: Vec<Ty>,
+    /// Integer locals known to be strictly below or above another integer
+    /// on every path here (see [`Bound`]).
+    pub bounds: Vec<Bound>,
+}
+
+/// An integer local strictly below (or above) another integer, a local or a
+/// constant, which a comparison on the way established: adding one to it
+/// (or subtracting one) cannot overflow. Writing either local ends it.
+///
+/// Native code entered at a loop header checks the bounds that hold there
+/// (see `codegen`): they were established before it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub slot: u32,
+    /// `slot < than`, or else `slot > than`.
+    pub below: bool,
+    pub than: Than,
+}
+
+/// What a [`Bound`] compares against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Than {
+    Local(u32),
+    Constant(i64),
 }
 
 impl State {
+    /// Whether `slot` is known to be below (or above) some integer.
+    pub fn bounded(&self, slot: u32, below: bool) -> bool {
+        self.bounds
+            .iter()
+            .any(|bound| bound.slot == slot && bound.below == below)
+    }
+
+    fn forget(&mut self, slot: u32) {
+        self.bounds
+            .retain(|bound| bound.slot != slot && bound.than != Than::Local(slot));
+    }
+
+    /// Learn what `a op b` (or its negation, if not `holds`) says about
+    /// integers `a` and `b`.
+    fn learn(&mut self, op: BinaryOp, a: u32, b: Than, holds: bool) {
+        use BinaryOp::{Greater, GreaterEqual, Less, LessEqual};
+        let relation = match (op, holds) {
+            (Less, true) | (GreaterEqual, false) => Less,
+            (LessEqual, true) | (Greater, false) => LessEqual,
+            (Greater, true) | (LessEqual, false) => Greater,
+            (GreaterEqual, true) | (Less, false) => GreaterEqual,
+            _ => return,
+        };
+        let mut learned = |slot, below, than| {
+            let bound = Bound { slot, below, than };
+            if !self.bounds.contains(&bound) {
+                self.bounds.push(bound);
+            }
+        };
+        match (relation, b) {
+            (Less, _) => learned(a, true, b),
+            (Greater, _) => learned(a, false, b),
+            (LessEqual, Than::Constant(k)) if k < i64::MAX => {
+                learned(a, true, Than::Constant(k + 1));
+            }
+            (GreaterEqual, Than::Constant(k)) if k > i64::MIN => {
+                learned(a, false, Than::Constant(k - 1));
+            }
+            _ => {}
+        }
+        // `a < b` bounds `b` from below as well.
+        if let Than::Local(b) = b {
+            match relation {
+                Less => learned(b, false, Than::Local(a)),
+                Greater => learned(b, true, Than::Local(a)),
+                _ => {}
+            }
+        }
+    }
+
     /// Widen to cover `other` as well. Returns whether anything changed, or
     /// `None` if the operand stacks differ in depth.
     fn merge(&mut self, other: &State) -> Option<bool> {
@@ -108,6 +201,9 @@ impl State {
             changed |= joined != *mine;
             *mine = joined;
         }
+        let known = self.bounds.len();
+        self.bounds.retain(|bound| other.bounds.contains(bound));
+        changed |= self.bounds.len() != known;
         Some(changed)
     }
 }
@@ -199,13 +295,9 @@ impl Analysis {
 
 /// Analyze `code`, whose locals have the types `entry` when it starts and
 /// whose captured slots are marked in `cells`.
-pub fn analyze(
-    code: &InstructionSet,
-    entry: Vec<Ty>,
-    cells: Vec<bool>,
-) -> Result<Analysis, String> {
-    let ops = code.opcodes();
-    let frame_size = code.frame_size();
+pub fn analyze(code: CodeView, entry: Vec<Ty>, cells: Vec<bool>) -> Result<Analysis, String> {
+    let ops = code.ops;
+    let frame_size = code.frame_size;
     if entry.len() != frame_size || cells.len() != frame_size {
         return Err("entry state does not match the frame".into());
     }
@@ -220,6 +312,7 @@ pub fn analyze(
     let mut start = State {
         locals: entry,
         stack: Vec::new(),
+        bounds: Vec::new(),
     };
     for (ty, &cell) in start.locals.iter_mut().zip(&cells) {
         if cell {
@@ -277,6 +370,7 @@ pub fn analyze(
                 let caught = State {
                     locals: state.locals.clone(),
                     stack,
+                    bounds: Vec::new(),
                 };
                 flow(&mut states, &mut worklist, &mut queued, catch, caught)?;
             }
@@ -295,7 +389,7 @@ pub fn analyze(
             }
         }
 
-        for (target, out) in transfer(code, &cells, ip, op, state)? {
+        for (target, out) in transfer(&code, &cells, ip, op, state)? {
             flow(&mut states, &mut worklist, &mut queued, target, out)?;
         }
     }
@@ -331,9 +425,33 @@ pub fn analyze(
     })
 }
 
+/// The two ways out of a compare-and-branch at `ip` on `local[a] op than`,
+/// with what each tells about the integers compared (if they are).
+fn branches(
+    op: Opcode,
+    a: u32,
+    than: Option<Than>,
+    ip: usize,
+    target: u32,
+    state: State,
+) -> Vec<(usize, State)> {
+    let (compare, jumps_if) = match op {
+        Opcode::JumpUnlessLL(compare, ..) | Opcode::JumpUnlessLK(compare, ..) => (compare, false),
+        Opcode::JumpIfLL(compare, ..) | Opcode::JumpIfLK(compare, ..) => (compare, true),
+        _ => unreachable!("not a compare-and-branch"),
+    };
+    let mut taken = state.clone();
+    let mut fallthrough = state;
+    if let Some(than) = than {
+        taken.learn(compare, a, than, jumps_if);
+        fallthrough.learn(compare, a, than, !jumps_if);
+    }
+    vec![(ip + 1, fallthrough), (target as usize, taken)]
+}
+
 /// The states after `op`, paired with where they lead.
 fn transfer(
-    code: &InstructionSet,
+    code: &CodeView,
     cells: &[bool],
     ip: usize,
     op: Opcode,
@@ -370,8 +488,9 @@ fn transfer(
     let local = |state: &State, slot: u32| -> Result<Ty, String> { Ok(state.locals[check(slot)?]) };
     // Writes to captured locals go to their cells: the slot stays `Any`.
     let store = |state: &mut State, slot: u32, ty: Ty| -> Result<(), String> {
-        let slot = check(slot)?;
-        state.locals[slot] = if cells[slot] { Ty::Any } else { ty };
+        let index = check(slot)?;
+        state.locals[index] = if cells[index] { Ty::Any } else { ty };
+        state.forget(slot);
         Ok(())
     };
     let constant = |index: u32| -> Result<Ty, String> {
@@ -416,8 +535,9 @@ fn transfer(
             pop!();
         }
         Opcode::IncrementLocal(slot) | Opcode::DecrementLocal(slot) => {
-            // Anything but an integer is an error.
-            store(&mut state, slot, Ty::Int)?;
+            // `local + 1` (or `- 1`).
+            let ty = binary_result(BinaryOp::Add, local(&state, slot)?, Ty::Int);
+            store(&mut state, slot, ty)?;
         }
         Opcode::List(n) | Opcode::Tuple(n) => {
             pop_n!(n as usize);
@@ -448,13 +568,16 @@ fn transfer(
             return Ok(vec![(next, state.clone()), (target as usize, state)]);
         }
         Opcode::JumpUnlessLL(_, a, b, target) | Opcode::JumpIfLL(_, a, b, target) => {
-            check(a)?;
-            check(b)?;
-            return Ok(vec![(next, state.clone()), (target as usize, state)]);
+            let ints = local(&state, a)? == Ty::Int && local(&state, b)? == Ty::Int;
+            let than = ints.then_some(Than::Local(b));
+            return Ok(branches(op, a, than, ip, target, state));
         }
-        Opcode::JumpUnlessLK(_, a, _, target) | Opcode::JumpIfLK(_, a, _, target) => {
-            check(a)?;
-            return Ok(vec![(next, state.clone()), (target as usize, state)]);
+        Opcode::JumpUnlessLK(_, a, k, target) | Opcode::JumpIfLK(_, a, k, target) => {
+            let than = match (local(&state, a)?, code.constants.get(k as usize)) {
+                (Ty::Int, Some(&Value::Int(k))) => Some(Than::Constant(k)),
+                _ => None,
+            };
+            return Ok(branches(op, a, than, ip, target, state));
         }
         Opcode::ForRangeInit(slot) => {
             let end = pop!();

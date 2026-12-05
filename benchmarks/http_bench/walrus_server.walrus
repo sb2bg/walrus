@@ -121,7 +121,7 @@ struct App {
 
         while true {
             let stream = await net.tcp_accept(listener);
-            asyncx.spawn(self.handle_connection, [self, stream]);
+            asyncx.spawn(self.handle_connection, [stream]);
         }
     }
 }

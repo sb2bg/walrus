@@ -60,15 +60,19 @@ walrus --help                # all options
 
 From a checkout, use `cargo run --release -- <args>` in place of `walrus`.
 
-### JIT (optional)
+### JIT
 
-Build with the `jit` feature and pass `--jit` to compile hot functions to
-native code on a background thread; `--jit-stats` reports what was compiled:
+Hot functions are compiled to native code on a background thread while the
+interpreter keeps running them. `--no-jit` runs everything in the interpreter,
+and `--jit-stats` reports what was compiled:
 
 ```bash
-cargo build --release --features jit
-./target/release/walrus --jit --jit-stats program.walrus
+walrus --jit-stats program.walrus
+walrus --no-jit program.walrus
 ```
+
+For a binary without the JIT (and without its Cranelift dependencies), build
+with `cargo build --release --no-default-features`.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md#profiling-and-the-jit) for how it works.
 
@@ -340,8 +344,8 @@ See [docs/stdlib.md](docs/stdlib.md) for the full reference and
 ## Development
 
 ```bash
-cargo test                                         # unit tests and the fixture suite
-cargo test --features jit                          # also run fixtures under --jit
+cargo test                                         # unit tests; fixtures with and without the JIT
+cargo test --no-default-features                   # the interpreter-only build
 cargo test --test language_suite -- pass/async     # only fixtures matching a filter
 cargo clippy --all-targets -- -D warnings
 ```

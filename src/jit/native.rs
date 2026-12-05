@@ -37,6 +37,11 @@ pub struct JitContext {
     pub globals_len: u64,
     /// The heap's collection policy: whether a collection is due.
     pub gc: *const crate::gc::GcPolicy,
+    /// The entries of the heap's list, tuple and struct instance arenas,
+    /// which native code reads objects from (see `arena::layout`).
+    pub lists: *const (),
+    pub tuples: *const (),
+    pub instances: *const (),
     /// Frames entered by direct native calls, innermost last. They have no
     /// `CallFrame` until something needs one (see `VM::materialize`): the
     /// first `materialized` of them do.
@@ -164,6 +169,9 @@ pub mod offset {
     pub const STACK_CAPACITY: i32 = offset_of!(JitContext, stack_capacity) as i32;
     pub const GLOBALS: i32 = offset_of!(JitContext, globals) as i32;
     pub const GC: i32 = offset_of!(JitContext, gc) as i32;
+    pub const LISTS: i32 = offset_of!(JitContext, lists) as i32;
+    pub const TUPLES: i32 = offset_of!(JitContext, tuples) as i32;
+    pub const INSTANCES: i32 = offset_of!(JitContext, instances) as i32;
     pub const GLOBALS_LEN: i32 = offset_of!(JitContext, globals_len) as i32;
     pub const PENDING: i32 = offset_of!(JitContext, pending) as i32;
     pub const PENDING_LEN: i32 = offset_of!(JitContext, pending_len) as i32;
@@ -360,6 +368,9 @@ pub struct CompiledCode {
     pub needs_frame: bool,
     /// One cache per call site, which the code addresses directly.
     pub call_caches: Box<[CallCache]>,
+    /// The functions inlined into the code: when inlined code falls back to
+    /// the interpreter, it makes a frame for one.
+    pub inlined: Box<[Rc<VmFunction>]>,
     guard_failures: Cell<u32>,
 }
 
@@ -388,6 +399,7 @@ impl CompiledCode {
             generic,
             needs_frame,
             call_caches,
+            inlined: Box::default(),
             guard_failures: Cell::new(0),
         }
     }
@@ -524,6 +536,8 @@ pub struct JitStats {
     pub compiled: usize,
     pub recompiled: usize,
     pub failed: usize,
+    /// Call sites with the callee's code inlined.
+    pub inlined: usize,
 }
 
 impl std::fmt::Display for JitStats {
@@ -531,6 +545,7 @@ impl std::fmt::Display for JitStats {
         writeln!(f, "=== JIT Statistics ===")?;
         writeln!(f, "Functions compiled: {}", self.compiled)?;
         writeln!(f, "Recompiled without type guesses: {}", self.recompiled)?;
+        writeln!(f, "Call sites inlined: {}", self.inlined)?;
         write!(f, "Failed to compile: {}", self.failed)
     }
 }

@@ -51,10 +51,15 @@ struct Args {
     no_jit_profile: bool,
 
     #[clap(
-        long = "jit",
-        help = "Enable JIT compilation of hot code (requires 'jit' feature)"
+        long = "no-jit",
+        help = "Run everything in the interpreter instead of compiling hot code to native code"
     )]
-    enable_jit: bool,
+    no_jit: bool,
+
+    /// Compiling hot code is the default; the flag stays accepted for older
+    /// scripts and tools.
+    #[clap(long = "jit", hide = true, conflicts_with = "no_jit")]
+    jit: bool,
 
     #[clap(
         long = "sync-lock",
@@ -115,14 +120,14 @@ fn try_main() -> WalrusResult<()> {
         Opts::Compile
     };
 
-    if args.enable_jit && !cfg!(feature = "jit") {
+    if args.jit && !cfg!(feature = "jit") {
         eprintln!("warning: --jit has no effect: walrus was built without the `jit` feature");
     }
 
     let jit_opts = JitOpts {
         show_stats: args.jit_stats,
         disable_profiling: args.no_jit_profile,
-        enable_jit: args.enable_jit,
+        enable_jit: !args.no_jit,
         enable_debugger: args.debugger,
     };
 

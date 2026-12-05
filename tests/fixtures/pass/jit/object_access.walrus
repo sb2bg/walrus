@@ -1,0 +1,92 @@
+// Native code reads and writes list and tuple elements and struct fields in
+// place; everything here runs hot enough to be compiled.
+
+struct Point {
+    fn new : x, y { let p = Point(); p.x = x; p.y = y; return p; }
+    fn norm1 : self { return self.x + self.y; }
+}
+
+struct Other {
+    fn new : y { let o = Other(); o.y = y; return o; }
+}
+
+fn reads : xs, t, n {
+    let s = 0;
+    for i in 0..n {
+        s = s + xs[i % 4] + xs[-1] + t[i % 3] + t[-3];
+    }
+    return s;
+}
+
+fn writes : n {
+    let xs = [0, 0, 0];
+    for i in 0..n {
+        xs[i % 3] = xs[i % 3] + i;
+        xs[-1] = i;
+    }
+    return xs;
+}
+
+fn grow : n {
+    let xs = [];
+    let s = 0;
+    for i in 0..n {
+        xs.push([i]);
+        s = s + xs[i][0] + xs[-1][0];
+    }
+    return s;
+}
+
+fn fields : n {
+    let s = 0;
+    let p = Point.new(1, 2);
+    let o = Other.new(10);
+    for i in 0..n {
+        let q = p;
+        if i % 2 == 0 { q = o; }
+        s = s + q.y;
+        p.x = p.x + 1;
+        if i == 100 { p.z = 5; }
+        if i > 100 { s = s + p.z; }
+    }
+    return s + p.x + p.norm1();
+}
+
+fn errors : n {
+    let messages = [];
+    let xs = [1, 2, 3];
+    let p = Point.new(1, 2);
+    for i in 0..n {
+        let k = i % 5;
+        try {
+            if k == 0 { xs[3]; }
+            if k == 1 { xs[-4]; }
+            if k == 2 { xs[1.5]; }
+            if k == 3 { p.missing; }
+            if k == 4 { xs[5] = 1; }
+        } catch err {
+            if i < 5 { messages.push(err); }
+        }
+    }
+    return messages;
+}
+
+fn others : n {
+    let d = {"a": 1};
+    let s = "hey";
+    let total = 0;
+    let p = Point.new(3, 4);
+    for i in 0..n {
+        total = total + d["a"] + s[1].len();
+        let f = p.norm1;
+        total = total + f();
+    }
+    return total;
+}
+
+println(reads([1, 2, 3, 4], (5, 6, 7), 3000));
+println(writes(3000));
+println(grow(3000));
+println(fields(3000));
+for m in errors(3000) { println(m); }
+println(others(3000));

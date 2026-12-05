@@ -4,6 +4,7 @@
 
 use lalrpop_util::lalrpop_mod;
 
+mod arena;
 mod arenas;
 mod ast;
 pub mod error;

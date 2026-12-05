@@ -1,0 +1,10 @@
+52500
+[1498500, 1499500, 2999]
+8997000
+38499
+Index 3 out of bounds for object with len 3
+Index -4 out of bounds for object with len 3
+Invalid operation '[]' on operands 'list' and 'float'
+Type 'Point' has no member 'missing'
+Index 5 out of bounds for object with len 3
+27000

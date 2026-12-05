@@ -370,11 +370,16 @@ impl<'a> VM<'a> {
                     .ok_or_else(|| self.integer_overflow(if delta < 0 { "-" } else { "+" }))?;
                 self.write_local(fp, index, Value::Int(result))
             }
-            other => Err(Box::new(WalrusError::TypeMismatch {
-                expected: "int".to_string(),
-                found: other.get_type().to_string(),
-                context: self.error_context(),
-            })),
+            // `x + 1` on anything else (a float, say) means what it says.
+            other => {
+                let (op, step) = if delta < 0 {
+                    (BinaryOp::Subtract, -delta)
+                } else {
+                    (BinaryOp::Add, delta)
+                };
+                let result = self.binary_op(op, other, Value::Int(step))?;
+                self.write_local(fp, index, result)
+            }
         }
     }
 

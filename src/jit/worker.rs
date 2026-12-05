@@ -7,6 +7,8 @@
 //! installs it (see `vm::jit_support`). The compiler owns the executable
 //! memory, which lives as long as the process.
 
+use std::any::Any;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::analysis::Analysis;
 use super::codegen::{CodeImage, Compiled, Compiler};
+use super::inline::Inlinee;
 use super::native::{Helper, HelperFn};
 
 /// A code unit to compile.
@@ -26,6 +29,8 @@ pub struct Job {
     pub arity: usize,
     /// The address of the code's call caches, which its native code embeds.
     pub caches: usize,
+    /// Functions to inline at its call sites.
+    pub inline: Vec<Inlinee>,
     pub reply: Sender<Finished>,
 }
 
@@ -55,16 +60,28 @@ pub fn submit(job: Job) {
             .name("walrus-jit".into())
             .spawn(move || {
                 let mut compiler = Compiler::new();
-                for job in jobs {
+                for mut job in jobs {
                     let started = Instant::now();
                     let result = match &mut compiler {
-                        Ok(compiler) => compiler.compile(
-                            &job.code,
-                            &job.analysis,
-                            job.helpers,
-                            job.arity,
-                            job.caches,
-                        ),
+                        Ok(current) => {
+                            // A bug in the compiler must not stop the program,
+                            // which waits for the reply: report the job failed
+                            // and start over with a fresh compiler.
+                            let attempt = panic::catch_unwind(AssertUnwindSafe(|| {
+                                current.compile(
+                                    &job.code,
+                                    &job.analysis,
+                                    job.helpers,
+                                    job.arity,
+                                    job.caches,
+                                    std::mem::take(&mut job.inline),
+                                )
+                            }));
+                            attempt.unwrap_or_else(|cause| {
+                                compiler = Compiler::new();
+                                Err(format!("the compiler failed: {}", panic_message(&*cause)))
+                            })
+                        }
                         Err(err) => Err(err.clone()),
                     };
                     // The sender may have finished meanwhile; then nobody
@@ -91,4 +108,13 @@ pub fn submit(job: Job) {
         });
         FINISHED.fetch_add(1, Ordering::Release);
     }
+}
+
+/// The message a panic carried.
+fn panic_message(cause: &(dyn Any + Send)) -> &str {
+    cause
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| cause.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic")
 }

@@ -13,16 +13,17 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::*;
+use crate::function::VmFunction;
 use crate::function::{CaptureSource, WalrusFunction};
 use crate::jit::analysis::{self, Ty};
-use crate::jit::codegen::{CodeImage, call_sites};
+use crate::jit::codegen::{CodeImage, KnownMethods, call_sites};
+use crate::jit::inline::{self, Inlinee};
 use crate::jit::native::{
     CallCache, CallKind, CompiledCode, Helper, HelperFn, JitContext, JitStats, PendingFrame,
     Status, binary_op_from_code,
 };
 use crate::jit::worker::{self, Finished, Job};
 use rustc_hash::FxHashMap;
-use slotmap::Key;
 
 thread_local! {
     /// Compilations this thread has queued. Any VM on the thread installs
@@ -30,7 +31,12 @@ thread_local! {
     /// finished (an imported module's) is not lost.
     static QUEUE: RefCell<Queue> = RefCell::new(Queue::new());
     static STATS: Cell<JitStats> = const {
-        Cell::new(JitStats { compiled: 0, recompiled: 0, failed: 0 })
+        Cell::new(JitStats {
+            compiled: 0,
+            recompiled: 0,
+            failed: 0,
+            inlined: 0,
+        })
     };
 }
 
@@ -88,6 +94,8 @@ struct Waiting {
     max_depth: usize,
     generic: bool,
     name: Rc<str>,
+    /// The functions inlined into the code, which its native code names.
+    inlined: Vec<Rc<VmFunction>>,
 }
 
 impl Queue {
@@ -139,19 +147,23 @@ fn install(waiting: Waiting, finished: Finished) {
         max_depth,
         generic,
         name,
+        inlined,
     } = waiting;
     code.jit.set_compiling(false);
     match finished.result {
         Ok(compiled) => {
-            let compiled = CompiledCode::new(
+            count(|stats| stats.inlined += compiled.inlined);
+            let mut compiled = CompiledCode::new(
                 compiled.entry,
                 code.len(),
                 &compiled.resume_points,
-                max_depth,
+                // Inlined functions may need more stack when they fall back.
+                compiled.max_depth.max(max_depth),
                 generic,
                 compiled.needs_frame,
                 call_caches,
             );
+            compiled.inlined = inlined.into_boxed_slice();
             code.jit.set_compiled(Some(Rc::new(compiled)));
             count(|stats| stats.compiled += 1);
             if generic {
@@ -271,6 +283,9 @@ impl<'a> VM<'a> {
             globals: std::ptr::null_mut(),
             globals_len: 0,
             gc: std::ptr::null(),
+            lists: std::ptr::null(),
+            tuples: std::ptr::null(),
+            instances: std::ptr::null(),
             pending: self.jit_pending.as_mut_ptr(),
             pending_len: 0,
             pending_capacity: self.jit_pending.len() as u64,
@@ -298,6 +313,7 @@ impl<'a> VM<'a> {
         ctx.globals = self.globals.as_mut_ptr();
         ctx.globals_len = self.globals.len() as u64;
         ctx.gc = self.heap.gc_policy();
+        (ctx.lists, ctx.tuples, ctx.instances) = self.heap.native_arenas();
     }
 
     /// Run the current frame, which has a `CallFrame`, natively from resume
@@ -501,7 +517,7 @@ impl<'a> VM<'a> {
             _ => vec![Ty::Any; frame_size],
         };
         let cells = self.captured_slots(code);
-        let analysis = match analysis::analyze(code, entry, cells) {
+        let analysis = match analysis::analyze(code.as_ref().into(), entry, cells) {
             Ok(analysis) => analysis,
             Err(err) => {
                 code.jit.mark_failed();
@@ -517,6 +533,11 @@ impl<'a> VM<'a> {
         let max_depth = analysis.max_depth;
         let arity = self.frame().function.arity;
         let name = Rc::clone(&self.frame().function.name);
+        let known_methods = KnownMethods {
+            len: self.heap.lookup_interned("len"),
+            push: self.heap.lookup_interned("push"),
+        };
+        let (inlined, inline) = self.inline_candidates(code, known_methods);
         code.jit.set_compiling(true);
         QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
@@ -530,15 +551,17 @@ impl<'a> VM<'a> {
                     max_depth,
                     generic,
                     name,
+                    inlined,
                 },
             );
             worker::submit(Job {
                 id,
-                code: CodeImage::new(code),
+                code: CodeImage::new(code, known_methods),
                 analysis,
                 helpers: helper,
                 arity,
                 caches,
+                inline,
                 reply: queue.reply.clone(),
             });
             if self.jit_threshold == 0 {
@@ -564,9 +587,111 @@ impl<'a> VM<'a> {
             _ => return None,
         };
         match self.heap.get_struct_def(def).ok()?.get_method(name)? {
-            WalrusFunction::Vm(_) => Some((def.data().as_ffi(), kind)),
+            WalrusFunction::Vm(_) => Some((def.to_bits(), kind)),
             WalrusFunction::Native(_) => None,
         }
+    }
+
+    /// The call sites of `code`, the current frame's code, where a function
+    /// can be inlined (see `jit::inline`), and the functions to keep alive
+    /// while the native code exists.
+    fn inline_candidates(
+        &self,
+        code: &InstructionSet,
+        methods: KnownMethods,
+    ) -> (Vec<Rc<VmFunction>>, Vec<Inlinee>) {
+        let mut functions = Vec::new();
+        let mut inline = Vec::new();
+        // A module's code reads its own globals.
+        if self.frame().function.module_binding.is_some() {
+            return (functions, inline);
+        }
+        for (ip, &op) in code.opcodes().iter().enumerate() {
+            let target = match op {
+                Opcode::CallGlobal(index, argc) => self.global_inlinee(index, argc as usize),
+                Opcode::CallMethod(name, argc) => {
+                    self.method_inlinee(code.get_constant(name), argc as usize)
+                }
+                _ => None,
+            };
+            let Some((key, kind, function)) = target else {
+                continue;
+            };
+            inline.push(Inlinee {
+                ip,
+                key,
+                kind,
+                function: Rc::as_ptr(&function) as usize,
+                code: CodeImage::new(&function.code, methods),
+            });
+            functions.push(function);
+        }
+        (functions, inline)
+    }
+
+    /// The function global `index` holds, if a call of it with `argc`
+    /// arguments can be inlined.
+    fn global_inlinee(&self, index: u32, argc: usize) -> Option<(u64, CallKind, Rc<VmFunction>)> {
+        let Value::Function(key) = *self.globals.get(index as usize)? else {
+            return None;
+        };
+        let function = self.inlinable_function(self.heap.get_function(key).ok()?, argc)?;
+        Some((key.to_bits(), CallKind::Function, function))
+    }
+
+    /// The method `name` of the one struct among the globals that defines
+    /// it, if a call of it with `argc` arguments can be inlined.
+    fn method_inlinee(&self, name: Value, argc: usize) -> Option<(u64, CallKind, Rc<VmFunction>)> {
+        let Value::String(name) = name else {
+            return None;
+        };
+        let mut found = None;
+        for &global in &self.globals {
+            let Value::StructDef(def) = global else {
+                continue;
+            };
+            let Some(method) = self.heap.get_struct_def(def).ok()?.get_method(name) else {
+                continue;
+            };
+            if found.is_some_and(|(other, _)| other != def) {
+                // Which one depends on the receiver.
+                return None;
+            }
+            found = Some((def, method));
+        }
+        let (def, method) = found?;
+        let WalrusFunction::Vm(vm_function) = method else {
+            return None;
+        };
+        let (kind, arity) = if vm_function.arity == argc + 1 {
+            (CallKind::Instance, argc + 1)
+        } else {
+            (CallKind::Static, argc)
+        };
+        let function = self.inlinable_function(method, arity)?;
+        Some((def.to_bits(), kind, function))
+    }
+
+    /// `function`, if it can be inlined into a call with `arity` locals
+    /// passed.
+    fn inlinable_function(
+        &self,
+        function: &WalrusFunction,
+        arity: usize,
+    ) -> Option<Rc<VmFunction>> {
+        let WalrusFunction::Vm(function) = function else {
+            return None;
+        };
+        let plain = function.is_plain_call(arity)
+            && function.module_binding.is_none()
+            && function.captures.is_empty()
+            && function.upvalues.is_empty()
+            && self
+                .captured_slots(&function.code)
+                .iter()
+                .all(|&cell| !cell)
+            && inline::inlinable(&function.code);
+        plain.then(|| Rc::clone(function))
     }
 
     /// The local slots of `code` that closures it creates capture.
@@ -1037,7 +1162,7 @@ unsafe extern "C" fn helper_call(
             return OK;
         }
         let target = match callee {
-            Value::Function(key) => Some((key.data().as_ffi(), CallKind::Function)),
+            Value::Function(key) => Some((key.to_bits(), CallKind::Function)),
             _ => None,
         };
         vm.run_entered_frame(ctx, target, argc as usize, cache.cast(), out)
@@ -1187,7 +1312,7 @@ unsafe extern "C" fn helper_tail_self(
         if !reusable {
             return FAILED;
         }
-        (*cache.cast::<CallCache>()).key = key.data().as_ffi();
+        (*cache.cast::<CallCache>()).key = key.to_bits();
     }
     OK
 }

@@ -1,0 +1,72 @@
+// Stepping a counter by one skips the overflow check only where a
+// comparison bounds it; near the integer limits the check must remain.
+
+let max = 9223372036854775807;
+let min = -9223372036854775807 - 1;
+
+fn up_to : first, limit_value {
+    let i = first;
+    let steps = 0;
+    while i < limit_value { i = i + 1; steps += 1; }
+    return [i, steps];
+}
+
+fn up_through : first, limit_value {
+    let i = first;
+    try {
+        while i <= limit_value { i += 1; }
+    } catch err {
+        return f"stopped at {i}: {err}";
+    }
+    return i;
+}
+
+fn down_to : first, limit_value {
+    let i = first;
+    while i > limit_value { i -= 1; }
+    return i;
+}
+
+fn down_through : first, limit_value {
+    let i = first;
+    try {
+        while i >= limit_value { i = i - 1; }
+    } catch err {
+        return f"stopped at {i}: {err}";
+    }
+    return i;
+}
+
+fn bound_moves : n {
+    // The bound is reassigned in the loop: the step after it is checked.
+    let i = 0;
+    let limit = n;
+    let total = 0;
+    while i < limit {
+        limit = limit - 1;
+        i += 1;
+        total = total + i;
+    }
+    return total;
+}
+
+fn counter_reassigned : n {
+    let i = 0;
+    let total = 0;
+    while i < n {
+        if i == 10 { i = n + 5; total = total + 1000; }
+        i += 1;
+        total = total + 1;
+    }
+    return [i, total];
+}
+
+for r in 0..3000 { up_to(0, 5); down_to(5, 0); bound_moves(10); counter_reassigned(20); }
+println(up_to(0, 1000));
+println(up_to(max - 3, max));
+println(up_through(max - 3, max));
+println(down_to(min + 3, min));
+println(down_through(min + 3, min));
+println(bound_moves(1000));
+println(counter_reassigned(20));
+println(up_to(1.5, 4));

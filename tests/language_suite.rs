@@ -27,27 +27,30 @@ struct Case {
     stdin_bytes: Option<Vec<u8>>,
 }
 
+/// How a fixture is run. The default build compiles hot code, so a plain run
+/// exercises the JIT; with the `jit` feature each fixture also runs in the
+/// interpreter alone, and both must give the same output.
 #[derive(Debug, Clone, Copy)]
 enum RunMode {
-    Vm,
+    Default,
     #[cfg(feature = "jit")]
-    Jit,
+    Interpreter,
 }
 
 impl RunMode {
     fn args(self) -> &'static [&'static str] {
         match self {
-            Self::Vm => &[],
+            Self::Default => &[],
             #[cfg(feature = "jit")]
-            Self::Jit => &["--jit"],
+            Self::Interpreter => &["--no-jit"],
         }
     }
 
     fn failure_name(self, case: &Case) -> String {
         match self {
-            Self::Vm => case.name.clone(),
+            Self::Default => case.name.clone(),
             #[cfg(feature = "jit")]
-            Self::Jit => format!("{} [jit]", case.name),
+            Self::Interpreter => format!("{} [no-jit]", case.name),
         }
     }
 }
@@ -61,14 +64,15 @@ fn main() {
 
         #[cfg(feature = "jit")]
         if matches!(case.expectation, Expectation::Stdout(_)) && supports_jit_differential(&case) {
-            let jit_case = Arc::clone(&case);
-            trials.push(Trial::test(RunMode::Jit.failure_name(&case), move || {
-                check_case_output(&jit_case, RunMode::Jit).map_err(Failed::from)
-            }));
+            let interpreted = Arc::clone(&case);
+            trials.push(Trial::test(
+                RunMode::Interpreter.failure_name(&case),
+                move || check_case_output(&interpreted, RunMode::Interpreter).map_err(Failed::from),
+            ));
         }
 
         trials.push(Trial::test(case.name.clone(), move || {
-            check_case_output(&case, RunMode::Vm).map_err(Failed::from)
+            check_case_output(&case, RunMode::Default).map_err(Failed::from)
         }));
     }
     trials.push(Trial::test(
@@ -276,8 +280,8 @@ fn read_stdin(program: &Path) -> Option<Vec<u8>> {
 
 #[cfg(feature = "jit")]
 fn supports_jit_differential(case: &Case) -> bool {
-    // This fixture intentionally observes interpreter CLI arguments, so adding
-    // --jit changes its expected stdout even when program semantics match.
+    // This fixture observes the command-line arguments, so adding --no-jit
+    // changes its expected stdout even when program semantics match.
     case.name != "pass/stdlib/stdlib_sys_vm.walrus"
 }
 
