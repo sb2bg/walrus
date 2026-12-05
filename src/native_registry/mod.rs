@@ -99,6 +99,14 @@ pub fn module_functions(module: &str) -> Option<Vec<NativeFunction>> {
     }
 }
 
+/// Whether `function` only computes its result from its arguments: it runs
+/// no Walrus code and uses no frames, so native code may call it without
+/// writing its own frames out first.
+#[cfg(feature = "jit")]
+pub fn is_leaf(function: NativeFunction) -> bool {
+    native_spec(function).module == "std/math"
+}
+
 pub fn dispatch_native(
     vm: &mut VM<'_>,
     native_fn: NativeFunction,

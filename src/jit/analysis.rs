@@ -25,6 +25,9 @@ pub struct CodeView<'a> {
     pub ops: &'a [Opcode],
     pub constants: &'a [Value],
     pub frame_size: usize,
+    /// The types the interpreter saw instructions that read values produce
+    /// (see [`speculated`]), by instruction; empty to assume none.
+    pub results: &'a [Ty],
 }
 
 impl<'a> From<&'a InstructionSet> for CodeView<'a> {
@@ -33,6 +36,7 @@ impl<'a> From<&'a InstructionSet> for CodeView<'a> {
             ops: code.opcodes(),
             constants: code.constants.as_slice(),
             frame_size: code.frame_size(),
+            results: &[],
         }
     }
 }
@@ -87,6 +91,27 @@ impl Ty {
 }
 
 /// The type of `a op b`.
+/// The type native code assumes the value instruction `ip` reads has: the
+/// one it always had when the interpreter profiled the code. Native code
+/// checks it, and exits to the interpreter before the instruction if the
+/// value has another (see `codegen`). Only instructions that read a value
+/// (a field, an element or a global) and change nothing are guessed about,
+/// so that the interpreter can run them again.
+pub fn speculated(code: &CodeView, ip: usize) -> Option<Ty> {
+    let guessable = matches!(
+        code.ops.get(ip)?,
+        Opcode::GetMethod
+            | Opcode::Index
+            | Opcode::LoadGlobal(_)
+            | Opcode::LoadGlobal0
+            | Opcode::LoadGlobal1
+            | Opcode::LoadGlobal2
+            | Opcode::LoadGlobal3
+    );
+    let ty = *code.results.get(ip)?;
+    (guessable && matches!(ty, Ty::Int | Ty::Float | Ty::Bool)).then_some(ty)
+}
+
 pub fn binary_result(op: BinaryOp, a: Ty, b: Ty) -> Ty {
     use BinaryOp::*;
     match op {
@@ -512,7 +537,7 @@ fn transfer(
         | Opcode::LoadGlobal0
         | Opcode::LoadGlobal1
         | Opcode::LoadGlobal2
-        | Opcode::LoadGlobal3 => state.stack.push(Ty::Any),
+        | Opcode::LoadGlobal3 => state.stack.push(speculated(code, ip).unwrap_or(Ty::Any)),
         Opcode::Load(slot) => {
             let ty = local(&state, slot)?;
             state.stack.push(ty);
@@ -658,7 +683,8 @@ fn transfer(
             let b = pop!();
             let a = pop!();
             let op = BinaryOp::of(op).expect("binary opcode");
-            state.stack.push(binary_result(op, a, b));
+            let ty = speculated(code, ip).unwrap_or_else(|| binary_result(op, a, b));
+            state.stack.push(ty);
         }
         Opcode::And | Opcode::Or => {
             pop_n!(2);
@@ -674,7 +700,7 @@ fn transfer(
         }
         Opcode::GetMethod => {
             pop_n!(2);
-            state.stack.push(Ty::Any);
+            state.stack.push(speculated(code, ip).unwrap_or(Ty::Any));
         }
         Opcode::StoreIndex => pop_n!(3),
         Opcode::Print | Opcode::Println => {

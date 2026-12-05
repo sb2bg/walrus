@@ -113,12 +113,7 @@ impl<'a> VM<'a> {
     /// Instantiate a struct, running its `init` method if it has one.
     fn construct(&mut self, def_key: StructDefKey, argc: usize) -> WalrusResult<Callee> {
         let def = self.heap.get_struct_def(def_key)?;
-        let init = self
-            .heap
-            .lookup_interned("init")
-            .and_then(|name| def.get_method(name));
-
-        match init {
+        match def.init() {
             Some(WalrusFunction::Vm(init)) => {
                 let expected = init.arity.saturating_sub(1);
                 if argc != expected {
@@ -144,9 +139,9 @@ impl<'a> VM<'a> {
                     let name = def.shared_name();
                     return Err(self.arg_count_error(&name, 0, argc));
                 }
+                let instance = StructInstance::with_capacity(def_key, def.field_hint());
                 Ok(Callee::Done(
-                    self.heap
-                        .push(HeapValue::StructInst(StructInstance::new(def_key))),
+                    self.heap.push(HeapValue::StructInst(instance)),
                 ))
             }
         }

@@ -26,6 +26,11 @@ mod structs;
 mod value;
 pub mod vm;
 
+/// Set what `sys.args()` returns: the script's path, then its arguments.
+pub fn set_script_args(args: Vec<String>) {
+    stdlib::set_script_args(args);
+}
+
 /// Errors are boxed: they are rare, and a small `Err` keeps every fallible
 /// call on the hot path cheap to return.
 pub type WalrusResult<T> = Result<T, Box<error::WalrusError>>;

@@ -60,6 +60,12 @@ impl<V> NameMap<V> {
 pub struct StructDefinition {
     name: Rc<str>,
     methods: NameMap<WalrusFunction>,
+    /// The name of the `init` method, if it has one, so that construction
+    /// finds it without looking the name up.
+    init: Option<StringKey>,
+    /// The most fields native code has seen an instance gain, so that new
+    /// instances start with room for them (see `StructInstance::with_capacity`).
+    field_hint: Cell<u32>,
 }
 
 impl StructDefinition {
@@ -67,6 +73,21 @@ impl StructDefinition {
         Self {
             name: name.into(),
             methods: NameMap::default(),
+            init: None,
+            field_hint: Cell::new(0),
+        }
+    }
+
+    /// How many fields new instances should have room for.
+    pub fn field_hint(&self) -> usize {
+        self.field_hint.get() as usize
+    }
+
+    /// Note that an instance has `count` fields.
+    pub fn note_field_count(&self, count: usize) {
+        let count = count.min(MAX_SHAPE_FIELDS) as u32;
+        if count > self.field_hint.get() {
+            self.field_hint.set(count);
         }
     }
 
@@ -80,6 +101,21 @@ impl StructDefinition {
 
     pub fn add_method(&mut self, name: StringKey, function: WalrusFunction) {
         self.methods.insert(name, function);
+    }
+
+    /// Make method `name` the one construction runs.
+    pub fn set_init(&mut self, name: StringKey) {
+        self.init = Some(name);
+    }
+
+    /// The name of the method construction runs, if any.
+    pub fn init_name(&self) -> Option<StringKey> {
+        self.init
+    }
+
+    /// The method construction runs, if any.
+    pub fn init(&self) -> Option<&WalrusFunction> {
+        self.init.and_then(|name| self.methods.get(name))
     }
 
     pub fn get_method(&self, name: StringKey) -> Option<&WalrusFunction> {
@@ -195,8 +231,25 @@ impl StructInstance {
         }
     }
 
+    /// An instance with room for `fields` fields before it reallocates.
+    pub fn with_capacity(struct_def: StructDefKey, fields: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(fields),
+            ..Self::new(struct_def)
+        }
+    }
+
     pub fn struct_def(&self) -> StructDefKey {
         self.struct_def
+    }
+
+    /// The address of the instance's shape, which identifies it, or `None`
+    /// for an instance that keeps its own field names.
+    pub fn shape_address(&self) -> Option<usize> {
+        match self.names {
+            Some(_) => None,
+            None => Some(std::ptr::from_ref(self.shape) as usize),
+        }
     }
 
     fn names(&self) -> &[StringKey] {

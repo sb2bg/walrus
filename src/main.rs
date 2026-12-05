@@ -23,13 +23,22 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 #[derive(ClapParser, Debug)]
-#[clap(author, version, about, long_about = None, args_conflicts_with_subcommands = true)]
+#[clap(
+    author,
+    version,
+    about,
+    long_about = None,
+    args_conflicts_with_subcommands = true,
+    trailing_var_arg = true
+)]
 struct Args {
     #[clap(subcommand)]
     command: Option<Command>,
 
-    #[clap(help = "The script file to run", index = 1)]
-    file: Option<PathBuf>,
+    /// The script to run, then its arguments (`sys.args()` returns them);
+    /// everything after the script's path is passed to it
+    #[clap(value_name = "FILE [ARGS]", index = 1, allow_hyphen_values = true)]
+    script: Vec<String>,
 
     #[clap(long = "disassemble", help = "Print the bytecode disassembly")]
     disassemble: bool,
@@ -154,7 +163,12 @@ fn try_main(args: Args) -> WalrusResult<()> {
         enable_debugger: args.debugger,
     };
 
-    create_shell(args.file, opts, jit_opts)?;
+    let file = args.script.first().map(PathBuf::from);
+    if !args.script.is_empty() {
+        walrus::set_script_args(args.script);
+    }
+
+    create_shell(file, opts, jit_opts)?;
     Ok(())
 }
 

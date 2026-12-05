@@ -288,10 +288,14 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   meanwhile and installs the code once it is ready. A threshold of 0
   compiles everything at first sight and waits for it, for testing. The
   types of a function's locals on entry are profiled for the last 100
-  entries before compiling.
+  entries before compiling, as are the types of the values its field,
+  element, method and global reads produce. Calls made from native code
+  count towards compiling the callee, as calls in the interpreter do.
 - **Analysis** (`jit/analysis.rs`). A forward type inference gives every
   local and operand slot a type at every instruction (int, float, bool,
-  void or any), starting from the profiled entry types. It also finds the
+  void or any), starting from the profiled entry types. A read whose
+  profile saw only ints, only floats or only bools is assumed to produce
+  that type (`speculated` in `analysis.rs`). It also finds the
   resume points, where native code can be entered from the interpreter:
   the start and every loop header.
 - **Code** (`jit/codegen.rs`). Every local and operand is a pair of
@@ -299,8 +303,10 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   Integer and float arithmetic, comparisons and branches whose types are
   known run inline; integer overflow and division by zero are checked.
   Everything else calls a runtime helper (`Helper` in `jit/native.rs`).
-  Native code checks the types it assumed where it is entered. After 64
-  failed checks the code is recompiled without the profiled types.
+  Native code checks the types it assumed where it is entered, and checks
+  the tag of every speculated read; a failed check exits before the
+  instruction, which the interpreter then runs. After 64 failed checks the
+  code is recompiled without the profiled types.
   Operands whose type is not known statically take an inline integer path,
   then a float path, before any helper.
 - **Objects.** List and tuple elements, list `len()` and `push()` (when the
@@ -310,6 +316,12 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   and version find and validate an object with two loads. The layouts of
   `Vec` and of struct instances and shapes (`structs::layout`) are probed
   at startup; field accesses go through per-instruction field caches.
+  Calling a struct definition with no `init` allocates the instance in a
+  helper, sized for the fields its instances ended up with before. A store
+  that adds a field takes the cached shape transition in place when the
+  instance has room. Loads and stores carry Cranelift alias regions
+  (object memory, arena tables, field caches), so a store into an object
+  does not force the arena table or cache loads around it to be repeated.
 - **Bounds.** The analysis remembers compare-and-branch facts such as
   `i < n` on integer locals until either side is stored to. A `+ 1` or
   `- 1` on a local known to be below (or above) another value cannot
@@ -337,8 +349,12 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   list in the `JitContext` (`PendingFrame`), and the runtime turns pending
   frames into `CallFrame`s only when something needs them (a call through
   the runtime, a collection, an error, an exit). A function calling itself
-  in tail position loops instead. List and string methods are called
-  without frames at all.
+  in tail position loops instead. A tail call to another function is an
+  ordinary native call followed by a return, until the native stack is
+  deep (`TAIL_CALL_STACK_LIMIT` slots); deeper than that it exits, and the
+  interpreter's `TailCall` reuses the frame, so mutual recursion in tail
+  position runs in constant space. List and string methods, and the
+  functions of `std/math`, are called without frames at all.
 - **Collection.** Native code polls the collector's counters inline at
   function entry and loop back edges, and writes its state back to the
   stack before collecting, so the roots are exact as in the interpreter.

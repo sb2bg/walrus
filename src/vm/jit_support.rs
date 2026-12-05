@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::*;
+use crate::arena::ArenaKey;
+use crate::arenas::StringKey;
 use crate::function::VmFunction;
 use crate::function::{CaptureSource, WalrusFunction};
 use crate::jit::analysis::{self, Ty};
@@ -23,6 +25,7 @@ use crate::jit::native::{
     PendingFrame, Status, binary_op_from_code,
 };
 use crate::jit::worker::{self, Finished, Job};
+use crate::structs::StructInstance;
 use rustc_hash::FxHashMap;
 
 thread_local! {
@@ -92,6 +95,7 @@ struct Waiting {
     code: Rc<InstructionSet>,
     call_caches: Box<[CallCache]>,
     field_caches: Box<[FieldCache]>,
+    misspeculations: Box<Cell<u32>>,
     max_depth: usize,
     generic: bool,
     name: Rc<str>,
@@ -146,6 +150,7 @@ fn install(waiting: Waiting, finished: Finished) {
         code,
         call_caches,
         field_caches,
+        misspeculations,
         max_depth,
         generic,
         name,
@@ -167,6 +172,7 @@ fn install(waiting: Waiting, finished: Finished) {
             );
             compiled.inlined = inlined.into_boxed_slice();
             compiled.field_caches = field_caches;
+            compiled.misspeculations = misspeculations;
             code.jit.set_compiled(Some(Rc::new(compiled)));
             count(|stats| stats.compiled += 1);
             if generic {
@@ -242,6 +248,16 @@ impl<'a> VM<'a> {
     /// [`CodeJit::wants_native`]: crate::jit::native::CodeJit::wants_native
     fn native_code(&mut self, code: &Rc<InstructionSet>) -> Option<Rc<CompiledCode>> {
         if let Some(compiled) = code.jit.compiled() {
+            if code.jit.is_compiling() {
+                // A recompilation: use it once it is done.
+                QUEUE.with(|queue| queue.borrow_mut().install(None));
+                return code.jit.compiled();
+            }
+            // Guesses about types that keep failing: stop guessing.
+            if compiled.misspeculations.get() >= GUARD_FAILURE_LIMIT && !compiled.generic {
+                self.compile_native(code, true);
+                return code.jit.compiled();
+            }
             return Some(compiled);
         }
         if code.jit.is_compiling() {
@@ -427,7 +443,10 @@ impl<'a> VM<'a> {
         out: *mut Value,
     ) -> u32 {
         let code = Rc::clone(self.frame().code());
-        let Some(compiled) = self.native_code(&code) else {
+        // A call from native code counts towards compiling the callee, as a
+        // call in the interpreter does.
+        let wanted = code.jit.wants_native(self.jit_threshold, ENTRY_PROFILE);
+        let Some(compiled) = wanted.then(|| self.native_code(&code)).flatten() else {
             // SAFETY: guaranteed by the caller.
             return unsafe { self.unwind_to_new_frame(ctx) };
         };
@@ -520,7 +539,12 @@ impl<'a> VM<'a> {
             _ => vec![Ty::Any; frame_size],
         };
         let cells = self.captured_slots(code);
-        let analysis = match analysis::analyze(code.as_ref().into(), entry, cells) {
+        let known_methods = KnownMethods {
+            len: self.heap.lookup_interned("len"),
+            push: self.heap.lookup_interned("push"),
+        };
+        let image = CodeImage::new(code, known_methods, !generic);
+        let analysis = match analysis::analyze(image.view(), entry, cells) {
             Ok(analysis) => analysis,
             Err(err) => {
                 code.jit.mark_failed();
@@ -536,16 +560,14 @@ impl<'a> VM<'a> {
         let max_depth = analysis.max_depth;
         let arity = self.frame().function.arity;
         let name = Rc::clone(&self.frame().function.name);
-        let known_methods = KnownMethods {
-            len: self.heap.lookup_interned("len"),
-            push: self.heap.lookup_interned("push"),
-        };
-        let (inlined, inline) = self.inline_candidates(code, known_methods);
+        let (inlined, inline) = self.inline_candidates(code, known_methods, !generic);
         let field_cache_count = code.len() + inline.iter().map(|i| i.code.len()).sum::<usize>();
         let mut field_caches: Box<[FieldCache]> = (0..field_cache_count)
             .map(|_| FieldCache::default())
             .collect();
         let field_cache_address = field_caches.as_mut_ptr() as usize;
+        let misspeculations: Box<Cell<u32>> = Box::default();
+        let misspeculation_address = std::ptr::from_ref::<Cell<u32>>(&misspeculations) as usize;
         code.jit.set_compiling(true);
         QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
@@ -557,6 +579,7 @@ impl<'a> VM<'a> {
                     code: Rc::clone(code),
                     call_caches,
                     field_caches,
+                    misspeculations,
                     max_depth,
                     generic,
                     name,
@@ -565,13 +588,14 @@ impl<'a> VM<'a> {
             );
             worker::submit(Job {
                 id,
-                code: CodeImage::new(code, known_methods),
+                code: image,
                 analysis,
                 helpers: helper,
                 arity,
                 caches: CacheAddresses {
                     calls: caches,
                     fields: field_cache_address,
+                    misspeculations: misspeculation_address,
                 },
                 inline,
                 reply: queue.reply.clone(),
@@ -611,6 +635,7 @@ impl<'a> VM<'a> {
         &self,
         code: &InstructionSet,
         methods: KnownMethods,
+        speculate: bool,
     ) -> (Vec<Rc<VmFunction>>, Vec<Inlinee>) {
         let mut functions = Vec::new();
         let mut inline = Vec::new();
@@ -634,7 +659,7 @@ impl<'a> VM<'a> {
                 key,
                 kind,
                 function: Rc::as_ptr(&function) as usize,
-                code: CodeImage::new(&function.code, methods),
+                code: CodeImage::new(&function.code, methods, speculate),
             });
             functions.push(function);
         }
@@ -813,6 +838,8 @@ fn helper(helper: Helper) -> HelperFn {
         Helper::Dict => helper_dict,
         Helper::Range => helper_range,
         Helper::GetIter => helper_get_iter,
+        Helper::Construct => helper_construct,
+        Helper::AddField => helper_add_field,
     }
 }
 
@@ -1239,6 +1266,24 @@ unsafe extern "C" fn helper_call_builtin(
                 span,
                 &vm.source_ref,
             ),
+            // A function of a module, like `math.sqrt`, that runs no code.
+            Value::Module(module) => {
+                let member = vm
+                    .heap
+                    .get_module(module)
+                    .ok()
+                    .and_then(|members| members.get(&Value::String(name)).copied());
+                let Some(Value::Function(function)) = member else {
+                    return OTHER;
+                };
+                let Ok(&WalrusFunction::Native(native)) = vm.heap.get_function(function) else {
+                    return OTHER;
+                };
+                if !crate::native_registry::is_leaf(native) {
+                    return OTHER;
+                }
+                crate::native_registry::dispatch_native(vm, native, args, span).map(Some)
+            }
             Value::Iter(iter)
                 if argc == 0 && vm.heap.get_string(name).is_ok_and(|n| n == "next") =>
             {
@@ -1281,6 +1326,73 @@ unsafe extern "C" fn helper_struct_def_of(
             Err(_) => FAILED,
         }
     }
+}
+
+unsafe extern "C" fn helper_construct(
+    ctx: *mut JitContext,
+    ip: u32,
+    _: u32,
+    def: *mut Value,
+    _: *mut Value,
+    out: *mut Value,
+) -> u32 {
+    const HAS_INIT: u32 = 1;
+    unsafe {
+        let vm = vm(ctx, ip);
+        let Value::StructDef(key) = *def else {
+            return FAILED;
+        };
+        let Ok(definition) = vm.heap.get_struct_def(key) else {
+            return FAILED;
+        };
+        if definition.init().is_some() {
+            return HAS_INIT;
+        }
+        let instance = StructInstance::with_capacity(key, definition.field_hint());
+        out.write(Value::StructInst(vm.heap.alloc_struct_instance(instance)));
+    }
+    OK
+}
+
+unsafe extern "C" fn helper_add_field(
+    ctx: *mut JitContext,
+    ip: u32,
+    _: u32,
+    object: *mut Value,
+    name: *mut Value,
+    value: *mut Value,
+) -> u32 {
+    unsafe {
+        let vm = vm(ctx, ip);
+        // See `Helper::AddField`: the tag word holds the cache's address.
+        let words = name.cast::<u64>();
+        let cache = &mut *(words.read() as usize as *mut FieldCache);
+        let Some(bits) = std::num::NonZeroU64::new(words.add(1).read()) else {
+            return FAILED;
+        };
+        let name = StringKey::from_bits(bits);
+        let Value::StructInst(key) = *object else {
+            return FAILED;
+        };
+        let Ok(instance) = vm.heap.get_mut_struct_inst(key) else {
+            return FAILED;
+        };
+        let before = instance.shape_address();
+        let count = instance.field_count();
+        instance.set_field(name, *value);
+        let after = instance.shape_address();
+        let added = instance.field_count() > count;
+        let definition = instance.struct_def();
+        if let (true, Some(from), Some(to)) = (added, before, after) {
+            cache.add_from = from;
+            cache.add_name = bits.get();
+            cache.add_to = to;
+        }
+        if added && let Ok(definition) = vm.heap.get_struct_def(definition) {
+            definition.note_field_count(count + 1);
+        }
+    }
+    OK
 }
 
 unsafe extern "C" fn helper_pop_frame(

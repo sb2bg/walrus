@@ -53,6 +53,7 @@ Prebuilt binaries are attached to each [GitHub release](https://github.com/sb2bg
 ```bash
 walrus                       # start the REPL
 walrus program.walrus        # run a file
+walrus program.walrus a b    # run it with arguments (sys.args() is [program.walrus, a, b])
 walrus --disassemble file    # print the bytecode instead of running
 walrus --debugger file       # run under the interactive debugger
 walrus fmt [paths]           # format .walrus files in place (--check to only report)
@@ -376,6 +377,7 @@ See [docs/stdlib.md](docs/stdlib.md) for the full reference and
 - [`examples/pathfinding_visualizer/`](examples/pathfinding_visualizer/): A* maze search with ASCII snapshots
 - [`examples/terminal_roguelike/`](examples/terminal_roguelike/): an ASCII roguelike simulation using structs, RNG, file I/O and `try`/`catch`
 - [`examples/http_router_sim/`](examples/http_router_sim/): a small HTTP router
+- [`examples/raytracer/`](examples/raytracer/): a ray tracer with shadows, mirrors and refracting glass, with Python, JavaScript and Lua ports for comparison
 
 ## Development
 

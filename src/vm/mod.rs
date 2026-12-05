@@ -314,6 +314,13 @@ impl<'a> VM<'a> {
         let mut module_globals = self.frame().function.module_binding.is_some();
         // The next instruction to execute.
         let mut pc = self.ip;
+        // Whether to record the types of values instructions read, for
+        // native code to assume (see `CodeJit::observe_result`).
+        #[cfg(feature = "jit")]
+        let mut observe = native
+            && code
+                .jit
+                .profiling(self.jit_threshold, jit_support::ENTRY_PROFILE);
 
         macro_rules! reload_frame {
             () => {{
@@ -326,7 +333,25 @@ impl<'a> VM<'a> {
                 fp = frame.frame_pointer;
                 module_globals = frame.function.module_binding.is_some();
                 pc = self.ip;
+                #[cfg(feature = "jit")]
+                {
+                    observe = native
+                        && code
+                            .jit
+                            .profiling(self.jit_threshold, jit_support::ENTRY_PROFILE);
+                }
             }};
+        }
+
+        // Record the type of `$value`, which instruction `$ip` read.
+        macro_rules! observe {
+            ($ip:expr, $value:expr) => {
+                #[cfg(feature = "jit")]
+                if observe {
+                    code.jit
+                        .observe_result($ip, crate::jit::analysis::Ty::of(&$value));
+                }
+            };
         }
 
         macro_rules! load_global {
@@ -336,6 +361,7 @@ impl<'a> VM<'a> {
                     Some(&value) if !module_globals => value,
                     _ => self.load_global(index)?,
                 };
+                observe!(pc - 1, value);
                 self.push(value);
             }};
         }
@@ -368,7 +394,11 @@ impl<'a> VM<'a> {
                 {
                     self.ip = pc;
                     match self.run_native()? {
-                        jit_support::Native::NotEntered => {}
+                        jit_support::Native::NotEntered => {
+                            observe = code
+                                .jit
+                                .profiling(self.jit_threshold, jit_support::ENTRY_PROFILE);
+                        }
                         jit_support::Native::Reload => reload_frame!(),
                         jit_support::Native::Finished(signal) => return Ok(signal),
                     }
@@ -624,6 +654,7 @@ impl<'a> VM<'a> {
                     let member = self.pop()?;
                     let object = self.pop()?;
                     let value = self.get_member(object, member)?;
+                    observe!(ip, value);
                     self.push(value);
                 }
 
@@ -718,7 +749,11 @@ impl<'a> VM<'a> {
                 Opcode::GreaterEqual => {
                     binary!(|a, b| self.binary_op(BinaryOp::GreaterEqual, a, b)?)
                 }
-                Opcode::Index => binary!(|object, index| self.index(object, index)?),
+                Opcode::Index => binary!(|object, index| {
+                    let value = self.index(object, index)?;
+                    observe!(ip, value);
+                    value
+                }),
                 // `object[index] = value` is a statement: it leaves nothing.
                 Opcode::StoreIndex => {
                     let value = self.pop()?;

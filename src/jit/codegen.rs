@@ -21,8 +21,8 @@ use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    self, AbiParam, Block, InstBuilder, JumpTableData, MemFlags, SigRef, StackSlotData,
-    StackSlotKind, Value as IrValue,
+    self, AbiParam, AliasRegion, Block, InstBuilder, JumpTableData, MemFlags, SigRef,
+    StackSlotData, StackSlotKind, Value as IrValue,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -57,6 +57,9 @@ pub struct CacheAddresses {
     /// Its field caches: one per instruction of the code, then of each
     /// function to inline, in order.
     pub fields: usize,
+    /// A `Cell<u32>` the code counts its wrong guesses about types in (see
+    /// `analysis::speculated`).
+    pub misspeculations: usize,
 }
 
 /// Owns the executable memory of compiled code. Code is never freed: a
@@ -208,6 +211,8 @@ pub struct CodeImage {
     /// against to recognize calls of itself.
     identity: usize,
     methods: KnownMethods,
+    /// See `CodeView::results`.
+    results: Box<[Ty]>,
 }
 
 /// The interned names of the built-in methods native code does in place.
@@ -243,13 +248,20 @@ impl KnownMethods {
 }
 
 impl CodeImage {
-    pub fn new(code: &InstructionSet, methods: KnownMethods) -> Self {
+    /// A copy of `code`, and with `speculate` the types the interpreter saw
+    /// its reads produce, for native code to assume.
+    pub fn new(code: &InstructionSet, methods: KnownMethods, speculate: bool) -> Self {
         Self {
             opcodes: code.opcodes().into(),
             constants: code.constants.as_slice().into(),
             frame_size: code.frame_size(),
             identity: std::ptr::from_ref(code) as usize,
             methods,
+            results: if speculate {
+                code.jit.result_types().into()
+            } else {
+                Box::new([])
+            },
         }
     }
 
@@ -269,25 +281,30 @@ impl CodeImage {
         self.opcodes.len()
     }
 
-    pub(super) fn view(&self) -> CodeView<'_> {
+    pub(crate) fn view(&self) -> CodeView<'_> {
         CodeView {
             ops: &self.opcodes,
             constants: &self.constants,
             frame_size: self.frame_size,
+            results: &self.results,
         }
     }
 }
 
 /// How many call caches code with `opcodes` uses: one per call site.
 pub fn call_sites(opcodes: &[Opcode]) -> usize {
-    opcodes.iter().filter(|&&op| is_call_site(op)).count()
+    opcodes.iter().map(|&op| caches_at(op)).sum()
 }
 
-fn is_call_site(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Call(_) | Opcode::CallGlobal(..) | Opcode::TailCall(_) | Opcode::CallMethod(..)
-    )
+/// How many call caches instruction `op` has: one per call, and two for a
+/// tail call, which can restart the running function or call another (see
+/// `tail_call`).
+fn caches_at(op: Opcode) -> usize {
+    match op {
+        Opcode::Call(_) | Opcode::CallGlobal(..) | Opcode::CallMethod(..) => 1,
+        Opcode::TailCall(_) => 2,
+        _ => 0,
+    }
 }
 
 /// Whether code needs a `CallFrame` while it runs: it creates closures or
@@ -326,6 +343,18 @@ struct V {
 }
 
 const TRUSTED: MemFlags = MemFlags::trusted();
+// Memory native code reads objects through falls into regions, so that
+// Cranelift can drop a load that repeats an earlier one with no store to the
+// same region (and no call, which may change anything) in between. Every
+// store native code makes to such memory carries its region.
+/// The heap's arena tables and their entries' versions and states, which
+/// only the runtime changes.
+const TABLE: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Table));
+/// The contents of objects: an instance's shape and field values, a list's
+/// elements and length.
+const HEAP: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Heap));
+/// Field caches.
+const CACHE: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Vmctx));
 const VALUE_SIZE: i32 = std::mem::size_of::<Value>() as i32;
 
 /// Where native code finds objects in the heap (see `arena::layout`).
@@ -445,6 +474,8 @@ struct Inlined {
 struct Gen<'a> {
     /// The address of the code unit's field caches (see [`Frame::field_caches`]).
     field_caches: i64,
+    /// See [`CacheAddresses::misspeculations`].
+    misspeculations: i64,
     b: FunctionBuilder<'a>,
     helpers: fn(Helper) -> HelperFn,
     helper_sig: SigRef,
@@ -528,6 +559,7 @@ impl<'a> Gen<'a> {
                 0,
             ),
             field_caches,
+            misspeculations: caches.misspeculations as i64,
             plans,
             plan_vars,
             ctx: placeholder,
@@ -1122,14 +1154,15 @@ impl<'a> Gen<'a> {
         key: IrValue,
         slow: Block,
     ) -> IrValue {
-        let first = self.b.ins().load(I64, TRUSTED, entries, layout.ptr);
-        let len = self.b.ins().load(I64, TRUSTED, entries, layout.len);
-        let index = self.b.ins().band_imm(key, 0xffff_ffff);
+        let first = self.b.ins().load(I64, TABLE, entries, layout.ptr);
+        let len = self.b.ins().load(I64, TABLE, entries, layout.len);
+        let index = self.b.ins().ireduce(I32, key);
+        let index = self.b.ins().uextend(I64, index);
         let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
         self.continue_if(in_bounds, slow);
         let offset = self.b.ins().imul_imm(index, entry_size);
         let entry = self.b.ins().iadd(first, offset);
-        let version = self.b.ins().uload32(TRUSTED, entry, arena::layout::VERSION);
+        let version = self.b.ins().uload32(TABLE, entry, arena::layout::VERSION);
         let wanted = self.b.ins().ushr_imm(key, 32);
         let live = self.b.ins().icmp(IntCC::Equal, version, wanted);
         self.continue_if(live, slow);
@@ -1145,7 +1178,7 @@ impl<'a> Gen<'a> {
         let state = self
             .b
             .ins()
-            .uload8(I64, TRUSTED, object, arena::layout::STATE - value_offset);
+            .uload8(I64, TABLE, object, arena::layout::STATE - value_offset);
         let unchanged_old = i64::from(arena::layout::UNCHANGED_OLD);
         let writable = self.b.ins().icmp_imm(IntCC::NotEqual, state, unchanged_old);
         self.continue_if(writable, slow);
@@ -1155,8 +1188,8 @@ impl<'a> Gen<'a> {
     /// counting from the end if negative; to `slow` if out of bounds.
     fn element(&mut self, vec: IrValue, index: IrValue, slow: Block) -> IrValue {
         let layout = self.heap.expect("heap layout").values;
-        let data = self.b.ins().load(I64, TRUSTED, vec, layout.ptr);
-        let len = self.b.ins().load(I64, TRUSTED, vec, layout.len);
+        let data = self.b.ins().load(I64, HEAP, vec, layout.ptr);
+        let len = self.b.ins().load(I64, HEAP, vec, layout.len);
         let negative = self.b.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
         let from_end = self.b.ins().iadd(index, len);
         let index = self.b.ins().select(negative, from_end, index);
@@ -1176,7 +1209,7 @@ impl<'a> Gen<'a> {
         let shape = self
             .b
             .ins()
-            .load(I64, TRUSTED, instance, structs::layout::SHAPE);
+            .load(I64, HEAP, instance, structs::layout::SHAPE);
         let found = self.b.create_block();
         self.b.append_block_param(found, I64);
         let search = self.b.create_block();
@@ -1185,18 +1218,18 @@ impl<'a> Gen<'a> {
         let cached_shape = self
             .b
             .ins()
-            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_SHAPE);
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_SHAPE);
         let cached_name = self
             .b
             .ins()
-            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_NAME);
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_NAME);
         let same_shape = self.b.ins().icmp(IntCC::Equal, shape, cached_shape);
         let same_name = self.b.ins().icmp(IntCC::Equal, name, cached_name);
         let hit = self.b.ins().band(same_shape, same_name);
         let cached_slot = self
             .b
             .ins()
-            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_SLOT);
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_SLOT);
         self.b.ins().brif(hit, found, &[cached_slot], search, &[]);
 
         // Otherwise search the shape's names, and remember where the field is.
@@ -1205,8 +1238,8 @@ impl<'a> Gen<'a> {
             .b
             .ins()
             .iadd_imm(shape, i64::from(structs::layout::SHAPE_NAMES));
-        let data = self.b.ins().load(I64, TRUSTED, names, layout.names.ptr);
-        let len = self.b.ins().load(I64, TRUSTED, names, layout.names.len);
+        let data = self.b.ins().load(I64, TABLE, names, layout.names.ptr);
+        let len = self.b.ins().load(I64, TABLE, names, layout.names.len);
         let head = self.b.create_block();
         self.b.append_block_param(head, I64);
         let body = self.b.create_block();
@@ -1222,7 +1255,7 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(body);
         let entry_offset = self.b.ins().ishl_imm(slot, 3);
         let entry = self.b.ins().iadd(data, entry_offset);
-        let key = self.b.ins().load(I64, TRUSTED, entry, 0);
+        let key = self.b.ins().load(I64, TABLE, entry, 0);
         let matched = self.b.ins().icmp(IntCC::Equal, key, name);
         let next = self.b.ins().iadd_imm(slot, 1);
         self.b.ins().brif(matched, hit, &[], head, &[next]);
@@ -1233,7 +1266,7 @@ impl<'a> Gen<'a> {
             (name, offset::FIELD_CACHE_NAME),
             (slot, offset::FIELD_CACHE_SLOT),
         ] {
-            self.b.ins().store(TRUSTED, value, cache, field);
+            self.b.ins().store(CACHE, value, cache, field);
         }
         self.b.ins().jump(found, &[slot]);
 
@@ -1244,7 +1277,7 @@ impl<'a> Gen<'a> {
             .b
             .ins()
             .iadd_imm(instance, i64::from(structs::layout::VALUES));
-        let data = self.b.ins().load(I64, TRUSTED, values, layout.values.ptr);
+        let data = self.b.ins().load(I64, HEAP, values, layout.values.ptr);
         let value_offset = self.b.ins().imul_imm(slot, i64::from(VALUE_SIZE));
         self.b.ins().iadd(data, value_offset)
     }
@@ -1253,13 +1286,21 @@ impl<'a> Gen<'a> {
     /// to `slow` if none.
     fn instance(&mut self, instance: V, slow: Block) -> IrValue {
         let layout = self.heap.expect("heap layout");
-        let arena = self.b.ins().load(I64, TRUSTED, self.ctx, offset::INSTANCES);
+        let arena = self.b.ins().load(I64, TABLE, self.ctx, offset::INSTANCES);
         self.arena_object(
             arena,
             layout.instances,
             layout.instance_entry,
             instance.payload,
             slow,
+        )
+    }
+
+    /// The value of a field or element at `address`.
+    fn load_heap_value(&mut self, address: IrValue) -> (IrValue, IrValue) {
+        (
+            self.b.ins().load(I64, HEAP, address, 0),
+            self.b.ins().load(I64, HEAP, address, 8),
         )
     }
 
@@ -1271,8 +1312,8 @@ impl<'a> Gen<'a> {
     }
 
     fn store_value_at(&mut self, address: IrValue, value: V) {
-        self.b.ins().store(TRUSTED, value.tag, address, 0);
-        self.b.ins().store(TRUSTED, value.payload, address, 8);
+        self.b.ins().store(HEAP, value.tag, address, 0);
+        self.b.ins().store(HEAP, value.payload, address, 8);
     }
 
     /// A block taking a value, and the value it takes.
@@ -1311,8 +1352,8 @@ impl<'a> Gen<'a> {
             ok = self.b.ins().band(ok, is_int);
         }
         self.continue_if(ok, slow);
-        let lists = self.b.ins().load(I64, TRUSTED, self.ctx, offset::LISTS);
-        let tuples = self.b.ins().load(I64, TRUSTED, self.ctx, offset::TUPLES);
+        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+        let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
         let arena = self.b.ins().select(is_list, lists, tuples);
         let items = self.arena_object(
             arena,
@@ -1322,7 +1363,7 @@ impl<'a> Gen<'a> {
             slow,
         );
         let element = self.element(items, index.payload, slow);
-        let (tag, payload) = self.load_value(element);
+        let (tag, payload) = self.load_heap_value(element);
         self.b.ins().jump(merge, &[tag, payload]);
 
         self.b.switch_to_block(slow);
@@ -1355,7 +1396,7 @@ impl<'a> Gen<'a> {
             self.b.ins().brif(ok, list, &[], not_list, &[]);
 
             self.b.switch_to_block(list);
-            let arena = self.b.ins().load(I64, TRUSTED, self.ctx, offset::LISTS);
+            let arena = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
             let items = self.arena_object(
                 arena,
                 layout.sequences,
@@ -1377,9 +1418,13 @@ impl<'a> Gen<'a> {
             self.continue_if(ok, slow);
             let instance = self.instance(object, slow);
             self.check_writable(instance, layout.instance_entry, slow);
-            let field = self.field(ip, instance, index.payload, slow);
+            let add = self.b.create_block();
+            let field = self.field(ip, instance, index.payload, add);
             self.store_value_at(field, value);
             self.b.ins().jump(done, &[]);
+
+            self.b.switch_to_block(add);
+            self.add_field(ip, instance, [object, index, value], done);
         } else {
             self.b.ins().jump(slow, &[]);
         }
@@ -1388,6 +1433,80 @@ impl<'a> Gen<'a> {
         self.call_helper_checked(Helper::StoreIndex, ip, 0, &[object, index, value]);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
+    }
+
+    /// Add field `name` to the writable `StructInstance` at `instance`
+    /// (whose value is `object`), which does not have it, then go to
+    /// `done`. When the instruction's field cache says how the instance's
+    /// shape grows by the field and the instance has room, the value goes
+    /// in the next slot in place; otherwise the `AddField` helper adds it
+    /// and fills the cache.
+    fn add_field(
+        &mut self,
+        ip: usize,
+        instance: IrValue,
+        [object, name, value]: [V; 3],
+        done: Block,
+    ) {
+        let layout = self.heap.expect("heap layout");
+        let cache = self.f.field_caches + ip as i64 * i64::from(offset::FIELD_CACHE_SIZE);
+        let cache = self.b.ins().iconst(I64, cache);
+        let in_place = self.b.create_block();
+        let through_helper = self.b.create_block();
+
+        let shape = self
+            .b
+            .ins()
+            .load(I64, HEAP, instance, structs::layout::SHAPE);
+        let from = self
+            .b
+            .ins()
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_FROM);
+        let added = self
+            .b
+            .ins()
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_NAME);
+        let values = self
+            .b
+            .ins()
+            .iadd_imm(instance, i64::from(structs::layout::VALUES));
+        let len = self.b.ins().load(I64, HEAP, values, layout.values.len);
+        let capacity = self.b.ins().load(I64, HEAP, values, layout.values.cap);
+        let same_shape = self.b.ins().icmp(IntCC::Equal, shape, from);
+        let same_name = self.b.ins().icmp(IntCC::Equal, name.payload, added);
+        let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
+        let ok = self.b.ins().band(same_shape, same_name);
+        let ok = self.b.ins().band(ok, room);
+        self.b.ins().brif(ok, in_place, &[], through_helper, &[]);
+
+        // The instance's shape has the field's slot next: it is `len`.
+        self.b.switch_to_block(in_place);
+        let data = self.b.ins().load(I64, HEAP, values, layout.values.ptr);
+        let offset = self.b.ins().imul_imm(len, i64::from(VALUE_SIZE));
+        let slot = self.b.ins().iadd(data, offset);
+        self.store_value_at(slot, value);
+        let grown = self.b.ins().iadd_imm(len, 1);
+        self.b.ins().store(HEAP, grown, values, layout.values.len);
+        let to = self
+            .b
+            .ins()
+            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_TO);
+        self.b
+            .ins()
+            .store(HEAP, to, instance, structs::layout::SHAPE);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(through_helper);
+        let pointers = self
+            .scratch
+            .map(|slot| self.b.ins().stack_addr(I64, slot, 0));
+        self.store_value_at(pointers[0], object);
+        let name = V { tag: cache, ..name };
+        self.store_value_at(pointers[1], name);
+        self.store_value_at(pointers[2], value);
+        let status = self.call_helper_with(Helper::AddField, ip, 0, pointers);
+        self.exit_unless_zero(ip, status);
+        self.b.ins().jump(done, &[]);
     }
 
     /// `object.member`: a field read in place, or through a helper.
@@ -1404,7 +1523,7 @@ impl<'a> Gen<'a> {
         self.continue_if(ok, slow);
         let instance = self.instance(object, slow);
         let field = self.field(ip, instance, member.payload, slow);
-        let (tag, payload) = self.load_value(field);
+        let (tag, payload) = self.load_heap_value(field);
         self.b.ins().jump(merge, &[tag, payload]);
 
         self.b.switch_to_block(slow);
@@ -2340,7 +2459,10 @@ impl<'a> Gen<'a> {
                 let a = self.operand(ip, 1);
                 let b = self.operand(ip, 0);
                 let op = BinaryOp::of(op).expect("binary opcode");
-                let result = self.binary(ip, op, a, b);
+                let mut result = self.binary(ip, op, a, b);
+                if op == BinaryOp::Index {
+                    result = self.speculate(ip, result);
+                }
                 self.f.depth -= 2;
                 self.push(result);
             }
@@ -2393,6 +2515,7 @@ impl<'a> Gen<'a> {
                 let object = self.operand(ip, 1);
                 let member = self.operand(ip, 0);
                 let value = self.get_member(ip, object, member);
+                let value = self.speculate(ip, value);
                 self.f.depth -= 2;
                 self.push(value);
             }
@@ -2531,6 +2654,13 @@ impl<'a> Gen<'a> {
     /// `Call`). A compiled function the call site's cache holds is called
     /// directly; anything else goes through the runtime.
     fn call(&mut self, ip: usize, callee: V, argc: u32, above: usize) {
+        let result = self.call_result(ip, self.f.caches[ip], callee, argc, above);
+        self.push(result);
+    }
+
+    /// `call` with the call cache at `cache`, but the result is returned,
+    /// not pushed.
+    fn call_result(&mut self, ip: usize, cache: i64, callee: V, argc: u32, above: usize) -> V {
         let depth = self.f.an.state(ip).stack.len();
         let argc_slots = argc as usize;
         // The callee's frame starts at its arguments, and whatever the
@@ -2540,7 +2670,7 @@ impl<'a> Gen<'a> {
             self.flush(ip, depth);
         }
         let args_offset = (depth - above - argc_slots) as i64;
-        let cache = self.b.ins().iconst(I64, self.f.caches[ip]);
+        let cache = self.b.ins().iconst(I64, cache);
 
         let try_direct = self.b.create_block();
         let slow = self.b.create_block();
@@ -2556,10 +2686,39 @@ impl<'a> Gen<'a> {
                 .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
         let same = self.b.ins().icmp(IntCC::Equal, callee.payload, key);
         let hit = self.b.ins().band(is_function, same);
-        self.b.ins().brif(hit, try_direct, &[], slow, &[]);
+        let not_cached = if argc == 0 {
+            self.b.create_block()
+        } else {
+            slow
+        };
+        self.b.ins().brif(hit, try_direct, &[], not_cached, &[]);
 
         self.b.switch_to_block(try_direct);
         self.direct_call(ip, cache, args_offset, args_offset, slow, merge);
+
+        if argc == 0 {
+            // `S()` of a struct without `init`: a new instance, made without
+            // the runtime's call machinery.
+            self.b.switch_to_block(not_cached);
+            let construct = self.b.create_block();
+            let is_def =
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_STRUCT_DEF as i64);
+            self.b.ins().brif(is_def, construct, &[], slow, &[]);
+
+            self.b.switch_to_block(construct);
+            let def = self.b.ins().stack_addr(I64, self.scratch[0], 0);
+            self.store_value_at(def, callee);
+            let unused = self.b.ins().stack_addr(I64, self.scratch[1], 0);
+            let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
+            let status = self.call_helper_with(Helper::Construct, ip, 0, [def, unused, out]);
+            let made = self.b.create_block();
+            self.b.ins().brif(status, slow, &[], made, &[]);
+            self.b.switch_to_block(made);
+            let (tag, payload) = self.load_value(out);
+            self.b.ins().jump(merge, &[tag, payload]);
+        }
 
         // Through the runtime, with the arguments on top of the stack.
         self.b.switch_to_block(slow);
@@ -2581,7 +2740,7 @@ impl<'a> Gen<'a> {
             ty: Ty::Any,
         };
         self.f.depth = depth - above - argc_slots;
-        self.push(result);
+        result
     }
 
     /// A collection of the top `slots` operands, built by `helper`.
@@ -2612,15 +2771,36 @@ impl<'a> Gen<'a> {
 
     /// `return callee(args)`. A call of the running function itself reuses
     /// the frame: the arguments become its locals and the code starts over,
-    /// a loop. Any other callee goes through the interpreter.
+    /// a loop. Any other callee is called as usual, and what it returns
+    /// returned, unless the stack is deep: then the interpreter makes the
+    /// call in the running frame's place, so that a chain of tail calls
+    /// (mutual recursion) runs in bounded space.
     fn tail_call(&mut self, ip: usize, argc: u32) {
-        let argc = argc as usize;
-        let exit = self.exit(ip);
-        if argc != self.f.arity || needs_frame(self.f.code.opcodes(), self.f.an) {
-            self.b.ins().jump(exit, &[]);
-            return;
-        }
         let callee = self.operand(ip, 0);
+        let generic = self.b.create_block();
+        if argc as usize == self.f.arity && !needs_frame(self.f.code.opcodes(), self.f.an) {
+            self.tail_call_self(ip, callee, argc as usize, generic);
+        } else {
+            self.b.ins().jump(generic, &[]);
+        }
+        self.b.switch_to_block(generic);
+        let deep = self.b.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            self.f.base,
+            TAIL_CALL_STACK_LIMIT as i64,
+        );
+        let exit = self.exit(ip);
+        let call = self.b.create_block();
+        self.b.ins().brif(deep, exit, &[], call, &[]);
+        self.b.switch_to_block(call);
+        let cache = self.f.caches[ip] + CALL_CACHE_SIZE;
+        let result = self.call_result(ip, cache, callee, argc, 1);
+        self.return_value(result);
+    }
+
+    /// The part of `tail_call` that restarts the code when `callee` is the
+    /// running function, going to `generic` otherwise.
+    fn tail_call_self(&mut self, ip: usize, callee: V, argc: usize, generic: Block) {
         let args: Vec<V> = (0..argc)
             .map(|index| self.operand(ip, argc - index))
             .collect();
@@ -2654,7 +2834,7 @@ impl<'a> Gen<'a> {
         );
         let reusable = self.b.ins().icmp_imm(IntCC::Equal, status, 0);
         let reusable = self.b.ins().band(reusable, unbound);
-        self.b.ins().brif(reusable, fast, &[], exit, &[]);
+        self.b.ins().brif(reusable, fast, &[], generic, &[]);
 
         // The arguments must have the types the code starts with.
         self.b.switch_to_block(fast);
@@ -2679,7 +2859,7 @@ impl<'a> Gen<'a> {
         let restart = self.b.create_block();
         match ok {
             Some(ok) => {
-                self.b.ins().brif(ok, restart, &[], exit, &[]);
+                self.b.ins().brif(ok, restart, &[], generic, &[]);
             }
             None => {
                 self.b.ins().jump(restart, &[]);
@@ -3032,13 +3212,13 @@ impl<'a> Gen<'a> {
     ) {
         let layout = self.heap.expect("heap layout");
         let is_list = self.has_tag(receiver, Value::TAG_LIST);
-        let lists = self.b.ins().load(I64, TRUSTED, self.ctx, offset::LISTS);
+        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
         match method {
             ListMethod::Len => {
                 let is_tuple = self.has_tag(receiver, Value::TAG_TUPLE);
                 let sequence = self.b.ins().bor(is_list, is_tuple);
                 self.continue_if(sequence, generic);
-                let tuples = self.b.ins().load(I64, TRUSTED, self.ctx, offset::TUPLES);
+                let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
                 let arena = self.b.ins().select(is_list, lists, tuples);
                 let items = self.arena_object(
                     arena,
@@ -3047,7 +3227,7 @@ impl<'a> Gen<'a> {
                     receiver.payload,
                     generic,
                 );
-                let len = self.b.ins().load(I64, TRUSTED, items, layout.values.len);
+                let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
                 let tag = self.b.ins().iconst(I64, Value::TAG_INT as i64);
                 self.b.ins().jump(merge, &[tag, len]);
             }
@@ -3063,16 +3243,16 @@ impl<'a> Gen<'a> {
                 );
                 self.check_writable(items, layout.sequence_entry, generic);
                 let values = layout.values;
-                let len = self.b.ins().load(I64, TRUSTED, items, values.len);
-                let capacity = self.b.ins().load(I64, TRUSTED, items, values.cap);
+                let len = self.b.ins().load(I64, HEAP, items, values.len);
+                let capacity = self.b.ins().load(I64, HEAP, items, values.cap);
                 let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
                 self.continue_if(room, generic);
-                let data = self.b.ins().load(I64, TRUSTED, items, values.ptr);
+                let data = self.b.ins().load(I64, HEAP, items, values.ptr);
                 let offset = self.b.ins().imul_imm(len, i64::from(VALUE_SIZE));
                 let slot = self.b.ins().iadd(data, offset);
                 self.store_value_at(slot, value);
                 let new_len = self.b.ins().iadd_imm(len, 1);
-                self.b.ins().store(TRUSTED, new_len, items, values.len);
+                self.b.ins().store(HEAP, new_len, items, values.len);
                 let tag = self.b.ins().iconst(I64, Value::TAG_VOID as i64);
                 let payload = self.b.ins().iconst(I64, 0);
                 self.b.ins().jump(merge, &[tag, payload]);
@@ -3128,7 +3308,37 @@ impl<'a> Gen<'a> {
 
     fn load_global(&mut self, ip: usize, index: u32) {
         let value = self.global_value(ip, index);
+        let value = self.speculate(ip, value);
         self.push(value);
+    }
+
+    /// `value`, which instruction `ip` read, with the type the code assumes
+    /// it has (see `analysis::speculated`), checked: if it has another, the
+    /// guess is counted as wrong and the interpreter runs the instruction.
+    /// The instruction's operands must still be in place.
+    fn speculate(&mut self, ip: usize, value: V) -> V {
+        let Some(ty) = super::analysis::speculated(&self.f.code.view(), ip) else {
+            return value;
+        };
+        if value.ty == ty {
+            return value;
+        }
+        let tag = ty.tag().expect("a guessed type has a tag");
+        let matches = self.b.ins().icmp_imm(IntCC::Equal, value.tag, tag as i64);
+        let wrong = self.b.create_block();
+        let right = self.b.create_block();
+        self.b.ins().brif(matches, right, &[], wrong, &[]);
+
+        self.b.switch_to_block(wrong);
+        let counter = self.b.ins().iconst(I64, self.misspeculations);
+        let count = self.b.ins().load(I32, TRUSTED, counter, 0);
+        let count = self.b.ins().iadd_imm(count, 1);
+        self.b.ins().store(TRUSTED, count, counter, 0);
+        let exit = self.exit(ip);
+        self.b.ins().jump(exit, &[]);
+
+        self.b.switch_to_block(right);
+        V { ty, ..value }
     }
 
     fn global_value(&mut self, ip: usize, index: u32) -> V {
@@ -3205,18 +3415,25 @@ fn float_cc(op: BinaryOp) -> Option<FloatCC> {
     })
 }
 
-/// The address of each call site's cache, by instruction (0 elsewhere).
+/// The address of each call site's (first) cache, by instruction (0
+/// elsewhere).
 fn cache_addresses(code: &CodeImage, first: i64) -> Vec<i64> {
-    let size = std::mem::size_of::<CallCache>() as i64;
-    let mut next = 0;
+    let mut next = first;
     code.opcodes()
         .iter()
-        .map(|&op| {
-            if !is_call_site(op) {
-                return 0;
+        .map(|&op| match caches_at(op) {
+            0 => 0,
+            count => {
+                let address = next;
+                next += count as i64 * CALL_CACHE_SIZE;
+                address
             }
-            next += 1;
-            first + (next - 1) * size
         })
         .collect()
 }
+
+/// The stack index past which a frame's tail calls of other functions are
+/// made by the interpreter, in the frame's place (see `tail_call`).
+const TAIL_CALL_STACK_LIMIT: usize = 1 << 14;
+
+const CALL_CACHE_SIZE: i64 = std::mem::size_of::<CallCache>() as i64;

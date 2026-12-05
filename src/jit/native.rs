@@ -95,6 +95,11 @@ pub struct CallCache {
 /// The shape a field access found last, and the slot of the field there
 /// (see `structs::Shape`). Native code checks the instance's shape and the
 /// field name against it, and reads the slot without searching.
+///
+/// A store that adds a field also remembers the shape it added it to and
+/// the shape that resulted, so the next instance built alike gains the
+/// field in place: the new value goes in the next slot, and the instance
+/// takes the new shape.
 #[repr(C)]
 #[derive(Default)]
 pub struct FieldCache {
@@ -102,6 +107,11 @@ pub struct FieldCache {
     pub shape: usize,
     pub name: u64,
     pub slot: u64,
+    /// The shape a field was added to (0 when none), the name added, and
+    /// the shape after.
+    pub add_from: usize,
+    pub add_name: u64,
+    pub add_to: usize,
 }
 
 /// How a call site's callee is identified and where its frame starts.
@@ -211,6 +221,9 @@ pub mod offset {
     pub const FIELD_CACHE_SHAPE: i32 = offset_of!(FieldCache, shape) as i32;
     pub const FIELD_CACHE_NAME: i32 = offset_of!(FieldCache, name) as i32;
     pub const FIELD_CACHE_SLOT: i32 = offset_of!(FieldCache, slot) as i32;
+    pub const FIELD_CACHE_ADD_FROM: i32 = offset_of!(FieldCache, add_from) as i32;
+    pub const FIELD_CACHE_ADD_NAME: i32 = offset_of!(FieldCache, add_name) as i32;
+    pub const FIELD_CACHE_ADD_TO: i32 = offset_of!(FieldCache, add_to) as i32;
 }
 
 /// How native code returned.
@@ -334,6 +347,15 @@ pub enum Helper {
     /// `*c = iter(*a)`. Fails, changing nothing, for a struct instance,
     /// whose `iter` method the interpreter runs in a frame.
     GetIter,
+    /// `*c =` a new instance of struct definition `*a`, called with no
+    /// arguments. Returns 1, changing nothing, if the definition has an
+    /// `init` method (call it with `Call`).
+    Construct,
+    /// `(*a)[name] = *c`, where `*b` holds the address of the instruction's
+    /// `FieldCache` in place of its tag and the name in its payload. Fills
+    /// the cache's `add_*` entries when the store added a field and moved
+    /// the instance from one shape to another.
+    AddField,
 }
 
 pub type HelperFn =
@@ -392,6 +414,9 @@ pub struct CompiledCode {
     /// the interpreter, it makes a frame for one.
     pub inlined: Box<[Rc<VmFunction>]>,
     guard_failures: Cell<u32>,
+    /// How often the types the code assumed values read have were wrong
+    /// (see `analysis::speculated`); the code counts them itself.
+    pub misspeculations: Box<Cell<u32>>,
 }
 
 impl CompiledCode {
@@ -422,6 +447,7 @@ impl CompiledCode {
             field_caches: Box::default(),
             inlined: Box::default(),
             guard_failures: Cell::new(0),
+            misspeculations: Box::default(),
         }
     }
 
@@ -457,6 +483,10 @@ pub struct CodeJit {
     /// it, and its call caches with it, so it is kept.
     retired: RefCell<Vec<Rc<CompiledCode>>>,
     entry_types: RefCell<Option<Vec<super::analysis::Ty>>>,
+    /// The types of the values instructions that read them (fields,
+    /// elements, globals) produced while the code was profiled, by
+    /// instruction; `Bottom` where none ran. Native code assumes them.
+    results: RefCell<Vec<super::analysis::Ty>>,
 }
 
 impl CodeJit {
@@ -530,6 +560,28 @@ impl CodeJit {
 
     pub fn entry_types(&self) -> Option<Vec<super::analysis::Ty>> {
         self.entry_types.borrow().clone()
+    }
+
+    /// Whether the interpreter profiles the code for native code: it is
+    /// within `profile` runs of `threshold`, and not compiled yet.
+    #[inline]
+    pub fn profiling(&self, threshold: u32, profile: u32) -> bool {
+        !self.active.get()
+            && !self.failed.get()
+            && self.hotness.get().saturating_add(profile) >= threshold
+    }
+
+    /// Record the type of the value instruction `ip` produced.
+    pub fn observe_result(&self, ip: usize, ty: super::analysis::Ty) {
+        let mut results = self.results.borrow_mut();
+        if results.len() <= ip {
+            results.resize(ip + 1, super::analysis::Ty::Bottom);
+        }
+        results[ip] = results[ip].join(ty);
+    }
+
+    pub fn result_types(&self) -> Vec<super::analysis::Ty> {
+        self.results.borrow().clone()
     }
 }
 

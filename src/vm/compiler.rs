@@ -49,6 +49,10 @@ pub struct BytecodeEmitter<'a, 'h> {
     /// cannot be a tail call: it would discard the frame whose handler
     /// must catch what the callee throws.
     try_depth: usize,
+    /// Top-level `let`s further down the program. Their global slots are
+    /// reserved up front so function bodies can use them (functions run
+    /// later); top-level code may not use one before its `let`.
+    undeclared_lets: FxHashSet<String>,
 }
 
 struct LoopContext {
@@ -73,6 +77,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             captured_slots: FxHashSet::default(),
             debug_info: false,
             try_depth: 0,
+            undeclared_lets: FxHashSet::default(),
         }
     }
 
@@ -123,6 +128,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             captured_slots: FxHashSet::default(),
             debug_info: false,
             try_depth: 0,
+            undeclared_lets: FxHashSet::default(),
         }
     }
 
@@ -638,7 +644,11 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 } else if let Some(index) = self.ensure_upvalue(&name) {
                     self.instructions
                         .push(Instruction::new(Opcode::LoadUpvalue(index), span));
-                } else if let Some(index) = self.instructions.resolve_global_index(&name) {
+                } else if let Some(index) = self
+                    .instructions
+                    .resolve_global_index(&name)
+                    .filter(|_| !self.undeclared_lets.contains(&name))
+                {
                     let opcode = match index {
                         0 => Opcode::LoadGlobal0,
                         1 => Opcode::LoadGlobal1,
@@ -705,7 +715,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 let is_global = self.depth == 0;
 
                 if is_global {
-                    if self.instructions.resolve_global_index(&name).is_some() {
+                    if self.instructions.resolve_global_index(&name).is_some()
+                        && !self.undeclared_lets.contains(&name)
+                    {
                         return Err(self.redefined_variable(name, span));
                     }
                 } else {
@@ -776,20 +788,23 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     Global(u32),
                 }
 
-                let target = if let Some(index) =
-                    self.instructions.resolve_local_index(name.value())
-                {
-                    Target::Local(index as u32)
-                } else if let Some(index) = self.ensure_upvalue(name.value()) {
-                    Target::Upvalue(index)
-                } else if let Some(index) = self.instructions.resolve_global_index(name.value()) {
-                    Target::Global(index as u32)
-                } else {
-                    return Err(Box::new(WalrusError::UndefinedVariable {
-                        name: name.value().to_string(),
-                        context: self.source_ref.error_context(span),
-                    }));
-                };
+                let target =
+                    if let Some(index) = self.instructions.resolve_local_index(name.value()) {
+                        Target::Local(index as u32)
+                    } else if let Some(index) = self.ensure_upvalue(name.value()) {
+                        Target::Upvalue(index)
+                    } else if let Some(index) = self
+                        .instructions
+                        .resolve_global_index(name.value())
+                        .filter(|_| !self.undeclared_lets.contains(name.value()))
+                    {
+                        Target::Global(index as u32)
+                    } else {
+                        return Err(Box::new(WalrusError::UndefinedVariable {
+                            name: name.value().to_string(),
+                            context: self.source_ref.error_context(span),
+                        }));
+                    };
 
                 // Optimization: use specialized increment/decrement opcodes for local variables
                 if let Target::Local(index) = target {
@@ -1000,6 +1015,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                             ));
 
                             let method_key = self.heap.intern(&method_name);
+                            if method_name == "init" {
+                                struct_def.set_init(method_key);
+                            }
                             struct_def.add_method(method_key, func);
                         }
                         other => {
@@ -1170,7 +1188,8 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
         Ok(())
     }
 
-    /// Pre-register top-level declarations (functions, structs) for forward references.
+    /// Pre-register top-level declarations (functions, structs and `let`s)
+    /// for forward references.
     /// This is called in Pass 1 before the main compilation Pass 2.
     fn pre_register_declarations(&mut self, node: &Node) -> WalrusResult<()> {
         match node.kind() {
@@ -1185,6 +1204,13 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 // Functions and structs are global declarations. Async functions
                 // reserve their names before async code generation lands.
                 self.instructions.push_global(name.clone());
+            }
+            NodeKind::Assign(name, _) if self.depth == 0 => {
+                if self.instructions.resolve_global_index(name).is_some() {
+                    return Err(self.redefined_variable(name.clone(), *node.span()));
+                }
+                self.instructions.push_global(name.clone());
+                self.undeclared_lets.insert(name.clone());
             }
             _ => {
                 // Other node types don't need pre-registration
@@ -1220,11 +1246,15 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
     }
 
     fn define_global_variable(&mut self, name: String, span: Span) -> WalrusResult<()> {
-        if self.instructions.resolve_global_index(&name).is_some() {
+        let index = if self.undeclared_lets.remove(&name) {
+            self.instructions
+                .resolve_global_index(&name)
+                .expect("reserved by pre_register_declarations") as u32
+        } else if self.instructions.resolve_global_index(&name).is_some() {
             return Err(self.redefined_variable(name, span));
-        }
-
-        let index = self.instructions.push_global(name);
+        } else {
+            self.instructions.push_global(name)
+        };
 
         self.instructions
             .push(Instruction::new(Opcode::StoreGlobal(index), span));
@@ -1415,6 +1445,11 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
         if is_tail_call {
             self.instructions
                 .push(Instruction::new(Opcode::TailCall(arg_len as u32), span));
+            // The interpreter never gets here, but native code makes a tail
+            // call as a call: if the callee then continues in the
+            // interpreter, the caller resumes here and returns the result.
+            self.instructions
+                .push(Instruction::new(Opcode::Return, span));
         } else {
             self.instructions
                 .push(Instruction::new(Opcode::Call(arg_len as u32), span));

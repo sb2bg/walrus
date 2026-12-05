@@ -165,6 +165,9 @@ impl<'a> VM<'a> {
                 for (name, method) in original.methods().iter() {
                     rebound.add_method(name, rebind(method));
                 }
+                if let Some(init) = original.init_name() {
+                    rebound.set_init(init);
+                }
                 Ok(self.heap.push(HeapValue::StructDef(rebound)))
             }
             _ => Ok(value),

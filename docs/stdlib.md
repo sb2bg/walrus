@@ -77,7 +77,7 @@ io.file_close(reader);
 | Function            | Description                                          |
 | ------------------- | ---------------------------------------------------- |
 | `sys.env_get(name)` | Get environment variable (returns `void` if not set) |
-| `sys.args()`        | Get command line arguments as a list                 |
+| `sys.args()`        | The script's path, then its arguments, as a list     |
 | `sys.cwd()`         | Get current working directory                        |
 | `sys.exit(code)`    | Exit the program with the given status code          |
 
