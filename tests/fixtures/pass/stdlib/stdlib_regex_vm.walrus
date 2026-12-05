@@ -1,0 +1,17 @@
+import "std/regex";
+
+println(regex.is_match("^h.llo$", "hello"));
+println(regex.is_match("^h.llo$", "hello!"));
+let m = regex.find("(\\d+)-(\\d+)(x)?", "é 12-34");
+println([m["text"], m["start"], m["end"], m["groups"]]);
+println(regex.find("z", "abc"));
+println(regex.find_all(r"\w+", "one two  three").map(: m { return m["start"]; }));
+println(regex.replace(r"(?P<user>\w+)@(\w+)", "me@x you@y", "${user} at $2"));
+println(regex.split(r"\s*,\s*", "a , b,c"));
+println(regex.escape("1+1=2?"));
+println(regex.is_match(regex.escape("a.b"), "axb"));
+try {
+    regex.is_match("(", "x");
+} catch e {
+    println("invalid pattern");
+}

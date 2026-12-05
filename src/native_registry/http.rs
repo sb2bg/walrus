@@ -426,16 +426,8 @@ fn native_http_read_request(vm: &mut VM<'_>, args: &[Value], span: Span) -> Walr
     }
     let max_body_bytes = max_body_bytes as usize;
 
-    let stream = crate::stdlib::shared_tcp_stream(stream_handle).ok_or_else(|| {
-        WalrusError::GenericError {
-            message: format!("http.read_request: invalid stream handle {stream_handle}"),
-        }
-    })?;
-
-    Ok(vm.spawn_io(move || {
-        let outcome = crate::stdlib::http_read_request_from_shared_stream(&stream, max_body_bytes)?;
-        Ok(crate::value::IoResult::HttpOutcome(
-            crate::stdlib::http_outcome_to_io(outcome),
-        ))
-    }))
+    vm.socket_io(
+        stream_handle,
+        crate::stdlib::SocketOp::ReadRequest(max_body_bytes),
+    )
 }

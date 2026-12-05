@@ -92,6 +92,18 @@ pub struct CallCache {
     pub retired: Vec<Rc<VmFunction>>,
 }
 
+/// The shape a field access found last, and the slot of the field there
+/// (see `structs::Shape`). Native code checks the instance's shape and the
+/// field name against it, and reads the slot without searching.
+#[repr(C)]
+#[derive(Default)]
+pub struct FieldCache {
+    /// The address of the shape; 0 when empty. Shapes are never freed.
+    pub shape: usize,
+    pub name: u64,
+    pub slot: u64,
+}
+
 /// How a call site's callee is identified and where its frame starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
@@ -162,7 +174,7 @@ impl Default for CallCache {
 
 /// Offsets of the fields native code uses.
 pub mod offset {
-    use super::{CallCache, JitContext, PendingFrame};
+    use super::{CallCache, FieldCache, JitContext, PendingFrame};
     use std::mem::offset_of;
 
     pub const STACK: i32 = offset_of!(JitContext, stack) as i32;
@@ -194,6 +206,11 @@ pub mod offset {
     pub const CACHE_FUNCTION: i32 = offset_of!(CallCache, function) as i32;
     pub const CACHE_FRAME_SIZE: i32 = offset_of!(CallCache, frame_size) as i32;
     pub const CACHE_STACK_NEEDED: i32 = offset_of!(CallCache, stack_needed) as i32;
+
+    pub const FIELD_CACHE_SIZE: i32 = std::mem::size_of::<FieldCache>() as i32;
+    pub const FIELD_CACHE_SHAPE: i32 = offset_of!(FieldCache, shape) as i32;
+    pub const FIELD_CACHE_NAME: i32 = offset_of!(FieldCache, name) as i32;
+    pub const FIELD_CACHE_SLOT: i32 = offset_of!(FieldCache, slot) as i32;
 }
 
 /// How native code returned.
@@ -368,6 +385,9 @@ pub struct CompiledCode {
     pub needs_frame: bool,
     /// One cache per call site, which the code addresses directly.
     pub call_caches: Box<[CallCache]>,
+    /// One cache per instruction of the code and of the functions inlined
+    /// into it, for field accesses; the code addresses them directly.
+    pub field_caches: Box<[FieldCache]>,
     /// The functions inlined into the code: when inlined code falls back to
     /// the interpreter, it makes a frame for one.
     pub inlined: Box<[Rc<VmFunction>]>,
@@ -399,6 +419,7 @@ impl CompiledCode {
             generic,
             needs_frame,
             call_caches,
+            field_caches: Box::default(),
             inlined: Box::default(),
             guard_failures: Cell::new(0),
         }

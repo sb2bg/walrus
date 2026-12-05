@@ -1,0 +1,36 @@
+import "std/fs";
+import "std/path";
+import "std/io";
+import "std/sys";
+
+let root = path.join([sys.env_get("WALRUS_TEST_TMP"), "fs_case"]);
+println(fs.exists(root));
+fs.mkdir(path.join([root, "nested", "deeper"]));
+fs.mkdir(root);
+println(fs.is_dir(root));
+
+let file = path.join([root, "notes.txt"]);
+io.write_file(file, "hello");
+println([fs.is_file(file), fs.is_dir(file), fs.size(file)]);
+println(fs.modified(file) > 1700000000);
+println(fs.copy(file, path.join([root, "copy.txt"])));
+fs.rename(path.join([root, "copy.txt"]), path.join([root, "moved.txt"]));
+println(fs.list_dir(root));
+fs.remove(path.join([root, "moved.txt"]));
+fs.remove(path.join([root, "nested", "deeper"]));
+println(fs.list_dir(root));
+try {
+    fs.size(path.join([root, "missing"]));
+} catch e {
+    println("missing file");
+}
+
+println(path.basename("dir/archive.tar.gz"));
+println(path.extension("dir/archive.tar.gz"));
+println(path.stem("dir/archive.tar.gz"));
+println(path.dirname("dir/archive.tar.gz"));
+println([path.dirname("file"), path.extension("Makefile"), path.basename("/")]);
+println(path.normalize("a/./b/../c"));
+println(path.normalize("a/.."));
+println(path.is_absolute(path.absolute("x")));
+println(path.basename(path.absolute("x/./y/..")));

@@ -1,0 +1,55 @@
+// Collections free young objects only, until the old generation has grown
+// enough. Old objects that come to refer to young ones must keep them
+// alive: each kind of container is made old first, then given new objects
+// while collections run, in the interpreter and in native code.
+import "std/core" as core;
+import "std/async" as asyncx;
+
+core.gc_threshold(16);
+
+struct Box {
+    fn new : v { let b = Box(); b.v = v; return b; }
+}
+
+let list = [];
+let dict = {};
+let box = Box.new([]);
+let cell = [0];
+let counter = 0;
+let bump = : { counter = counter + 1; counter = [counter]; counter = counter[0]; };
+let ch = asyncx.channel();
+
+// Let everything above survive a few collections: it is old now.
+for i in 0..200 { let junk = [i, [i]]; }
+
+fn fill : list, dict, box, cell, n {
+    for i in 0..n {
+        list.push([i, f"item {i}"]);
+        dict[f"k{i % 50}"] = [i];
+        box.v = [i, box.v];
+        cell[0] = {"at": [i]};
+        let junk = [i, i, i];
+    }
+}
+
+fill(list, dict, box, cell, 3000);
+for i in 0..100 { asyncx.send(ch[0], [i, f"msg {i}"]); bump(); }
+for i in 0..200 { let junk2 = [i, [i]]; }
+
+let total = 0;
+for item in list { total = total + item[0]; }
+println(total);
+println(list[2999][1]);
+println(dict["k7"][0]);
+let depth = 0;
+let node = box.v;
+while node != [] { depth = depth + 1; node = node[1]; }
+println(depth);
+println(cell[0]["at"][0]);
+println(counter);
+let received = 0;
+for i in 0..100 { received = received + (await asyncx.recv(ch[1]))[0]; }
+println(received);
+let stats = core.gc();
+println(stats["objects_after"] > 3000);
+println(core.heap_stats()["full_collections"] >= 1);

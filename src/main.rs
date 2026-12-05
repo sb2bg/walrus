@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{backtrace, panic};
 
-use clap::Parser as ClapParser;
+use clap::{Parser as ClapParser, Subcommand};
 use log::{LevelFilter, trace};
 use simplelog::SimpleLogger;
 
@@ -10,6 +10,8 @@ use walrus::WalrusResult;
 use walrus::error::WalrusError;
 use walrus::package;
 use walrus::program::{JitOpts, Opts, Program};
+
+mod fmt;
 
 #[cfg(not(feature = "dhat-heap"))]
 #[global_allocator]
@@ -21,8 +23,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 #[derive(ClapParser, Debug)]
-#[clap(author, version, about, long_about = None)]
+#[clap(author, version, about, long_about = None, args_conflicts_with_subcommands = true)]
 struct Args {
+    #[clap(subcommand)]
+    command: Option<Command>,
+
     #[clap(help = "The script file to run", index = 1)]
     file: Option<PathBuf>,
 
@@ -68,6 +73,21 @@ struct Args {
     sync_lock: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Format Walrus source files in place
+    Fmt {
+        /// Files or directories (searched for .walrus files); the current
+        /// directory if none
+        paths: Vec<PathBuf>,
+
+        /// Change nothing; list the files that are not formatted and fail if
+        /// there are any
+        #[clap(long)]
+        check: bool,
+    },
+}
+
 fn main() -> ExitCode {
     panic::set_hook(Box::new(|err| {
         eprintln!(
@@ -83,7 +103,12 @@ fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
-    match try_main() {
+    let mut args = Args::parse();
+    if let Some(Command::Fmt { paths, check }) = args.command.take() {
+        return fmt::run(paths, check);
+    }
+
+    match try_main(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!();
@@ -95,9 +120,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn try_main() -> WalrusResult<()> {
-    let args = Args::parse();
-
+fn try_main(args: Args) -> WalrusResult<()> {
     if args.sync_lock {
         let cwd =
             std::env::current_dir().map_err(|source| Box::new(WalrusError::IOError { source }))?;

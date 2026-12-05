@@ -1,0 +1,154 @@
+// Struct instances share shapes when their fields were added in the same
+// order; field accesses remember the slot for a shape. Hot code reads
+// instances of several shapes at one site, adds fields as it goes, and
+// fills an instance past the point where it keeps its own field names.
+
+struct Point {
+    fn new : x, y { let p = Point(); p.x = x; p.y = y; return p; }
+    fn sum : self { return self.x + self.y; }
+}
+
+fn shapes : n {
+    let a = Point.new(1, 2);
+    let b = Point();
+    b.y = 20;
+    b.x = 10;
+    let c = Point.new(100, 200);
+    c.z = 1000;
+    let total = 0;
+    for i in 0..n {
+        let p = a;
+        if i % 3 == 1 { p = b; }
+        if i % 3 == 2 { p = c; }
+        total = total + p.x + p.y + p.sum();
+        p.x = p.x + 1;
+    }
+    return [total, a.x, b.x, c.x, c.z];
+}
+
+// More fields than a shape holds: the instance keeps its own names.
+fn grow : n {
+    let r = Point();
+    r.f0 = 0;
+    r.f1 = 1;
+    r.f2 = 2;
+    r.f3 = 3;
+    r.f4 = 4;
+    r.f5 = 5;
+    r.f6 = 6;
+    r.f7 = 7;
+    r.f8 = 8;
+    r.f9 = 9;
+    r.f10 = 10;
+    r.f11 = 11;
+    r.f12 = 12;
+    r.f13 = 13;
+    r.f14 = 14;
+    r.f15 = 15;
+    r.f16 = 16;
+    r.f17 = 17;
+    r.f18 = 18;
+    r.f19 = 19;
+    r.f20 = 20;
+    r.f21 = 21;
+    r.f22 = 22;
+    r.f23 = 23;
+    r.f24 = 24;
+    r.f25 = 25;
+    r.f26 = 26;
+    r.f27 = 27;
+    r.f28 = 28;
+    r.f29 = 29;
+    r.f30 = 30;
+    r.f31 = 31;
+    r.f32 = 32;
+    r.f33 = 33;
+    r.f34 = 34;
+    r.f35 = 35;
+    r.f36 = 36;
+    r.f37 = 37;
+    r.f38 = 38;
+    r.f39 = 39;
+    r.f40 = 40;
+    r.f41 = 41;
+    r.f42 = 42;
+    r.f43 = 43;
+    r.f44 = 44;
+    r.f45 = 45;
+    r.f46 = 46;
+    r.f47 = 47;
+    r.f48 = 48;
+    r.f49 = 49;
+    r.f50 = 50;
+    r.f51 = 51;
+    r.f52 = 52;
+    r.f53 = 53;
+    r.f54 = 54;
+    r.f55 = 55;
+    r.f56 = 56;
+    r.f57 = 57;
+    r.f58 = 58;
+    r.f59 = 59;
+    r.f60 = 60;
+    r.f61 = 61;
+    r.f62 = 62;
+    r.f63 = 63;
+    r.f64 = 64;
+    r.f65 = 65;
+    r.f66 = 66;
+    r.f67 = 67;
+    r.f68 = 68;
+    r.f69 = 69;
+    r.f70 = 70;
+    r.f71 = 71;
+    r.f72 = 72;
+    r.f73 = 73;
+    r.f74 = 74;
+    r.f75 = 75;
+    r.f76 = 76;
+    r.f77 = 77;
+    r.f78 = 78;
+    r.f79 = 79;
+    r.f80 = 80;
+    r.f81 = 81;
+    r.f82 = 82;
+    r.f83 = 83;
+    r.f84 = 84;
+    r.f85 = 85;
+    r.f86 = 86;
+    r.f87 = 87;
+    r.f88 = 88;
+    r.f89 = 89;
+    r.f90 = 90;
+    r.f91 = 91;
+    r.f92 = 92;
+    r.f93 = 93;
+    r.f94 = 94;
+    r.f95 = 95;
+    r.f96 = 96;
+    r.f97 = 97;
+    r.f98 = 98;
+    r.f99 = 99;
+    let total = 0;
+    for round in 0..n { total = total + r.f0 + r.f7 + r.f14 + r.f21 + r.f28 + r.f35 + r.f42 + r.f49 + r.f56 + r.f63 + r.f70 + r.f77 + r.f84 + r.f91 + r.f98; }
+    r.f3 = -3;
+    return [total, r.f3, r.f99];
+}
+
+fn late : n {
+    let total = 0;
+    for i in 0..n {
+        let p = Point.new(i, i);
+        if i % 2 == 0 { p.w = 1; }
+        total = total + p.y;
+        if i % 2 == 0 { total = total + p.w; }
+    }
+    return total;
+}
+
+println(shapes(3000));
+println(grow(100));
+println(late(3000));
+let p = Point.new(1, 2);
+p.extra = "e";
+println(p);

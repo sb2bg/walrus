@@ -6,15 +6,15 @@ use tower_lsp::jsonrpc::{Error as JsonRpcError, ErrorCode, Result};
 use tower_lsp::lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
     DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlight, DocumentHighlightKind,
-    DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
-    HoverProviderCapability, InitializeParams, InitializeResult, InsertTextFormat, Location,
-    MarkupContent, MarkupKind, MessageType, OneOf, ParameterInformation, ParameterLabel, Position,
-    PrepareRenameResponse, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation,
-    SymbolKind as LspSymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
-    WorkspaceEdit,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
+    DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, DocumentSymbol,
+    DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
+    InitializeParams, InitializeResult, InsertTextFormat, Location, MarkupContent, MarkupKind,
+    MessageType, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
+    Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities, SignatureHelp,
+    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolKind as LspSymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 use walrus::lsp_support::{
@@ -26,7 +26,7 @@ use walrus::span::Span;
 const KEYWORDS: &[&str] = &[
     "let", "fn", "struct", "return", "if", "else", "while", "for", "in", "break", "continue",
     "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await", "and",
-    "or", "not", "start", "end", "print", "println",
+    "or", "not", "print", "println",
 ];
 
 struct BuiltinInfo {
@@ -99,6 +99,7 @@ impl LanguageServer for Backend {
                     work_done_progress_options: Default::default(),
                 })),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
                 signature_help_provider: Some(SignatureHelpOptions {
                     trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
@@ -555,6 +556,24 @@ impl LanguageServer for Backend {
         let symbols = build_document_symbols(&doc.analysis, &doc.text);
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
     }
+
+    /// `walrus fmt` on the open document. A document that does not parse
+    /// is left as it is (its diagnostics already say why).
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        let uri = &params.text_document.uri;
+        let docs = self.docs.read().await;
+        let Some(doc) = docs.get(uri) else {
+            return Ok(None);
+        };
+        let Ok(formatted) = walrus::format::format_checked(&doc.text, uri.path()) else {
+            return Ok(None);
+        };
+        if formatted == doc.text {
+            return Ok(Some(Vec::new()));
+        }
+        let whole = span_to_range(&doc.text, Span::unknown(0, doc.text.len()));
+        Ok(Some(vec![TextEdit::new(whole, formatted)]))
+    }
 }
 
 fn completion_for_definition(definition: &Definition) -> CompletionItem {
@@ -695,8 +714,6 @@ fn keyword_docs(keyword: &str) -> Option<&'static str> {
         "true" => Some("Boolean true literal."),
         "false" => Some("Boolean false literal."),
         "void" => Some("Void literal value."),
-        "start" => Some("Starts a test-style block."),
-        "end" => Some("Ends a test-style block."),
         "print" => Some("Prints a value without a newline."),
         "println" => Some("Prints a value with a newline."),
         _ => None,

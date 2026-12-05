@@ -36,9 +36,10 @@ pub enum IoHttpOutcome {
 /// Result of a background I/O operation, sent from a worker thread back to the VM thread.
 pub enum IoResult {
     Stream(std::net::TcpStream),
-    Listener(std::net::TcpListener),
     Bytes(Vec<u8>),
     ByteCount(usize),
+    /// A socket the event loop took over (see `stdlib::net`).
+    Handle(i64),
     HttpOutcome(IoHttpOutcome),
     Void,
 }
@@ -89,6 +90,9 @@ pub enum AsyncTask {
     /// A background I/O operation running on a worker thread.
     /// Resolves when the worker sends a result through the channel.
     Channel(IoChannel),
+    /// A socket operation parked on the event loop, which completes the
+    /// task when the socket is ready (see `stdlib::net`).
+    Socket,
     /// Waiting for a value from a user-facing async channel.
     UserRecv {
         channel: ChannelKey,
@@ -109,6 +113,7 @@ impl AsyncTask {
             | AsyncTask::Race { .. }
             | AsyncTask::AllSettled { .. }
             | AsyncTask::Channel(_)
+            | AsyncTask::Socket
             | AsyncTask::UserRecv { .. } => "pending",
             AsyncTask::Ready(_) => "ready",
             AsyncTask::Failed(_) => "failed",
@@ -268,6 +273,15 @@ const _: () = assert!(std::mem::size_of::<crate::WalrusResult<Value>>() == 16);
 const _: () = assert!(std::mem::size_of::<Option<TaskKey>>() == 8);
 
 impl Value {
+    /// Whether the value refers to a heap object.
+    #[inline]
+    pub fn is_reference(self) -> bool {
+        !matches!(
+            self,
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Void
+        )
+    }
+
     pub fn is_hashable_key(self) -> bool {
         matches!(
             self,

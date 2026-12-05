@@ -34,6 +34,10 @@ pub enum NodeKind {
     Assign(String, Box<Node>),
     Reassign(Spanned<String>, Box<Node>, Opcode),
     IndexAssign(Box<Node>, Box<Node>, Box<Node>),
+    /// `object[index] op= value`: the object and index are evaluated once.
+    IndexUpdate(Box<Node>, Box<Node>, Opcode, Box<Node>),
+    /// `object.member op= value`: the object is evaluated once.
+    MemberUpdate(Box<Node>, Spanned<String>, Opcode, Box<Node>),
     FunctionCall(Box<Node>, Vec<Node>),
     Index(Box<Node>, Box<Node>),
     AnonFunctionDefinition(Vec<String>, Box<Node>),
@@ -126,6 +130,8 @@ impl Display for NodeKind {
             NodeKind::Try(_, _, _) => write!(f, "Try"),
             NodeKind::Index(_, _) => write!(f, "Index"),
             NodeKind::IndexAssign(_, _, _) => write!(f, "IndexAssign"),
+            NodeKind::IndexUpdate(_, _, _, _) => write!(f, "IndexUpdate"),
+            NodeKind::MemberUpdate(_, _, _, _) => write!(f, "MemberUpdate"),
             NodeKind::Range(_, _) => write!(f, "Range"),
             NodeKind::Await(_) => write!(f, "Await"),
             NodeKind::MemberAccess(_, _) => write!(f, "MemberAccess"),

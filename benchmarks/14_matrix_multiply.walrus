@@ -32,7 +32,7 @@ fn matrix_multiply : a, b, size {
         result.push(row);
         i = i + 1;
     }
-    
+
     let ii = 0;
     while ii < size {
         let jj = 0;

@@ -1,0 +1,108 @@
+// The built-in methods that call functions, written in Walrus so that
+// they run as ordinary calls (and can be compiled with the code that uses
+// them). `list_map` is the method `map` of lists, called with the list as
+// `self`; see `vm/methods.rs`.
+
+fn list_map : self, f {
+    let out = [];
+    for item in self { out.push(f(item)); }
+    return out;
+}
+
+fn list_filter : self, keep {
+    let out = [];
+    for item in self {
+        if keep(item) { out.push(item); }
+    }
+    return out;
+}
+
+fn list_reduce : self, f, initial {
+    let acc = initial;
+    for item in self { acc = f(acc, item); }
+    return acc;
+}
+
+fn list_each : self, f {
+    for item in self { f(item); }
+}
+
+fn list_any : self, test {
+    for item in self {
+        if test(item) { return true; }
+    }
+    return false;
+}
+
+fn list_all : self, test {
+    for item in self {
+        if not test(item) { return false; }
+    }
+    return true;
+}
+
+fn list_find : self, test {
+    for item in self {
+        if test(item) { return item; }
+    }
+    return void;
+}
+
+fn list_find_index : self, test {
+    let i = 0;
+    for item in self {
+        if test(item) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn list_flat_map : self, f {
+    let out = [];
+    for item in self { out.extend(f(item)); }
+    return out;
+}
+
+fn list_sort_by : self, key {
+    let keys = [];
+    for item in self { keys.push(key(item)); }
+    self.sort_by_keys(keys);
+}
+
+fn list_min_by : self, key {
+    if self.is_empty() { return void; }
+    let items = self.copy();
+    items.sort_by(key);
+    return items[0];
+}
+
+fn list_max_by : self, key {
+    if self.is_empty() { return void; }
+    let items = self.copy();
+    items.sort_by(key);
+    return items[-1];
+}
+
+fn list_group_by : self, key {
+    let groups = {};
+    for item in self { groups.get_or_set(key(item), []).push(item); }
+    return groups;
+}
+
+fn dict_each : self, f {
+    for entry in self.items() { f(entry[0], entry[1]); }
+}
+
+fn dict_filter : self, keep {
+    let out = {};
+    for entry in self.items() {
+        if keep(entry[0], entry[1]) { out[entry[0]] = entry[1]; }
+    }
+    return out;
+}
+
+fn dict_map_values : self, f {
+    let out = {};
+    for entry in self.items() { out[entry[0]] = f(entry[1]); }
+    return out;
+}

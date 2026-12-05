@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use super::analysis::Analysis;
-use super::codegen::{CodeImage, Compiled, Compiler};
+use super::codegen::{CacheAddresses, CodeImage, Compiled, Compiler};
 use super::inline::Inlinee;
 use super::native::{Helper, HelperFn};
 
@@ -27,8 +27,7 @@ pub struct Job {
     pub analysis: Analysis,
     pub helpers: fn(Helper) -> HelperFn,
     pub arity: usize,
-    /// The address of the code's call caches, which its native code embeds.
-    pub caches: usize,
+    pub caches: CacheAddresses,
     /// Functions to inline at its call sites.
     pub inline: Vec<Inlinee>,
     pub reply: Sender<Finished>,

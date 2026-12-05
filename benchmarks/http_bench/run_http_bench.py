@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS_DIR = ROOT / "benchmarks/http_bench/results"
 POST_BODY_FILE = ROOT / "benchmarks/http_bench/echo_payload.json"
+GO_SERVER = RESULTS_DIR / "go_server"
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class Target:
     command: list[str]
     port: int
     required_modules: tuple[str, ...] = ()
+    required_commands: tuple[str, ...] = ()
 
 
 SCENARIOS = (
@@ -67,6 +70,25 @@ TARGETS = (
         command=[sys.executable, "benchmarks/http_bench/fastapi_server.py", "--port", "18083"],
         port=18083,
         required_modules=("fastapi", "uvicorn"),
+    ),
+    Target(
+        name="node",
+        command=["node", "benchmarks/http_bench/node_server.js", "--port", "18084"],
+        port=18084,
+        required_commands=("node",),
+    ),
+    # Go on one core, like the single-threaded servers, and on all of them.
+    Target(
+        name="go_1core",
+        command=["env", "GOMAXPROCS=1", str(GO_SERVER), "--port", "18085"],
+        port=18085,
+        required_commands=("go",),
+    ),
+    Target(
+        name="go",
+        command=[str(GO_SERVER), "--port", "18086"],
+        port=18086,
+        required_commands=("go",),
     ),
 )
 
@@ -103,6 +125,15 @@ def module_available(name: str) -> bool:
 def ensure_walrus_release_binary() -> None:
     subprocess.run(
         ["cargo", "build", "--release", "--bin", "walrus"],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def ensure_go_server() -> None:
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["go", "build", "-o", str(GO_SERVER), "benchmarks/http_bench/go_server.go"],
         cwd=ROOT,
         check=True,
     )
@@ -323,13 +354,16 @@ def main() -> None:
         if target.name not in selected_names:
             continue
         missing = [name for name in target.required_modules if not module_available(name)]
+        missing += [name for name in target.required_commands if shutil.which(name) is None]
         if missing:
-            skipped.append({"target": target.name, "reason": f"missing modules: {', '.join(missing)}"})
+            skipped.append({"target": target.name, "reason": f"missing: {', '.join(missing)}"})
             continue
         selected_targets.append(target)
 
     if not selected_targets:
         raise SystemExit("no runnable targets were selected")
+    if any("go" in target.required_commands for target in selected_targets):
+        ensure_go_server()
 
     results: dict[str, Any] = {
         "requests": args.requests,

@@ -217,6 +217,43 @@ pub enum NativeFunction {
     // JSON
     JsonEncode,
     JsonDecode,
+    // Time
+    TimeNow,
+    TimeNowMs,
+    TimeMonotonic,
+    TimeDate,
+    TimeIso,
+    TimeFromDate,
+    // File system and paths
+    FsListDir,
+    FsMkdir,
+    FsRemove,
+    FsRename,
+    FsCopy,
+    FsExists,
+    FsIsFile,
+    FsIsDir,
+    FsSize,
+    FsModified,
+    PathJoin,
+    PathBasename,
+    PathDirname,
+    PathExtension,
+    PathStem,
+    PathNormalize,
+    PathAbsolute,
+    PathIsAbsolute,
+    // Processes
+    ProcessRun,
+    ProcessShell,
+    ProcessPid,
+    // Regular expressions
+    RegexIsMatch,
+    RegexFind,
+    RegexFindAll,
+    RegexReplace,
+    RegexSplit,
+    RegexEscape,
 }
 
 impl NativeFunction {

@@ -1,0 +1,32 @@
+// A function without parameters may leave out the `:` before its body.
+
+fn greet {
+    return "hello";
+}
+
+fn with_colon : {
+    return "still works";
+}
+
+async fn later {
+    return 42;
+}
+
+struct Counter {
+    fn new {
+        let c = Counter();
+        c.n = 0;
+        return c;
+    }
+    fn bump : self {
+        self.n += 1;
+        return self.n;
+    }
+}
+
+println(greet());
+println(with_colon());
+println(await later());
+let c = Counter.new();
+c.bump();
+println(c.bump());

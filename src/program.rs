@@ -225,7 +225,13 @@ impl Program {
         source_ref: SourceRef,
         repl: &mut ReplState,
     ) -> WalrusResult<()> {
-        let (ast, echo_result) = prepare_repl_ast(inject_core_prelude(ast).0);
+        // The first input imports `core`; later ones see it as a global.
+        let ast = if repl.global_names.iter().any(|name| name == "core") {
+            ast
+        } else {
+            inject_core_prelude(ast).0
+        };
+        let (ast, echo_result) = prepare_repl_ast(ast);
         let span = *ast.span();
 
         let mut emitter = BytecodeEmitter::new_with_globals(
@@ -306,14 +312,34 @@ fn compile(
 pub(crate) fn run_module(
     path: PathBuf,
     source_map: SourceMap,
+    heap: ValueHolder,
+    roots: Vec<Value>,
+) -> (ProgramResult, ValueHolder) {
+    match read_source(path, source_map) {
+        Ok(source) => run_module_source(&source, heap, roots),
+        Err(err) => (Err(err), heap),
+    }
+}
+
+/// [`run_module`] for a module whose source is built into the interpreter,
+/// named `name` in errors.
+pub(crate) fn run_embedded_module(
+    name: &str,
+    source: &str,
+    source_map: SourceMap,
+    heap: ValueHolder,
+    roots: Vec<Value>,
+) -> (ProgramResult, ValueHolder) {
+    let source = OwnedSourceRef::new_in(source_map, source.to_string(), name.to_string());
+    run_module_source(&source, heap, roots)
+}
+
+fn run_module_source(
+    owned_source: &OwnedSourceRef,
     mut heap: ValueHolder,
     roots: Vec<Value>,
 ) -> (ProgramResult, ValueHolder) {
-    let owned_source = match read_source(path, source_map) {
-        Ok(source) => source,
-        Err(err) => return (Err(err), heap),
-    };
-    let source_ref = SourceRef::from(&owned_source);
+    let source_ref = SourceRef::from(owned_source);
 
     thread_local! {
         // Building a parser compiles its lexer; share one across imports.
@@ -501,12 +527,16 @@ impl ReplState {
     }
 }
 
-/// Parse REPL input; `Ok(None)` means it is incomplete so far.
+/// Parse REPL input; `Ok(None)` means it is incomplete so far. Input that
+/// only lacks its final `;` (`1 + 2`, `xs.len()`) counts as complete.
 fn parse_repl_input(parser: &ProgramParser, source_ref: &SourceRef) -> WalrusResult<Option<Node>> {
     let parse_source = preprocess_fstrings_for_lexer(source_ref.source());
     match parser.parse(source_ref.file_id(), &parse_source) {
         Ok(ast) => Ok(Some(ast)),
-        Err(ParseError::UnrecognizedEof { .. }) => Ok(None),
+        Err(ParseError::UnrecognizedEof { .. }) => {
+            let terminated = format!("{};", parse_source.trim_end());
+            Ok(parser.parse(source_ref.file_id(), &terminated).ok())
+        }
         Err(err) => Err(Box::new(parser_err_mapper(err, source_ref))),
     }
 }

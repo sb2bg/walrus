@@ -5,10 +5,13 @@
 //! program, so all access is checked by the borrow checker; there is no global
 //! or thread-local state.
 //!
-//! Collection is a precise mark-and-sweep. The caller supplies the complete
-//! root set (see [`crate::vm::VM::collect_roots`]); marking uses an explicit
-//! work list, so arbitrarily deep object graphs cannot overflow the native
-//! stack.
+//! Collection is a precise, generational, non-moving mark-and-sweep. The
+//! caller supplies the complete root set (see
+//! [`crate::vm::VM::collect_roots`]); marking uses an explicit work list, so
+//! arbitrarily deep object graphs cannot overflow the native stack. Most
+//! collections free only the objects allocated since the last one (see
+//! [`Generation`]); the policy in [`crate::gc`] decides when to collect, and
+//! when to collect everything.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -16,13 +19,13 @@ use std::fmt::Write as _;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::WalrusResult;
-pub(crate) use crate::arena::Arena;
 use crate::arena::heap_keys;
+pub(crate) use crate::arena::{Arena, Generation};
 use crate::error::WalrusError;
 use crate::function::{VmModuleBinding, WalrusFunction};
 use crate::gc::{
-    GcPolicy, ITERATOR_SIZE, RANGE_SIZE, estimate_dict_size, estimate_function_size,
-    estimate_list_size, estimate_string_size, estimate_struct_def_size,
+    CollectionWork, GcPolicy, ITERATOR_SIZE, RANGE_SIZE, estimate_dict_size,
+    estimate_function_size, estimate_list_size, estimate_string_size, estimate_struct_def_size,
     estimate_struct_instance_size, estimate_task_size, estimate_tuple_size,
 };
 use crate::iter::{CollectionIter, CollectionSource, DictIter, RangeIter, StrIter, ValueIter};
@@ -149,7 +152,7 @@ impl ValueHolder {
 
     pub fn alloc_struct_instance(&mut self, instance: StructInstance) -> StructInstKey {
         self.gc
-            .record_allocation(estimate_struct_instance_size(instance.fields().len()));
+            .record_allocation(estimate_struct_instance_size(instance.field_count()));
         self.struct_instances.insert(instance)
     }
 
@@ -321,7 +324,8 @@ impl ValueHolder {
 
     /// Advance an iterator, returning `None` once it is exhausted.
     pub fn iter_next(&mut self, key: IterKey) -> WalrusResult<Option<Value>> {
-        let iter = Self::check(self.iterators.get_mut(key))?;
+        // Advancing an iterator gives it no new references.
+        let iter = Self::check(self.iterators.get_mut_untracked(key))?;
         match iter {
             ValueIter::Range(range) => Ok(range.next().map(Value::Int)),
             ValueIter::Collection(collection) => {
@@ -442,15 +446,48 @@ impl ValueHolder {
     /// still reach outside the heap; module cache entries are added
     /// automatically.
     pub fn collect(&mut self, roots: Vec<Value>) -> GcResult {
+        self.collect_generation(roots, Generation::All)
+    }
+
+    /// Run the collection that is due: of the young generation, or of
+    /// everything once enough has survived young collections (see
+    /// [`GcPolicy::full_collection_due`]). `roots` as for [`Self::collect`].
+    pub fn collect_due(&mut self, roots: Vec<Value>) -> GcResult {
+        let generation = if self.gc.full_collection_due() {
+            Generation::All
+        } else {
+            Generation::Young
+        };
+        self.collect_generation(roots, generation)
+    }
+
+    fn collect_generation(&mut self, mut roots: Vec<Value>, generation: Generation) -> GcResult {
         let objects_before = self.total_objects();
         let bytes_before = self.gc.bytes_allocated();
 
-        let live_bytes = self.mark(roots);
-        let (freed, freed_bytes) = self.sweep();
+        let rescanned = match generation {
+            Generation::Young => self.trace_remembered(&mut roots),
+            Generation::All => {
+                self.unmark_all();
+                0
+            }
+        };
+        let marked_bytes = self.mark(roots);
+        let (freed, freed_bytes) = self.sweep(generation);
+        if crate::gc::verify_heap() {
+            self.verify();
+        }
         let live_objects = self.total_objects();
-        self.gc
-            .finish_collection(live_objects, live_bytes, freed_bytes);
-        log::debug!("GC: freed {freed} objects, {live_objects} live");
+        self.gc.finish_collection(
+            generation,
+            CollectionWork {
+                live_objects,
+                marked_bytes,
+                freed_bytes,
+                rescanned,
+            },
+        );
+        log::debug!("GC ({generation:?}): freed {freed} objects, {live_objects} live");
 
         GcResult {
             objects_freed: freed,
@@ -461,29 +498,165 @@ impl ValueHolder {
         }
     }
 
-    /// Mark everything reachable from `work`. Returns the estimated size of
-    /// the live heap.
+    /// Check that no object refers to a freed one (see
+    /// [`crate::gc::verify_heap`]).
+    fn verify(&self) {
+        let mut refs = Vec::new();
+        for items in self.lists.values().chain(self.tuples.values()) {
+            refs.extend_from_slice(items);
+        }
+        for entries in self.dicts.values() {
+            refs.extend(entries.iter().flat_map(|(&k, &v)| [k, v]));
+        }
+        for function in self.functions.values() {
+            push_function_references(function, &mut refs);
+        }
+        for iter in self.iterators.values() {
+            refs.extend(iter.referenced_value());
+            refs.extend_from_slice(iter.captured_keys());
+        }
+        for task in self.tasks.values() {
+            push_task_references(task, &mut refs);
+        }
+        for def in self.struct_defs.values() {
+            for (name, method) in def.methods().iter() {
+                refs.push(Value::String(name));
+                push_function_references(method, &mut refs);
+            }
+        }
+        for inst in self.struct_instances.values() {
+            push_instance_references(inst, &mut refs);
+        }
+        for channel in self.channels.values() {
+            refs.extend(channel.buffer.iter().copied());
+        }
+        refs.extend(self.modules.loaded.values().copied());
+        for value in refs {
+            assert!(
+                self.is_live(value),
+                "GC verification: a live object refers to a freed {value:?}"
+            );
+        }
+    }
+
+    /// Whether `value` is not a reference to a freed object.
+    fn is_live(&self, value: Value) -> bool {
+        match value {
+            Value::List(key) | Value::Cell(key) => self.lists.get(key).is_some(),
+            Value::Tuple(key) => self.tuples.get(key).is_some(),
+            Value::Dict(key) | Value::Module(key) => self.dicts.get(key).is_some(),
+            Value::String(key) => self.strings.get(key).is_some(),
+            Value::Function(key) => self.functions.get(key).is_some(),
+            Value::Iter(key) => self.iterators.get(key).is_some(),
+            Value::Task(key) => self.tasks.get(key).is_some(),
+            Value::StructDef(key) => self.struct_defs.get(key).is_some(),
+            Value::StructInst(key) => self.struct_instances.get(key).is_some(),
+            Value::Range(key) => self.ranges.get(key).is_some(),
+            Value::Sender(key) | Value::Receiver(key) => self.channels.get(key).is_some(),
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Void => true,
+        }
+    }
+
+    /// Clear every mark, before a full collection.
+    fn unmark_all(&mut self) {
+        self.lists.unmark_all();
+        self.tuples.unmark_all();
+        self.dicts.unmark_all();
+        self.strings.unmark_all();
+        self.functions.unmark_all();
+        self.iterators.unmark_all();
+        self.tasks.unmark_all();
+        self.struct_defs.unmark_all();
+        self.struct_instances.unmark_all();
+        self.ranges.unmark_all();
+        self.channels.unmark_all();
+    }
+
+    /// Add to `work` the young objects that the old objects changed since
+    /// the last collection refer to, before a young collection: the only
+    /// references from old objects to young ones are there. (Tuples,
+    /// functions, struct definitions, ranges and strings never change, and
+    /// iterators gain no references as they advance.) Returns the number of
+    /// values looked at.
+    fn trace_remembered(&mut self, work: &mut Vec<Value>) -> usize {
+        let lists = self.lists.take_remembered();
+        let dicts = self.dicts.take_remembered();
+        let tasks = self.tasks.take_remembered();
+        let instances = self.struct_instances.take_remembered();
+        let channels = self.channels.take_remembered();
+
+        let mut rescanned = 0;
+        let mut scan = |values: &mut dyn Iterator<Item = Value>| {
+            for value in values {
+                rescanned += 1;
+                if self.is_young(value) {
+                    work.push(value);
+                }
+            }
+        };
+        for index in lists {
+            scan(&mut self.lists.remembered(index).iter().copied());
+        }
+        for index in dicts {
+            let entries = self.dicts.remembered(index);
+            scan(&mut entries.iter().flat_map(|(&k, &v)| [k, v]));
+        }
+        let mut refs = Vec::new();
+        for index in tasks {
+            push_task_references(self.tasks.remembered(index), &mut refs);
+        }
+        for index in instances {
+            push_instance_references(self.struct_instances.remembered(index), &mut refs);
+        }
+        for index in channels {
+            refs.extend(self.channels.remembered(index).buffer.iter().copied());
+        }
+        scan(&mut refs.into_iter());
+        rescanned
+    }
+
+    /// Whether `value` refers to an object not marked yet: during a young
+    /// collection, a young one.
+    fn is_young(&self, value: Value) -> bool {
+        match value {
+            Value::List(key) | Value::Cell(key) => self.lists.is_unmarked(key),
+            Value::Tuple(key) => self.tuples.is_unmarked(key),
+            Value::Dict(key) | Value::Module(key) => self.dicts.is_unmarked(key),
+            Value::String(key) => self.strings.is_unmarked(key),
+            Value::Function(key) => self.functions.is_unmarked(key),
+            Value::Iter(key) => self.iterators.is_unmarked(key),
+            Value::Task(key) => self.tasks.is_unmarked(key),
+            Value::StructDef(key) => self.struct_defs.is_unmarked(key),
+            Value::StructInst(key) => self.struct_instances.is_unmarked(key),
+            Value::Range(key) => self.ranges.is_unmarked(key),
+            Value::Sender(key) | Value::Receiver(key) => self.channels.is_unmarked(key),
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Void => false,
+        }
+    }
+
+    /// Mark everything reachable from `work` that is not marked yet.
+    /// Returns the estimated size of what it marked.
     fn mark(&mut self, mut work: Vec<Value>) -> usize {
         work.extend(self.modules.loaded.values().copied());
-        let mut live_bytes = 0;
+        let mut marked_bytes = 0;
 
         while let Some(value) = work.pop() {
             match value {
                 Value::List(key) | Value::Cell(key) => {
                     if let Some(items) = self.lists.mark(key) {
-                        live_bytes += estimate_list_size(items.capacity());
+                        marked_bytes += estimate_list_size(items.capacity());
                         work.extend_from_slice(items);
                     }
                 }
                 Value::Tuple(key) => {
                     if let Some(items) = self.tuples.mark(key) {
-                        live_bytes += estimate_tuple_size(items.len());
+                        marked_bytes += estimate_tuple_size(items.len());
                         work.extend_from_slice(items);
                     }
                 }
                 Value::Dict(key) | Value::Module(key) => {
                     if let Some(entries) = self.dicts.mark(key) {
-                        live_bytes += estimate_dict_size(entries.len());
+                        marked_bytes += estimate_dict_size(entries.len());
                         for (&k, &v) in entries {
                             work.push(k);
                             work.push(v);
@@ -492,31 +665,31 @@ impl ValueHolder {
                 }
                 Value::String(key) => {
                     if let Some(text) = self.strings.mark(key) {
-                        live_bytes += estimate_string_size(text.len());
+                        marked_bytes += estimate_string_size(text.len());
                     }
                 }
                 Value::Function(key) => {
                     if let Some(function) = self.functions.mark(key) {
-                        live_bytes += function_size(function);
+                        marked_bytes += function_size(function);
                         push_function_references(function, &mut work);
                     }
                 }
                 Value::Iter(key) => {
                     if let Some(iter) = self.iterators.mark(key) {
-                        live_bytes += ITERATOR_SIZE;
+                        marked_bytes += ITERATOR_SIZE;
                         work.extend(iter.referenced_value());
                         work.extend_from_slice(iter.captured_keys());
                     }
                 }
                 Value::Task(key) => {
                     if let Some(task) = self.tasks.mark(key) {
-                        live_bytes += task_size(task);
+                        marked_bytes += task_size(task);
                         push_task_references(task, &mut work);
                     }
                 }
                 Value::StructDef(key) => {
                     if let Some(def) = self.struct_defs.mark(key) {
-                        live_bytes += estimate_struct_def_size(def.methods().len());
+                        marked_bytes += estimate_struct_def_size(def.methods().len());
                         for (name, method) in def.methods().iter() {
                             work.push(Value::String(name));
                             push_function_references(method, &mut work);
@@ -525,22 +698,18 @@ impl ValueHolder {
                 }
                 Value::StructInst(key) => {
                     if let Some(inst) = self.struct_instances.mark(key) {
-                        live_bytes += estimate_struct_instance_size(inst.fields().len());
-                        work.push(Value::StructDef(inst.struct_def()));
-                        for (name, &field) in inst.fields().iter() {
-                            work.push(Value::String(name));
-                            work.push(field);
-                        }
+                        marked_bytes += estimate_struct_instance_size(inst.field_count());
+                        push_instance_references(inst, &mut work);
                     }
                 }
                 Value::Range(key) => {
                     if self.ranges.mark(key).is_some() {
-                        live_bytes += RANGE_SIZE;
+                        marked_bytes += RANGE_SIZE;
                     }
                 }
                 Value::Sender(key) | Value::Receiver(key) => {
                     if let Some(channel) = self.channels.mark(key) {
-                        live_bytes += estimate_list_size(channel.buffer.len());
+                        marked_bytes += estimate_list_size(channel.buffer.len());
                         work.extend(channel.buffer.iter().copied());
                     }
                 }
@@ -548,44 +717,55 @@ impl ValueHolder {
             }
         }
 
-        live_bytes
+        marked_bytes
     }
 
-    /// Free unmarked objects. Returns the number freed and their estimated size.
-    fn sweep(&mut self) -> (usize, usize) {
+    /// Free the unmarked objects of `generation`. Returns the number freed
+    /// and their estimated size.
+    fn sweep(&mut self, generation: Generation) -> (usize, usize) {
         let mut freed = 0;
         let mut freed_bytes = 0;
         let mut tally = |(count, bytes): (usize, usize)| {
             freed += count;
             freed_bytes += bytes;
         };
+        let g = generation;
 
-        tally(self.lists.sweep(|list| estimate_list_size(list.capacity())));
-        tally(self.tuples.sweep(|tuple| estimate_tuple_size(tuple.len())));
-        tally(self.dicts.sweep(|dict| estimate_dict_size(dict.len())));
-        tally(self.functions.sweep(function_size));
-        tally(self.iterators.sweep(|_| ITERATOR_SIZE));
-        tally(self.tasks.sweep(task_size));
+        tally(
+            self.lists
+                .sweep(g, |list| estimate_list_size(list.capacity())),
+        );
+        tally(
+            self.tuples
+                .sweep(g, |tuple| estimate_tuple_size(tuple.len())),
+        );
+        tally(self.dicts.sweep(g, |dict| estimate_dict_size(dict.len())));
+        tally(self.functions.sweep(g, function_size));
+        tally(self.iterators.sweep(g, |_| ITERATOR_SIZE));
+        tally(self.tasks.sweep(g, task_size));
         tally(
             self.struct_defs
-                .sweep(|def| estimate_struct_def_size(def.methods().len())),
+                .sweep(g, |def| estimate_struct_def_size(def.methods().len())),
         );
         tally(
             self.struct_instances
-                .sweep(|inst| estimate_struct_instance_size(inst.fields().len())),
+                .sweep(g, |inst| estimate_struct_instance_size(inst.field_count())),
         );
         tally(
             self.channels
-                .sweep(|channel| estimate_list_size(channel.buffer.len())),
+                .sweep(g, |channel| estimate_list_size(channel.buffer.len())),
         );
 
         let range_intern = &mut self.range_intern;
-        tally(self.ranges.sweep(|range| {
+        tally(self.ranges.sweep(g, |range| {
             range_intern.remove(range);
             RANGE_SIZE
         }));
 
-        tally(self.strings.sweep(|text| estimate_string_size(text.len())));
+        tally(
+            self.strings
+                .sweep(g, |text| estimate_string_size(text.len())),
+        );
 
         (freed, freed_bytes)
     }
@@ -609,6 +789,7 @@ impl ValueHolder {
             bytes_allocated: self.gc.bytes_allocated(),
             total_bytes_freed: self.gc.total_bytes_freed(),
             total_collections: self.gc.total_collections(),
+            full_collections: self.gc.full_collections(),
             allocation_threshold: self.gc.allocation_threshold(),
             memory_threshold: self.gc.memory_threshold(),
         }
@@ -887,6 +1068,7 @@ fn task_size(task: &AsyncTask) -> usize {
         AsyncTask::Timeout { .. } | AsyncTask::Ready(_) | AsyncTask::Failed(_) => 1,
         AsyncTask::Sleep { .. }
         | AsyncTask::Channel(_)
+        | AsyncTask::Socket
         | AsyncTask::UserRecv { .. }
         | AsyncTask::Cancelled => 0,
     };
@@ -916,6 +1098,14 @@ pub(crate) fn push_binding_references(binding: &VmModuleBinding, work: &mut Vec<
 }
 
 /// Queue every heap value an async task keeps alive.
+fn push_instance_references(inst: &StructInstance, work: &mut Vec<Value>) {
+    work.push(Value::StructDef(inst.struct_def()));
+    for (name, &field) in inst.fields() {
+        work.push(Value::String(name));
+        work.push(field);
+    }
+}
+
 fn push_task_references(task: &AsyncTask, work: &mut Vec<Value>) {
     match task {
         AsyncTask::Pending { function, args } => {
@@ -930,7 +1120,10 @@ fn push_task_references(task: &AsyncTask, work: &mut Vec<Value>) {
         }
         AsyncTask::UserRecv { channel } => work.push(Value::Receiver(*channel)),
         AsyncTask::Ready(value) | AsyncTask::Failed(value) => work.push(*value),
-        AsyncTask::Sleep { .. } | AsyncTask::Channel(_) | AsyncTask::Cancelled => {}
+        AsyncTask::Sleep { .. }
+        | AsyncTask::Channel(_)
+        | AsyncTask::Socket
+        | AsyncTask::Cancelled => {}
     }
 }
 
@@ -979,6 +1172,8 @@ pub struct GcInfo {
     pub bytes_allocated: usize,
     pub total_bytes_freed: usize,
     pub total_collections: usize,
+    /// How many of them were full (see [`Generation`]).
+    pub full_collections: usize,
     pub allocation_threshold: usize,
     pub memory_threshold: usize,
 }

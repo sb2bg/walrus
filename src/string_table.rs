@@ -10,7 +10,7 @@
 
 use hashbrown::HashTable;
 
-use crate::arenas::{Arena, StringKey};
+use crate::arenas::{Arena, Generation, StringKey};
 
 /// A stored string and the polynomial hash of its bytes.
 #[derive(Debug, Clone)]
@@ -80,10 +80,25 @@ impl StringTable {
         self.strings.mark(key).map(|stored| &*stored.text)
     }
 
-    /// Free every unmarked string (see `Arena::sweep`).
-    pub fn sweep(&mut self, mut size: impl FnMut(&str) -> usize) -> (usize, usize) {
+    /// Whether the string is not marked (see `Arena::is_unmarked`).
+    #[inline]
+    pub fn is_unmarked(&self, key: StringKey) -> bool {
+        self.strings.is_unmarked(key)
+    }
+
+    /// Clear every mark, before a full collection.
+    pub fn unmark_all(&mut self) {
+        self.strings.unmark_all();
+    }
+
+    /// Free the unmarked strings of `generation` (see `Arena::sweep`).
+    pub fn sweep(
+        &mut self,
+        generation: Generation,
+        mut size: impl FnMut(&str) -> usize,
+    ) -> (usize, usize) {
         let index = &mut self.index;
-        self.strings.sweep_with_keys(|key, stored| {
+        self.strings.sweep_with_keys(generation, |key, stored| {
             if let Ok(entry) = index.find_entry(table_hash(stored.hash), |&k| k == key) {
                 entry.remove();
             }

@@ -5,12 +5,12 @@ fn quicksort : arr {
     if core.len(arr) <= 1 {
         return arr;
     }
-    
+
     let pivot = arr[core.len(arr) / 2];
     let left = [];
     let middle = [];
     let right = [];
-    
+
     for x in arr {
         if x < pivot {
             left.push(x);
@@ -20,7 +20,7 @@ fn quicksort : arr {
             middle.push(x);
         }
     }
-    
+
     return quicksort(left) + middle + quicksort(right);
 }
 

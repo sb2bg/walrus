@@ -13,6 +13,12 @@
 //! Indices are handed out as `slotmap` hands them out (the heap used to be a
 //! set of slot maps): new entries in order, freed ones most recent first.
 //! Keys hash by index and version, so dict iteration order depends on this.
+//!
+//! An arena keeps what a generational collector needs (see [`Generation`]):
+//! each entry has a mark state that stays set after a collection (an object
+//! that survived one is old), the arena lists the objects allocated since
+//! the last collection (the young ones), and [`Arena::get_mut`] remembers
+//! old objects as they are changed, since they may now refer to young ones.
 
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -105,12 +111,33 @@ macro_rules! heap_keys {
 }
 pub(crate) use heap_keys;
 
+/// The mark state of an entry: not marked (a young object, or any object
+/// while a full collection marks), marked (it survived a collection, or the
+/// current one reached it), or marked and changed since the last collection.
+const UNMARKED: u8 = 0;
+const MARKED: u8 = 1;
+const REMEMBERED: u8 = 2;
+
+/// Which objects a collection frees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Generation {
+    /// Only objects allocated since the last collection. Older objects are
+    /// marked already, so marking does not follow them; the objects changed
+    /// since the last collection are the only old ones that can refer to
+    /// young ones, and are traced instead (see [`Arena::trace_remembered`]).
+    Young,
+    /// Every object no root reaches: the marks are cleared first (see
+    /// [`Arena::unmark_all`]).
+    All,
+}
+
 /// One entry of an [`Arena`].
 #[repr(C)]
 pub struct Entry<T> {
     /// Odd while `value` holds an object.
     version: u32,
-    marked: bool,
+    /// `UNMARKED`, `MARKED` or `REMEMBERED`.
+    state: u8,
     value: MaybeUninit<T>,
 }
 
@@ -126,6 +153,10 @@ pub(crate) struct Arena<K, T> {
     entries: Vec<Entry<T>>,
     /// Indices of vacant entries; the last is reused first.
     free: Vec<u32>,
+    /// Indices of the objects allocated since the last collection.
+    young: Vec<u32>,
+    /// Indices of the old objects changed since the last collection.
+    remembered: Vec<u32>,
     len: usize,
     key: PhantomData<fn() -> K>,
 }
@@ -136,10 +167,12 @@ impl<K: ArenaKey, T> Default for Arena<K, T> {
             // The sentinel at index 0: vacant forever.
             entries: vec![Entry {
                 version: 0,
-                marked: false,
+                state: UNMARKED,
                 value: MaybeUninit::uninit(),
             }],
             free: Vec::new(),
+            young: Vec::new(),
+            remembered: Vec::new(),
             len: 0,
             key: PhantomData,
         }
@@ -151,9 +184,10 @@ impl<K: ArenaKey, T> Arena<K, T> {
     pub(crate) fn insert(&mut self, value: T) -> K {
         self.len += 1;
         if let Some(index) = self.free.pop() {
+            self.young.push(index);
             let entry = &mut self.entries[index as usize];
             entry.version |= 1;
-            entry.marked = false;
+            entry.state = UNMARKED;
             entry.value.write(value);
             return K::from_parts(index, entry.version);
         }
@@ -161,9 +195,10 @@ impl<K: ArenaKey, T> Arena<K, T> {
             .ok()
             .filter(|&index| index < u32::MAX)
             .expect("too many heap objects");
+        self.young.push(index);
         self.entries.push(Entry {
             version: 1,
-            marked: false,
+            state: UNMARKED,
             value: MaybeUninit::new(value),
         });
         K::from_parts(index, 1)
@@ -191,8 +226,27 @@ impl<K: ArenaKey, T> Arena<K, T> {
             .map(|entry| unsafe { entry.value.assume_init_ref() })
     }
 
+    /// The object `key` names, to change. An old object is remembered: it
+    /// may come to refer to young objects (the write barrier).
     #[inline]
     pub(crate) fn get_mut(&mut self, key: K) -> Option<&mut T> {
+        let index = key.index();
+        let entry = self
+            .entries
+            .get_mut(index as usize)
+            .filter(|entry| entry.version == key.version())?;
+        if entry.state == MARKED {
+            entry.state = REMEMBERED;
+            self.remembered.push(index);
+        }
+        // SAFETY: as in `get`.
+        Some(unsafe { entry.value.assume_init_mut() })
+    }
+
+    /// [`Self::get_mut`] without the write barrier, for changes that give
+    /// the object no new references (an iterator's position).
+    #[inline]
+    pub(crate) fn get_mut_untracked(&mut self, key: K) -> Option<&mut T> {
         // SAFETY: as in `get`.
         self.entry_mut(key)
             .map(|entry| unsafe { entry.value.assume_init_mut() })
@@ -202,48 +256,107 @@ impl<K: ArenaKey, T> Arena<K, T> {
         self.len
     }
 
-    /// Set the mark bit, returning the object if it was not already marked.
+    /// Every object in the arena.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        // SAFETY: occupied entries hold an object.
+        self.entries
+            .iter()
+            .filter(|entry| entry.occupied())
+            .map(|entry| unsafe { entry.value.assume_init_ref() })
+    }
+
+    /// Mark the object, returning it if it was not already marked.
     #[inline]
     pub(crate) fn mark(&mut self, key: K) -> Option<&T> {
         let entry = self.entry_mut(key)?;
-        if entry.marked {
+        if entry.state != UNMARKED {
             return None;
         }
-        entry.marked = true;
+        entry.state = MARKED;
         // SAFETY: as in `get`.
         Some(unsafe { entry.value.assume_init_ref() })
     }
 
-    /// Free every unmarked object and clear the marks of the survivors.
-    /// Returns the number of objects freed and their estimated size.
-    pub(crate) fn sweep(&mut self, mut size: impl FnMut(&T) -> usize) -> (usize, usize) {
-        self.sweep_with_keys(|_, value| size(value))
+    /// Before a collection of the young generation: forget the objects
+    /// changed since the last collection, returning them; the collection
+    /// must mark the young objects they refer to (see [`Self::remembered`]).
+    pub(crate) fn take_remembered(&mut self) -> Vec<u32> {
+        for &index in &self.remembered {
+            let entry = &mut self.entries[index as usize];
+            debug_assert!(entry.occupied() && entry.state == REMEMBERED);
+            entry.state = MARKED;
+        }
+        std::mem::take(&mut self.remembered)
+    }
+
+    /// A remembered object, by the index [`Self::take_remembered`] gave.
+    pub(crate) fn remembered(&self, index: u32) -> &T {
+        let entry = &self.entries[index as usize];
+        assert!(entry.occupied(), "a remembered object was freed");
+        // SAFETY: the entry is occupied.
+        unsafe { entry.value.assume_init_ref() }
+    }
+
+    /// Whether `key` names an object that is not marked: a young one,
+    /// during a young collection.
+    #[inline]
+    pub(crate) fn is_unmarked(&self, key: K) -> bool {
+        self.entry(key).is_some_and(|entry| entry.state == UNMARKED)
+    }
+
+    /// Before a full collection: clear every mark.
+    pub(crate) fn unmark_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.state = UNMARKED;
+        }
+        self.remembered.clear();
+    }
+
+    /// Free the unmarked objects of `generation`; the survivors stay marked
+    /// (they are old now). Returns the number of objects freed and their
+    /// estimated size.
+    pub(crate) fn sweep(
+        &mut self,
+        generation: Generation,
+        mut size: impl FnMut(&T) -> usize,
+    ) -> (usize, usize) {
+        self.sweep_with_keys(generation, |_, value| size(value))
     }
 
     /// [`Self::sweep`], also passing the key of each freed object.
     pub(crate) fn sweep_with_keys(
         &mut self,
+        generation: Generation,
         mut size: impl FnMut(K, &T) -> usize,
     ) -> (usize, usize) {
         let mut freed = 0;
         let mut freed_bytes = 0;
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            if !entry.occupied() {
-                continue;
+        let mut free = |index: u32, entry: &mut Entry<T>| {
+            if !entry.occupied() || entry.state != UNMARKED {
+                return;
             }
-            if entry.marked {
-                entry.marked = false;
-                continue;
-            }
-            let key = K::from_parts(index as u32, entry.version);
+            let key = K::from_parts(index, entry.version);
             // SAFETY: the entry is occupied; it is vacant from here on.
             let value = unsafe { entry.value.assume_init_read() };
             entry.version = entry.version.wrapping_add(1);
             freed += 1;
             freed_bytes += size(key, &value);
-            self.free.push(index as u32);
+            self.free.push(index);
             drop(value);
+        };
+        match generation {
+            Generation::Young => {
+                for &index in &self.young {
+                    free(index, &mut self.entries[index as usize]);
+                }
+            }
+            Generation::All => {
+                for (index, entry) in self.entries.iter_mut().enumerate() {
+                    free(index as u32, entry);
+                }
+            }
         }
+        self.young.clear();
         self.len -= freed;
         (freed, freed_bytes)
     }
@@ -273,7 +386,7 @@ impl<K: ArenaKey, T: Clone> Clone for Arena<K, T> {
             .iter()
             .map(|entry| Entry {
                 version: entry.version,
-                marked: entry.marked,
+                state: entry.state,
                 value: if entry.occupied() {
                     // SAFETY: occupied entries hold an object.
                     MaybeUninit::new(unsafe { entry.value.assume_init_ref() }.clone())
@@ -285,6 +398,8 @@ impl<K: ArenaKey, T: Clone> Clone for Arena<K, T> {
         Self {
             entries,
             free: self.free.clone(),
+            young: self.young.clone(),
+            remembered: self.remembered.clone(),
             len: self.len,
             key: PhantomData,
         }
@@ -305,6 +420,12 @@ pub mod layout {
 
     /// The `u32` version of an entry.
     pub const VERSION: i32 = offset_of!(Entry<()>, version) as i32;
+    /// The `u8` mark state of an entry, and the state of an old object that
+    /// has not been changed since the last collection: native code must not
+    /// change such an object in place, but through the runtime, which
+    /// remembers it.
+    pub const STATE: i32 = offset_of!(Entry<()>, state) as i32;
+    pub const UNCHANGED_OLD: u8 = super::MARKED;
 
     /// The size of an entry holding a `T`, and the offset of the `T`.
     pub const fn entry<T>() -> (i64, i32) {
@@ -360,7 +481,7 @@ pub mod layout {
 pub fn entries_layout<T>() -> Option<layout::VecLayout> {
     layout::vec(|| Entry::<T> {
         version: 0,
-        marked: false,
+        state: UNMARKED,
         value: MaybeUninit::uninit(),
     })
 }
@@ -379,7 +500,7 @@ mod tests {
         assert_eq!((a.index(), a.version()), (1, 1));
         assert_eq!(b.index(), 2);
         assert!(arena.mark(b).is_some());
-        assert_eq!(arena.sweep(|_| 1), (1, 1));
+        assert_eq!(arena.sweep(Generation::All, |_| 1), (1, 1));
         assert_eq!(arena.get(a), None);
         assert_eq!(arena.get(b).map(String::as_str), Some("b"));
         // The freed entry is reused, under a new version.
@@ -398,9 +519,47 @@ mod tests {
         let mut arena: Arena<TestKey, u32> = Arena::default();
         let keys: Vec<TestKey> = (0..4).map(|i| arena.insert(i)).collect();
         arena.mark(keys[0]);
-        arena.sweep(|_| 0);
+        arena.sweep(Generation::All, |_| 0);
         assert_eq!(arena.insert(9).index(), keys[3].index());
         assert_eq!(arena.insert(9).index(), keys[2].index());
+    }
+
+    #[test]
+    fn young_collections_free_only_young_objects() {
+        let mut arena: Arena<TestKey, u32> = Arena::default();
+        let old = arena.insert(1);
+        let dropped = arena.insert(2);
+        arena.mark(old);
+        assert_eq!(arena.sweep(Generation::Young, |_| 1), (1, 1));
+        assert_eq!(arena.get(dropped), None);
+        // Unreachable but old: a young collection keeps it.
+        let young = arena.insert(3);
+        assert_eq!(arena.sweep(Generation::Young, |_| 1), (1, 1));
+        assert_eq!(arena.get(old), Some(&1));
+        assert_eq!(arena.get(young), None);
+        // A full collection frees it.
+        arena.unmark_all();
+        assert_eq!(arena.sweep(Generation::All, |_| 1), (1, 1));
+        assert_eq!(arena.get(old), None);
+    }
+
+    #[test]
+    fn changed_old_objects_are_remembered_once() {
+        let mut arena: Arena<TestKey, u32> = Arena::default();
+        let key = arena.insert(1);
+        arena.mark(key);
+        arena.sweep(Generation::Young, |_| 0);
+        *arena.get_mut(key).unwrap() = 2;
+        *arena.get_mut(key).unwrap() = 3;
+        let remembered = arena.take_remembered();
+        assert_eq!(remembered, [key.index()]);
+        assert_eq!(*arena.remembered(remembered[0]), 3);
+        assert!(arena.take_remembered().is_empty());
+        // Young objects are not remembered.
+        let young = arena.insert(4);
+        *arena.get_mut(young).unwrap() = 5;
+        assert!(arena.take_remembered().is_empty());
+        assert!(arena.is_unmarked(young) && !arena.is_unmarked(key));
     }
 
     #[cfg(feature = "jit")]

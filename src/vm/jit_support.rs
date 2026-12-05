@@ -16,11 +16,11 @@ use super::*;
 use crate::function::VmFunction;
 use crate::function::{CaptureSource, WalrusFunction};
 use crate::jit::analysis::{self, Ty};
-use crate::jit::codegen::{CodeImage, KnownMethods, call_sites};
+use crate::jit::codegen::{CacheAddresses, CodeImage, KnownMethods, call_sites};
 use crate::jit::inline::{self, Inlinee};
 use crate::jit::native::{
-    CallCache, CallKind, CompiledCode, Helper, HelperFn, JitContext, JitStats, PendingFrame,
-    Status, binary_op_from_code,
+    CallCache, CallKind, CompiledCode, FieldCache, Helper, HelperFn, JitContext, JitStats,
+    PendingFrame, Status, binary_op_from_code,
 };
 use crate::jit::worker::{self, Finished, Job};
 use rustc_hash::FxHashMap;
@@ -91,6 +91,7 @@ struct Queue {
 struct Waiting {
     code: Rc<InstructionSet>,
     call_caches: Box<[CallCache]>,
+    field_caches: Box<[FieldCache]>,
     max_depth: usize,
     generic: bool,
     name: Rc<str>,
@@ -144,6 +145,7 @@ fn install(waiting: Waiting, finished: Finished) {
     let Waiting {
         code,
         call_caches,
+        field_caches,
         max_depth,
         generic,
         name,
@@ -164,6 +166,7 @@ fn install(waiting: Waiting, finished: Finished) {
                 call_caches,
             );
             compiled.inlined = inlined.into_boxed_slice();
+            compiled.field_caches = field_caches;
             code.jit.set_compiled(Some(Rc::new(compiled)));
             count(|stats| stats.compiled += 1);
             if generic {
@@ -538,6 +541,11 @@ impl<'a> VM<'a> {
             push: self.heap.lookup_interned("push"),
         };
         let (inlined, inline) = self.inline_candidates(code, known_methods);
+        let field_cache_count = code.len() + inline.iter().map(|i| i.code.len()).sum::<usize>();
+        let mut field_caches: Box<[FieldCache]> = (0..field_cache_count)
+            .map(|_| FieldCache::default())
+            .collect();
+        let field_cache_address = field_caches.as_mut_ptr() as usize;
         code.jit.set_compiling(true);
         QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
@@ -548,6 +556,7 @@ impl<'a> VM<'a> {
                 Waiting {
                     code: Rc::clone(code),
                     call_caches,
+                    field_caches,
                     max_depth,
                     generic,
                     name,
@@ -560,7 +569,10 @@ impl<'a> VM<'a> {
                 analysis,
                 helpers: helper,
                 arity,
-                caches,
+                caches: CacheAddresses {
+                    calls: caches,
+                    fields: field_cache_address,
+                },
                 inline,
                 reply: queue.reply.clone(),
             });
@@ -1119,7 +1131,7 @@ unsafe extern "C" fn helper_collect(
         // Native code wrote its locals and `depth` operands back; make the
         // stack cover exactly those, so they are the roots.
         vm.stack.set_len((*ctx).exit_base as usize + depth as usize);
-        vm.collect_garbage();
+        vm.collect_due_garbage();
     }
     OK
 }
@@ -1232,15 +1244,17 @@ unsafe extern "C" fn helper_call_builtin(
             {
                 vm.heap
                     .iter_next(iter)
-                    .map(|item| item.unwrap_or(Value::Void))
+                    .map(|item| Some(item.unwrap_or(Value::Void)))
             }
             _ => return OTHER,
         };
         match result {
-            Ok(value) => {
+            Ok(Some(value)) => {
                 out.write(value);
                 OK
             }
+            // A method written in Walrus: a call through the runtime.
+            Ok(None) => OTHER,
             Err(_) => FAILED,
         }
     }

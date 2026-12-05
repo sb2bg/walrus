@@ -1,0 +1,101 @@
+// Sockets on the event loop: many connections at once, writes larger than
+// the socket buffers, read timeouts, cancelled and interrupted reads.
+import "std/net" as net;
+import "std/async" as asyncx;
+import "std/core" as core;
+
+let listener = net.tcp_bind("127.0.0.1", 0);
+let port = net.tcp_local_port(listener);
+
+// An echo server: one task per connection.
+fn serve : stream {
+    while true {
+        let line = await net.tcp_read_line(stream);
+        if line == void {
+            net.tcp_close(stream);
+            return void;
+        }
+        await net.tcp_write(stream, f"echo {line}\n");
+    }
+}
+
+fn accept_all : n {
+    for i in 0..n {
+        let stream = await net.tcp_accept(listener);
+        asyncx.spawn(serve, [stream]);
+    }
+}
+
+fn client : id {
+    let stream = await net.tcp_connect("127.0.0.1", port);
+    let total = 0;
+    for round in 0..5 {
+        await net.tcp_write(stream, f"{id}-{round}\n");
+        let reply = await net.tcp_read_line(stream);
+        if reply == f"echo {id}-{round}" { total = total + 1; }
+    }
+    net.tcp_close(stream);
+    return total;
+}
+
+let clients = 50;
+let server = asyncx.spawn(accept_all, [clients]);
+let tasks = [];
+for id in 0..clients { tasks.push(asyncx.spawn(client, [id])); }
+let replies = 0;
+for count in await asyncx.gather(tasks) { replies = replies + count; }
+await server;
+println(replies);
+
+// A write far larger than the socket buffers finishes once the reader
+// catches up.
+let a = await net.tcp_connect("127.0.0.1", port);
+let b = await net.tcp_accept(listener);
+let chunk = "0123456789abcdef";
+let big = "";
+for i in 0..16 { chunk = chunk + chunk; }
+for i in 0..8 { big = big + chunk; }
+let writing = net.tcp_write(a, big);
+let got = 0;
+while got < core.len(big) {
+    let part = await net.tcp_read(b, 65536);
+    got = got + core.len(part);
+}
+println(await writing == core.len(big));
+println(got == core.len(big));
+
+// A read that waits longer than its timeout fails.
+net.tcp_set_read_timeout(b, 30);
+try {
+    await net.tcp_read(b, 10);
+} catch err {
+    println(err);
+}
+
+// A cancelled read gives way to the next one.
+net.tcp_set_read_timeout(b, void);
+let first = net.tcp_read(b, 10);
+asyncx.cancel(first);
+await net.tcp_write(a, "late");
+println(await net.tcp_read(b, 10));
+
+// Closing a socket fails what waits on it.
+let pending = net.tcp_read(b, 10);
+net.tcp_close(b);
+try {
+    await pending;
+} catch err {
+    println(err);
+}
+
+// The peer closing ends reads.
+let c = await net.tcp_connect("127.0.0.1", port);
+let d = await net.tcp_accept(listener);
+await net.tcp_write(c, "last line");
+net.tcp_close(c);
+println(await net.tcp_read_line(d));
+println(await net.tcp_read_line(d));
+
+net.tcp_close(a);
+net.tcp_close(d);
+net.tcp_close_listener(listener);

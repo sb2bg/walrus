@@ -28,7 +28,6 @@ impl<'a> VM<'a> {
         let frame_size = code.frame_size();
         let main = VmFunction::new("<main>", 0, code);
         let main_frame = CallFrame::new(Rc::new(main), 0, 0, 0);
-        let (io_wakeup_tx, io_wakeup_rx) = mpsc::channel();
 
         Self {
             stack: vec![Value::Void; frame_size],
@@ -40,12 +39,13 @@ impl<'a> VM<'a> {
             global_names,
             inherited_roots,
             saved_contexts: Vec::new(),
+            walrus_methods: FxHashMap::default(),
             async_task_queue: VecDeque::new(),
             suspended_main: None,
             suspended_tasks: FxHashMap::default(),
             task_waiters: FxHashMap::default(),
-            io_wakeup_tx,
-            io_wakeup_rx,
+            polled_waits: FxHashSet::default(),
+            io_waker: crate::stdlib::waker(),
             source_ref,
             debugger: None,
             debug_mode: false,
@@ -213,8 +213,16 @@ impl<'a> VM<'a> {
     #[inline(always)]
     pub(super) fn safepoint(&mut self) {
         if self.heap.should_collect() {
-            self.collect_garbage();
+            self.collect_due_garbage();
         }
+    }
+
+    /// Run the collection that is due: usually of the young generation.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn collect_due_garbage(&mut self) {
+        let roots = self.collect_roots();
+        self.heap.collect_due(roots);
     }
 
     /// Run a full collection.

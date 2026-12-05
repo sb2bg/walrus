@@ -215,6 +215,9 @@ impl<'a> VM<'a> {
         if let Some(functions) = crate::native_registry::module_functions(&module_name) {
             return Ok(self.std_module(&module_name, &functions));
         }
+        if let Some(source) = crate::stdlib::walrus_module(&module_name) {
+            return self.embedded_module(&module_name, source);
+        }
 
         if module_name.starts_with("std/") {
             return Err(Box::new(WalrusError::ModuleNotFound {
@@ -243,6 +246,36 @@ impl<'a> VM<'a> {
         self.heap = heap;
         self.heap.end_module_load(&cache_key);
 
+        let module = result?;
+        self.heap.cache_module(cache_key, module);
+        Ok(module)
+    }
+
+    /// A standard library module written in Walrus (see
+    /// `stdlib::walrus_module`), run on this heap the first time it is
+    /// imported. The methods module (`methods::WALRUS_METHODS`) runs the
+    /// same way.
+    pub(super) fn embedded_module(&mut self, name: &str, source: &str) -> WalrusResult<Value> {
+        let cache_key = format!("std:{name}");
+        if let Some(module) = self.heap.cached_module(&cache_key) {
+            return Ok(module);
+        }
+        if !self.heap.begin_module_load(&cache_key) {
+            return Err(Box::new(WalrusError::CircularImport {
+                module: name.to_string(),
+            }));
+        }
+        let roots = self.collect_roots();
+        let heap = std::mem::take(&mut self.heap);
+        let (result, heap) = crate::program::run_embedded_module(
+            &format!("<{name}>"),
+            source,
+            self.source_ref.source_map(),
+            heap,
+            roots,
+        );
+        self.heap = heap;
+        self.heap.end_module_load(&cache_key);
         let module = result?;
         self.heap.cache_module(cache_key, module);
         Ok(module)

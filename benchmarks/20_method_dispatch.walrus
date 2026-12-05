@@ -5,15 +5,15 @@ struct Calculator {
     fn add : a, b {
         return a + b;
     }
-    
+
     fn sub : a, b {
         return a - b;
     }
-    
+
     fn mul : a, b {
         return a * b;
     }
-    
+
     fn compute : x {
         return Calculator.add(Calculator.mul(x, 2), Calculator.sub(x, 1));
     }

@@ -1,0 +1,14 @@
+import "std/process";
+
+let r = process.shell("echo out; echo err 1>&2; exit 3");
+println(r["status"]);
+println(r["stdout"].trim());
+println(r["stderr"].trim());
+let run = process.run("sh", ["-c", "printf '%s|' \"$@\"", "sh", "a b", "c"]);
+println([run["status"], run["stdout"]]);
+println(process.pid() > 0);
+try {
+    process.run("walrus-no-such-program", []);
+} catch e {
+    println("cannot run");
+}

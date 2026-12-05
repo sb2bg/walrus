@@ -85,6 +85,9 @@ pub struct InlinePlan {
     pub result_index: usize,
     /// The caller's operand depth at the call.
     pub depth: usize,
+    /// The index of the field cache of the callee's first instruction among
+    /// the compiled code's field caches.
+    pub field_caches: usize,
 }
 
 impl InlinePlan {
@@ -119,6 +122,7 @@ impl InlinePlan {
             frame_start,
             result_index,
             depth,
+            field_caches: 0,
         })
     }
 

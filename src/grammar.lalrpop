@@ -1,7 +1,7 @@
 use crate::ast::{Node, NodeKind};
 use crate::vm::opcode::Opcode;
 use crate::span::{FileId, Span, Spanned};
-use crate::error::{RecoveredParseError, parse_int, parse_float, escape_string, parse_fstring};
+use crate::error::{RecoveredParseError, parse_int, parse_float, escape_string, parse_fstring, raw_string};
 
 grammar(file_id: FileId);
 
@@ -40,7 +40,6 @@ Statement: Node = {
     RawSp<While>,
     RawSp<Func>,
     RawSp<Struct>,
-    <RawSp<TestBlock>> ";",
     <expr: RawSp<Expr>> ";" => {
         let span = *expr.span();
         Node::new(NodeKind::ExpressionStatement(Box::new(expr)), span)
@@ -144,6 +143,9 @@ Float: NodeKind = {
 String: NodeKind = {
 	StrSp<r#""([^"\\]|\\.)*""#> =>? escape_string(<>),
 	StrSp<r#"f"([^"\\]|\\.)*""#> =>? parse_fstring(<>),
+	// Raw strings: no escapes. `r#"..."#` may also contain `"`.
+	StrSp<r#"r"[^"]*""#> => raw_string(<>, 0),
+	StrSp<r##"r#"([^"]|"+[^"#])*"+#"##> => raw_string(<>, 1),
 };
 
 Bool: NodeKind = {
@@ -198,8 +200,14 @@ For: NodeKind = {
 };
 
 Func: NodeKind = {
-    "async" "fn" <n: IdentStr> ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::AsyncFunctionDefinition(n, a, b),
-    "fn" <n: IdentStr> ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::FunctionDefinition(n, a, b),
+    "async" "fn" <n: IdentStr> <a: Params> <b: SpBlock> => NodeKind::AsyncFunctionDefinition(n, a, b),
+    "fn" <n: IdentStr> <a: Params> <b: SpBlock> => NodeKind::FunctionDefinition(n, a, b),
+};
+
+// `: a, b` before a function's body, or nothing for no parameters.
+Params: Vec<String> = {
+    ":" <a: Comma<IdentStr>> => a,
+    () => Vec::new(),
 };
 
 Struct: NodeKind = {
@@ -215,7 +223,7 @@ StructMember: Node = {
 };
 
 StructFunc: NodeKind = {
-    "fn" <n: IdentStr> ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::StructFunctionDefinition(n, a, b),
+    "fn" <n: IdentStr> <a: Params> <b: SpBlock> => NodeKind::StructFunctionDefinition(n, a, b),
 };
 
 Lambda: NodeKind = {
@@ -250,6 +258,19 @@ Assign: NodeKind = {
         NodeKind::IndexAssign(o, Box::new(member_key), e)
     },
     <n: Sp<Postfix>> "[" <i: SpExpr> "]" "=" <e: SpExpr> => NodeKind::IndexAssign(n, i, e),
+    <o: Sp<Postfix>> "." <m: StrSp<IdentStr>> <op: UpdateOp> <e: SpExpr> => NodeKind::MemberUpdate(o, m, op, e),
+    <n: Sp<Postfix>> "[" <i: SpExpr> "]" <op: UpdateOp> <e: SpExpr> => NodeKind::IndexUpdate(n, i, op, e),
+};
+
+UpdateOp: Opcode = {
+    "+=" => Opcode::Add,
+    "-=" => Opcode::Subtract,
+    "*=" => Opcode::Multiply,
+    "/=" => Opcode::Divide,
+    "%=" => Opcode::Modulo,
+    "**=" => Opcode::Power,
+    "or=" => Opcode::Or,
+    "and=" => Opcode::And,
 };
 
 Return: NodeKind = {
@@ -282,10 +303,6 @@ Throw: NodeKind = {
 
 Try: NodeKind = {
     "try" <b: SpBlock> "catch" <c: IdentStr> <e: SpBlock> => NodeKind::Try(b, c, e),
-};
-
-TestBlock: NodeKind = {
-    "start" <Statements> "end",
 };
 
 Block = Brace<Statements>;

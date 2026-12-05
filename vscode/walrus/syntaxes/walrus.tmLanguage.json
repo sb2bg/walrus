@@ -29,6 +29,16 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.raw.walrus",
+          "begin": "\\br#\"",
+          "end": "\"#"
+        },
+        {
+          "name": "string.quoted.raw.walrus",
+          "begin": "\\br\"",
+          "end": "\""
+        },
+        {
           "name": "string.quoted.double.walrus",
           "begin": "f\"",
           "beginCaptures": {
@@ -123,10 +133,6 @@
         {
           "name": "keyword.operator.logical.walrus",
           "match": "\\b(?:and|or|not)\\b"
-        },
-        {
-          "name": "keyword.other.walrus",
-          "match": "\\b(?:start|end)\\b"
         }
       ]
     },

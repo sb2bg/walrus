@@ -325,7 +325,7 @@ impl<'a> VM<'a> {
         let ordering = match numbers(a, b) {
             Some(Numbers::Ints(a, b)) => Some(a.cmp(&b)),
             Some(Numbers::Floats(a, b)) => a.partial_cmp(&b),
-            None => return Err(self.invalid_operation(a, b)),
+            None => Some(self.compare_objects(a, b)?),
         };
         // Comparisons involving NaN are false.
         let Some(ordering) = ordering else {
@@ -338,6 +338,20 @@ impl<'a> VM<'a> {
             Opcode::GreaterEqual => ordering.is_ge(),
             _ => unreachable!("compare called with non-comparison opcode {op:?}"),
         })
+    }
+
+    /// How strings (by their text) and lists or tuples (element by
+    /// element) order.
+    #[cold]
+    fn compare_objects(&self, a: Value, b: Value) -> WalrusResult<std::cmp::Ordering> {
+        match (a, b) {
+            (Value::String(_), Value::String(_))
+            | (Value::List(_), Value::List(_))
+            | (Value::Tuple(_), Value::Tuple(_)) => {
+                super::methods::compare_values(&self.heap, a, b)
+            }
+            _ => Err(self.invalid_operation(a, b)),
+        }
     }
 
     // ------------------------------------------------------------------

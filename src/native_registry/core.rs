@@ -186,6 +186,7 @@ fn native_core_heap_stats(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> Walr
     let key_bytes = heap.push(HeapValue::String("bytes_allocated"));
     let key_bytes_freed = heap.push(HeapValue::String("total_bytes_freed"));
     let key_collections = heap.push(HeapValue::String("total_collections"));
+    let key_full = heap.push(HeapValue::String("full_collections"));
     let key_threshold = heap.push(HeapValue::String("allocation_threshold"));
     let key_mem_threshold = heap.push(HeapValue::String("memory_threshold"));
 
@@ -208,6 +209,7 @@ fn native_core_heap_stats(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> Walr
         key_collections,
         Value::Int(gc_info.total_collections as i64),
     );
+    dict.insert(key_full, Value::Int(gc_info.full_collections as i64));
     dict.insert(
         key_threshold,
         Value::Int(gc_info.allocation_threshold as i64),

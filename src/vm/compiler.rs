@@ -724,6 +724,51 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     self.define_variable(name, span)?;
                 }
             }
+            NodeKind::Reassign(name, node, op)
+                if matches!(op, Opcode::Power | Opcode::Or | Opcode::And) =>
+            {
+                // `x op= y` is `x = x op y`; reading `x` has no side effects,
+                // and `and` and `or` still skip `y` when they can.
+                let current = Node::new(NodeKind::Ident(name.value().to_string()), name.span());
+                let updated = Node::new(NodeKind::BinOp(Box::new(current), op, node), span);
+                self.emit(Node::new(
+                    NodeKind::Reassign(name, Box::new(updated), Opcode::Equal),
+                    span,
+                ))?;
+            }
+            NodeKind::IndexUpdate(object, index, op, value) => {
+                let (object_span, index_span) = (*object.span(), *index.span());
+                let object = self.emit_to_hidden_local("object", *object)?;
+                let index = self.emit_to_hidden_local("index", *index)?;
+                let load =
+                    |name: &str, span| Box::new(Node::new(NodeKind::Ident(name.to_string()), span));
+                let current = Node::new(
+                    NodeKind::Index(load(&object, object_span), load(&index, index_span)),
+                    span,
+                );
+                let updated = Node::new(NodeKind::BinOp(Box::new(current), op, value), span);
+                self.emit(Node::new(
+                    NodeKind::IndexAssign(
+                        load(&object, object_span),
+                        load(&index, index_span),
+                        Box::new(updated),
+                    ),
+                    span,
+                ))?;
+            }
+            NodeKind::MemberUpdate(object, member, op, value) => {
+                let object_span = *object.span();
+                let object = self.emit_to_hidden_local("object", *object)?;
+                let load = || Box::new(Node::new(NodeKind::Ident(object.clone()), object_span));
+                let name = member.value().to_string();
+                let current = Node::new(NodeKind::MemberAccess(load(), name.clone()), span);
+                let updated = Node::new(NodeKind::BinOp(Box::new(current), op, value), span);
+                let key = Node::new(NodeKind::String(name), member.span());
+                self.emit(Node::new(
+                    NodeKind::IndexAssign(load(), Box::new(key), Box::new(updated)),
+                    span,
+                ))?;
+            }
             NodeKind::Reassign(name, node, op) => {
                 enum Target {
                     Local(u32),
@@ -1406,6 +1451,19 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
     }
 
     /// Emit a constant value (used by constant folding).
+    /// Emit `node` and store its value in a new local that no program can
+    /// name, for code that must evaluate an expression once and use it
+    /// twice. Returns the local's name.
+    fn emit_to_hidden_local(&mut self, purpose: &str, node: Node) -> WalrusResult<String> {
+        let span = *node.span();
+        let name = format!("%{purpose}{}", self.instructions.len());
+        self.emit(node)?;
+        let slot = self.instructions.push_local(name.clone());
+        self.instructions
+            .push(Instruction::new(Opcode::StoreAt(slot), span));
+        Ok(name)
+    }
+
     fn emit_constant(&mut self, value: Value, span: Span) {
         match value {
             Value::Bool(Bool::True) => {

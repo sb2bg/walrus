@@ -3,7 +3,7 @@
 use smallvec::SmallVec;
 
 use super::*;
-use crate::arenas::{StringKey, StructDefKey, StructInstKey};
+use crate::arenas::{DictKey, StringKey, StructDefKey, StructInstKey};
 use crate::function::{NativeFunction, VmFunction, WalrusFunction};
 use crate::structs::StructInstance;
 
@@ -406,7 +406,7 @@ impl<'a> VM<'a> {
                 if argc != 0 {
                     return Err(self.arg_count_error("next", 0, argc));
                 }
-                self.heap.iter_next(iter)?.unwrap_or(Value::Void)
+                Some(self.heap.iter_next(iter)?.unwrap_or(Value::Void))
             }
             Value::Iter(_) => {
                 return Err(Box::new(WalrusError::MethodNotFound {
@@ -424,9 +424,55 @@ impl<'a> VM<'a> {
             }
         };
 
+        let Some(result) = result else {
+            // A method written in Walrus: the receiver is its first argument.
+            let Some(method) = self.walrus_method(object, name_key)? else {
+                return Err(Box::new(WalrusError::MethodNotFound {
+                    type_name: object.get_type().to_string(),
+                    method: self.heap.get_string(name_key)?.to_string(),
+                    context: self.error_context(),
+                }));
+            };
+            return self.call_value(method, argc + 1);
+        };
         self.stack.truncate(object_index);
         self.push(result);
         Ok(())
+    }
+
+    /// The method `name` of `receiver` written in Walrus
+    /// (`methods::WALRUS_METHODS`), if there is one.
+    fn walrus_method(&mut self, receiver: Value, name: StringKey) -> WalrusResult<Option<Value>> {
+        let Some(prefix) = methods::walrus_method_prefix(receiver) else {
+            return Ok(None);
+        };
+        if let Some(&method) = self.walrus_methods.get(&(prefix, name)) {
+            return Ok(Some(method));
+        }
+        let module = self.walrus_methods_module()?;
+        let qualified = format!("{prefix}{}", self.heap.get_string(name)?);
+        let method = match self.heap.lookup_interned(&qualified) {
+            Some(key) => self
+                .heap
+                .get_module(module)?
+                .get(&Value::String(key))
+                .copied(),
+            None => None,
+        };
+        if let Some(method) = method {
+            self.walrus_methods.insert((prefix, name), method);
+        }
+        Ok(method)
+    }
+
+    /// The module of methods written in Walrus, run on this heap the first
+    /// time it is needed and cached like any module (so it is a GC root).
+    fn walrus_methods_module(&mut self) -> WalrusResult<DictKey> {
+        let module = self.embedded_module("std/methods", methods::WALRUS_METHODS)?;
+        match module {
+            Value::Module(key) => Ok(key),
+            _ => unreachable!("a module run gives a module"),
+        }
     }
 
     /// Call a function stored in a container (dict entry, module member or

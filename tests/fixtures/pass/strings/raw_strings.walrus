@@ -1,0 +1,23 @@
+import "std/regex";
+
+let start = 1;
+let end = 2;
+println(start + end);
+println(r"C:\new\table");
+println(r"");
+println(core.len(r"\d"));
+println(r#"say "hi" \n"#);
+println(r#""quoted""#);
+println(r#""#);
+println(regex.find_all(r"\d+", "a1 b22 c333").map(: m { return m["text"]; }));
+println(regex.replace(r"(\w+)@(\w+)", "me@x", r"$2\$1"));
+let multi = r"line one
+  line two\";
+println(multi);
+let name = "walrus";
+println(f"{name} {regex.is_match(r"^w", name)}");
+let raw = r"\"; let after = f"{1 + 1}";
+println([raw, after]);
+fn rx : n { return n * 2; }
+let r = rx(3);
+println(r);

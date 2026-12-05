@@ -8,6 +8,7 @@ use super::*;
 use crate::arenas::{ChannelKey, FuncKey};
 use crate::function::WalrusFunction;
 use crate::span::Span;
+use crate::stdlib::{SocketOp, Started};
 use crate::value::{AsyncTask, IoChannel, IoResult};
 
 impl<'a> VM<'a> {
@@ -97,21 +98,81 @@ impl<'a> VM<'a> {
     where
         F: FnOnce() -> Result<IoResult, String> + Send + 'static,
     {
-        let rx = io_pool::submit_io(work, self.io_wakeup_tx.clone());
+        let rx = io_pool::submit_io(work, std::sync::Arc::clone(&self.io_waker));
         self.create_non_runnable_task(AsyncTask::Channel(IoChannel::new(rx)))
+    }
+
+    /// Start socket operation `op` on socket `handle`: a task that is
+    /// already settled if the operation could finish right away, or one the
+    /// event loop completes once the socket is ready.
+    pub(crate) fn socket_io(&mut self, handle: i64, op: SocketOp) -> WalrusResult<Value> {
+        match crate::stdlib::start(handle, op)? {
+            Started::Done(result) => {
+                let task = self.settled_io_task(result);
+                Ok(self.create_non_runnable_task(task))
+            }
+            Started::Blocked(pending) => {
+                let task = self.create_non_runnable_task(AsyncTask::Socket);
+                let Value::Task(key) = task else {
+                    unreachable!("a task value");
+                };
+                crate::stdlib::park(pending, key);
+                Ok(task)
+            }
+        }
+    }
+
+    /// The settled task state for the result of an I/O operation.
+    fn settled_io_task(&mut self, result: Result<IoResult, String>) -> AsyncTask {
+        let outcome = result.and_then(|result| {
+            self.io_result_to_value(result)
+                .map_err(|err| err.to_string())
+        });
+        match outcome {
+            Ok(value) => AsyncTask::Ready(value),
+            Err(message) => AsyncTask::Failed(self.heap.push(HeapValue::String(&message))),
+        }
+    }
+
+    /// Settle the tasks of socket operations that finished, and wake what
+    /// waits on them.
+    pub(crate) fn finish_socket_ops(
+        &mut self,
+        done: Vec<crate::stdlib::Completion>,
+    ) -> WalrusResult<()> {
+        for (task, result) in done {
+            if !matches!(self.heap.get_task(task), Ok(AsyncTask::Socket)) {
+                // Cancelled meanwhile: nobody takes an accepted connection.
+                if let Ok(IoResult::Handle(handle)) = result {
+                    crate::stdlib::close_quietly(handle);
+                }
+                continue;
+            }
+            let settled = self.settled_io_task(result);
+            *self.heap.get_mut_task(task)? = settled;
+            self.wake_task_waiters(task)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for the event loop: up to `timeout`, or forever if `None`.
+    pub(super) fn poll_io(&mut self, timeout: Option<Duration>) -> WalrusResult<()> {
+        let done = crate::stdlib::poll(timeout);
+        self.finish_socket_ops(done)
     }
 
     /// Convert an IoResult from a worker thread into a Value on the VM thread.
     pub(super) fn io_result_to_value(&mut self, result: IoResult) -> WalrusResult<Value> {
         match result {
             IoResult::Stream(stream) => {
-                let handle = crate::stdlib::store_tcp_stream(stream);
+                let handle = crate::stdlib::store_tcp_stream(stream).map_err(|err| {
+                    Box::new(WalrusError::GenericError {
+                        message: format!("net: cannot use the connection: {err}"),
+                    })
+                })?;
                 Ok(Value::Int(handle))
             }
-            IoResult::Listener(listener) => {
-                let handle = crate::stdlib::store_tcp_listener(listener);
-                Ok(Value::Int(handle))
-            }
+            IoResult::Handle(handle) => Ok(Value::Int(handle)),
             IoResult::Bytes(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|e| {
                     Box::new(WalrusError::GenericError {
@@ -222,7 +283,7 @@ impl<'a> VM<'a> {
         }
         let task = self.get_heap().get_task(task_key)?;
         match task {
-            AsyncTask::Channel(_) => Ok(true),
+            AsyncTask::Channel(_) | AsyncTask::Socket => Ok(true),
             AsyncTask::UserRecv { .. } => Ok(false),
             AsyncTask::Timeout { task, .. } => self.task_has_pending_io(*task, visited),
             AsyncTask::Gather { tasks }
@@ -278,6 +339,12 @@ impl<'a> VM<'a> {
 
         let task = self.get_heap().get_task(task_key)?.clone();
         match task {
+            AsyncTask::Socket => {
+                crate::stdlib::cancel(task_key);
+                *self.get_heap_mut().get_mut_task(task_key)? = AsyncTask::Cancelled;
+                self.suspended_tasks.remove(&task_key);
+                Ok(true)
+            }
             AsyncTask::Pending { .. }
             | AsyncTask::Sleep { .. }
             | AsyncTask::Channel(_)
@@ -339,6 +406,7 @@ impl<'a> VM<'a> {
             | AsyncTask::Race { .. }
             | AsyncTask::AllSettled { .. }
             | AsyncTask::Channel(_)
+            | AsyncTask::Socket
             | AsyncTask::UserRecv { .. } => "pending",
             AsyncTask::Ready(_) => "ready",
             AsyncTask::Failed(_) => "failed",
@@ -405,6 +473,7 @@ impl<'a> VM<'a> {
         &mut self,
         task_key: crate::arenas::TaskKey,
     ) -> WalrusResult<()> {
+        self.polled_waits.remove(&task_key);
         let Some(waiters) = self.task_waiters.remove(&task_key) else {
             return Ok(());
         };
@@ -423,14 +492,31 @@ impl<'a> VM<'a> {
         Ok(())
     }
 
-    pub(super) fn refresh_waiting_tasks(&mut self) -> WalrusResult<()> {
-        let mut watched = FxHashSet::default();
+    /// The awaited tasks to poll: those that settle without anyone telling
+    /// the scheduler (sleeps, timeouts, pool jobs, channels, combinators).
+    /// Function tasks and socket operations wake their waiters themselves.
+    fn polled_tasks(&self) -> Vec<crate::arenas::TaskKey> {
+        let mut watched = Vec::with_capacity(self.polled_waits.len() + 1);
         if let Some(suspended) = &self.suspended_main {
-            watched.insert(suspended.waiting_on);
+            watched.push(suspended.waiting_on);
         }
-        watched.extend(self.task_waiters.keys().copied());
+        watched.extend(self.polled_waits.iter().copied());
+        watched
+    }
 
-        for task_key in watched {
+    /// Whether a waiter on `task` relies on polling to learn it settled.
+    fn needs_polling(&self, task: crate::arenas::TaskKey) -> bool {
+        !matches!(
+            self.heap.get_task(task),
+            Ok(AsyncTask::Pending { .. } | AsyncTask::Socket)
+        )
+    }
+
+    pub(super) fn refresh_waiting_tasks(&mut self) -> WalrusResult<()> {
+        if self.polled_waits.is_empty() && self.suspended_main.is_none() {
+            return Ok(());
+        }
+        for task_key in self.polled_tasks() {
             if matches!(
                 self.poll_task_resolution(task_key)?,
                 TaskResolution::Ready(_) | TaskResolution::Failed(_) | TaskResolution::Cancelled
@@ -467,7 +553,7 @@ impl<'a> VM<'a> {
     ) -> WalrusResult<TaskResolution> {
         let task = self.get_heap().get_task(task_key)?.clone();
         match task {
-            AsyncTask::Pending { .. } => Ok(TaskResolution::Pending),
+            AsyncTask::Pending { .. } | AsyncTask::Socket => Ok(TaskResolution::Pending),
             AsyncTask::Ready(value) => Ok(TaskResolution::Ready(value)),
             AsyncTask::Failed(value) => Ok(TaskResolution::Failed(value)),
             AsyncTask::Cancelled => Ok(TaskResolution::Cancelled),
@@ -663,6 +749,7 @@ impl<'a> VM<'a> {
             }
             AsyncTask::Pending { .. }
             | AsyncTask::Channel(_)
+            | AsyncTask::Socket
             | AsyncTask::UserRecv { .. }
             | AsyncTask::Ready(_)
             | AsyncTask::Failed(_)
@@ -671,15 +758,8 @@ impl<'a> VM<'a> {
     }
 
     pub(super) fn next_scheduler_deadline(&self) -> WalrusResult<Option<Instant>> {
-        let mut watched = FxHashSet::default();
         let mut deadline: Option<Instant> = None;
-
-        if let Some(suspended) = &self.suspended_main {
-            watched.insert(suspended.waiting_on);
-        }
-        watched.extend(self.task_waiters.keys().copied());
-
-        for task_key in watched {
+        for task_key in self.polled_tasks() {
             let mut visited = FxHashSet::default();
             if let Some(next) = self.next_deadline_for_task(task_key, &mut visited)? {
                 deadline = Some(match deadline {
@@ -693,13 +773,7 @@ impl<'a> VM<'a> {
     }
 
     pub(super) fn scheduler_has_pending_io(&self) -> WalrusResult<bool> {
-        let mut watched = FxHashSet::default();
-        if let Some(suspended) = &self.suspended_main {
-            watched.insert(suspended.waiting_on);
-        }
-        watched.extend(self.task_waiters.keys().copied());
-
-        for task_key in watched {
+        for task_key in self.polled_tasks() {
             let mut visited = FxHashSet::default();
             if self.task_has_pending_io(task_key, &mut visited)? {
                 return Ok(true);
@@ -710,8 +784,14 @@ impl<'a> VM<'a> {
     }
 
     pub(super) fn wait_for_scheduler_progress(&mut self) -> WalrusResult<()> {
-        let deadline = self.next_scheduler_deadline()?;
-        let has_io = self.scheduler_has_pending_io()?;
+        let deadline = match (
+            self.next_scheduler_deadline()?,
+            crate::stdlib::next_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let has_io = crate::stdlib::has_parked() || self.scheduler_has_pending_io()?;
 
         if deadline.is_none() && !has_io {
             return Err(Box::new(WalrusError::GenericError {
@@ -721,17 +801,8 @@ impl<'a> VM<'a> {
             }));
         }
 
-        if let Some(deadline) = deadline {
-            let now = Instant::now();
-            if deadline > now {
-                let timeout = deadline.duration_since(now);
-                let _ = self.io_wakeup_rx.recv_timeout(timeout);
-            }
-        } else {
-            let _ = self.io_wakeup_rx.recv();
-        }
-
-        Ok(())
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        self.poll_io(timeout)
     }
 
     pub(super) fn main_waiting_task_resolved(&mut self) -> WalrusResult<bool> {
@@ -822,6 +893,9 @@ impl<'a> VM<'a> {
                     .entry(waiting_on)
                     .or_default()
                     .push(task_key);
+                if self.needs_polling(waiting_on) {
+                    self.polled_waits.insert(waiting_on);
+                }
                 Ok(())
             }
             Err(err) => self.fail_task_with_error(task_key, *err),

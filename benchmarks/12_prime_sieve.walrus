@@ -6,10 +6,10 @@ fn sieve : n {
     for i in 0..(n + 1) {
         is_prime.push(true);
     }
-    
+
     is_prime[0] = false;
     is_prime[1] = false;
-    
+
     let p = 2;
     while p * p <= n {
         if is_prime[p] {
@@ -21,14 +21,14 @@ fn sieve : n {
         }
         p = p + 1;
     }
-    
+
     let primes = [];
     for i in 0..(n + 1) {
         if is_prime[i] {
             primes.push(i);
         }
     }
-    
+
     return primes;
 }
 

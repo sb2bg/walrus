@@ -33,8 +33,8 @@ println(f"fib(25) = {fib(25)}");
 - **Control flow**: `if`/`else`, `while`, `for … in` over ranges and iterables, `break`/`continue`
 - **Errors**: `try`/`catch`/`throw`; runtime errors (including integer overflow and runaway recursion) are catchable
 - **Async**: `async fn`, `await`, tasks and channels (`std/async`)
-- **Modules and packages**: `import "file.walrus"`, `import @package`, and a standard library for files, processes, TCP, HTTP and math
-- **Tooling**: a REPL, bytecode disassembler, interactive debugger, and a language server with a VS Code extension
+- **Modules and packages**: `import "file.walrus"`, `import @package`, and a standard library for files, paths, processes, time, regular expressions, TCP, HTTP, math and testing
+- **Tooling**: a REPL, a formatter (`walrus fmt`), bytecode disassembler, interactive debugger, and a language server with a VS Code extension
 
 ## Installation
 
@@ -55,10 +55,21 @@ walrus                       # start the REPL
 walrus program.walrus        # run a file
 walrus --disassemble file    # print the bytecode instead of running
 walrus --debugger file       # run under the interactive debugger
+walrus fmt [paths]           # format .walrus files in place (--check to only report)
 walrus --help                # all options
 ```
 
 From a checkout, use `cargo run --release -- <args>` in place of `walrus`.
+
+In the REPL, definitions carry over from one input to the next, the value
+of an expression is printed, and the final `;` may be left off. `.exit`
+(or end of input) leaves.
+
+`walrus fmt` indents four spaces per nesting level, normalizes spacing
+around brackets, commas and semicolons, and trims trailing whitespace and
+extra blank lines. It changes only whitespace outside strings and
+comments, and it checks that the formatted file parses to the same program
+before writing it.
 
 ### JIT
 
@@ -118,6 +129,9 @@ let pair = ("key", 42);
 let data = {"key": "value", "count": 10};
 ```
 
+Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `or=`, `and=`)
+works on variables, fields and indices: `point.x += 1`, `counts[k] *= 2`.
+
 One-element tuples require a trailing comma: `(value,)`. Dictionary iteration yields
 `(key, value)` tuples. Dictionary keys are limited to immutable primitive values.
 
@@ -160,14 +174,26 @@ println(f"List has {core.len(items)} items: {items}");
 println(f"Score: {score * 100 / 100}%");
 ```
 
+Raw strings keep backslashes as written, which suits regular expressions
+and Windows paths; `r#"..."#` may also contain `"`:
+
+```walrus
+println(r"C:\new\table");         // C:\new\table
+println(r#"say "hi""#);          // say "hi"
+```
+
 ### Functions
 
 ```walrus
 fn factorial : n {
     if n <= 1 {
-            return 1;
+        return 1;
     }
     return n * factorial(n - 1);
+}
+
+fn greet {  // no parameters: no `:`
+    return "hello";
 }
 
 let result = factorial(5);  // 120
@@ -330,6 +356,16 @@ Other modules are imported explicitly:
 | `std/async` | Tasks and channels                        |
 | `std/net`   | TCP sockets                               |
 | `std/http`  | HTTP request parsing and responses        |
+| `std/time`  | Clocks, UTC dates and ISO timestamps      |
+| `std/fs`    | Directories and file metadata             |
+| `std/path`  | Joining and splitting path strings        |
+| `std/process` | Running other programs                  |
+| `std/regex` | Regular expressions                       |
+| `std/test`  | Assertions and a test runner              |
+
+Lists, strings and dicts have built-in methods (`map`, `filter`,
+`sort_by`, `join`, `find`, `items`, ...): see
+[docs/methods.md](docs/methods.md).
 
 See [docs/stdlib.md](docs/stdlib.md) for the full reference and
 [docs/packages.md](docs/packages.md) for `import @package` and `Walrus.toml`.

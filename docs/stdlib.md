@@ -11,6 +11,8 @@ import "std/http";
 import "std/async" as asyncx;
 ```
 
+`std/test` is written in Walrus itself; the rest are native.
+
 ## `std/core`
 
 | Function               | Description                                   |
@@ -20,9 +22,9 @@ import "std/async" as asyncx;
 | `core.str(x)`          | Convert value to string                       |
 | `core.type(x)`         | Get type name of a value                      |
 | `core.input(prompt)`   | Read user input with prompt                   |
-| `core.gc()`            | Manually trigger garbage collection (VM mode) |
+| `core.gc()`            | Run a full garbage collection                 |
 | `core.heap_stats()`    | Get heap statistics as a dict (VM mode)       |
-| `core.gc_threshold(n)` | Configure GC allocation threshold (VM mode)   |
+| `core.gc_threshold(n)` | Set the allocations between collections       |
 
 `core` is auto-imported by the prelude in every file.
 You only need an explicit import if you want a different alias:
@@ -117,8 +119,8 @@ if core.len(args) < 2 {
 | `net.tcp_local_port(listener)`      | Return the listener's local bound port (useful with port `0`) |
 | `net.tcp_peer_addr(stream)`         | Return the remote peer address for a connected stream         |
 | `net.tcp_stream_local_addr(stream)` | Return the local socket address for a connected stream        |
-| `net.tcp_set_read_timeout(stream, ms_or_void)` | Set or clear the read timeout on a stream       |
-| `net.tcp_set_write_timeout(stream, ms_or_void)`| Set or clear the write timeout on a stream      |
+| `net.tcp_set_read_timeout(stream, ms_or_void)` | Set or clear the read timeout: reads started afterwards fail with "timed out" if no data comes within it |
+| `net.tcp_set_write_timeout(stream, ms_or_void)`| Set or clear the write timeout: writes started afterwards fail with "timed out" if they cannot finish within it |
 | `net.tcp_set_nodelay(stream, enabled)` | Enable or disable `TCP_NODELAY`                            |
 | `net.tcp_shutdown(stream, how)`     | Shutdown `read`, `write`, or `both` sides of a TCP stream    |
 | `net.tcp_read(stream, max_bytes)`   | Read up to `max_bytes` bytes (returns `void` at EOF)          |
@@ -310,4 +312,133 @@ while value != void {
     value = await asyncx.recv(ends[1]);
 }
 await task;
+```
+
+## `std/time` - Clocks and Dates
+
+Dates are UTC. Timestamps are seconds since the Unix epoch.
+
+| Function                                  | Description                                                              |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| `time.now()`                              | Seconds since the epoch, as a float                                      |
+| `time.now_ms()`                           | Milliseconds since the epoch, as an int                                  |
+| `time.monotonic()`                        | Seconds from a fixed point; never goes back. Use it to time things       |
+| `time.date(seconds)`                      | `{year, month, day, hour, minute, second, weekday}` (weekday 0 = Monday) |
+| `time.iso(seconds)`                       | ISO 8601 string such as `2024-02-29T12:34:56Z`                           |
+| `time.from_date(y, mo, d, h, mi, s)`      | The timestamp (int) of a UTC date and time                               |
+
+```walrus
+import "std/time";
+
+let began = time.monotonic();
+println(time.iso(time.now()));          // 2026-12-05T09:30:00Z
+let today = time.date(time.now());
+println(today["weekday"]);                // 0 is Monday
+println(time.monotonic() - began);
+```
+
+## `std/fs` - File System
+
+Reading and writing file contents is in `std/io`; `std/fs` handles
+directories and metadata. Failures throw.
+
+| Function                | Description                                                |
+| ----------------------- | ---------------------------------------------------------- |
+| `fs.list_dir(path)`     | Names of a directory's entries, sorted                     |
+| `fs.mkdir(path)`        | Create a directory and missing parents (no error if there) |
+| `fs.remove(path)`       | Remove a file or an empty directory                        |
+| `fs.rename(from, to)`   | Move or rename                                             |
+| `fs.copy(from, to)`     | Copy a file; returns the bytes copied                      |
+| `fs.exists(path)`       | Whether anything is at the path                            |
+| `fs.is_file(path)`      | Whether it is a file                                       |
+| `fs.is_dir(path)`       | Whether it is a directory                                  |
+| `fs.size(path)`         | File size in bytes                                         |
+| `fs.modified(path)`     | Last change time, in seconds since the epoch               |
+
+## `std/path` - Path Strings
+
+These work on strings only, without touching the file system (except
+`absolute`, which reads the working directory). Missing parts are `void`.
+
+| Function                 | Description                                                  |
+| ------------------------ | ------------------------------------------------------------ |
+| `path.join(parts)`       | Join a list of parts with the platform's separator           |
+| `path.basename(p)`       | Last part: `"a/b.txt"` → `"b.txt"`                           |
+| `path.dirname(p)`        | Everything before it: `"a/b.txt"` → `"a"`                    |
+| `path.extension(p)`      | Extension without the dot: `"b.tar.gz"` → `"gz"`             |
+| `path.stem(p)`           | Last part without its extension: `"b.tar.gz"` → `"b.tar"`    |
+| `path.normalize(p)`      | Drop `.` parts and resolve `..` where possible               |
+| `path.absolute(p)`       | Absolute against the working directory, normalized           |
+| `path.is_absolute(p)`    | Whether the path is absolute                                 |
+
+## `std/process` - Running Programs
+
+Both functions wait for the program and return `{status, stdout, stderr}`.
+`status` is the exit code, or `void` if a signal ended the program.
+
+| Function                     | Description                                                     |
+| ---------------------------- | --------------------------------------------------------------- |
+| `process.run(program, args)` | Run a program with a list of arguments (no shell involved)      |
+| `process.shell(command)`     | Run a command line with `sh -c` (`cmd /C` on Windows)           |
+| `process.pid()`              | This process's id                                               |
+
+Prefer `run` when any argument comes from outside the program: `shell`
+passes its string to the shell as it is.
+
+## `std/regex` - Regular Expressions
+
+Patterns use the syntax of Rust's [`regex`](https://docs.rs/regex) crate.
+Raw strings (`r"\d+"`) keep backslashes as written; in ordinary strings,
+write them twice (`"\\d+"`). Compiled patterns
+are cached, so using one in a loop is cheap. Positions count characters.
+
+| Function                                 | Description                                                         |
+| ---------------------------------------- | ------------------------------------------------------------------- |
+| `regex.is_match(pattern, text)`          | Whether the pattern matches anywhere                                |
+| `regex.find(pattern, text)`              | First match as `{text, start, end, groups}`, or `void`              |
+| `regex.find_all(pattern, text)`          | Every match, as a list of those dicts                               |
+| `regex.replace(pattern, text, with)`     | Replace every match; `$1` or `${name}` refer to groups              |
+| `regex.split(pattern, text)`             | The parts between matches                                           |
+| `regex.escape(text)`                     | Escape special characters, to match the text literally              |
+
+`groups` lists the capture groups in order; a group that did not take
+part in the match is `void`.
+
+```walrus
+import "std/regex";
+
+let m = regex.find(r"(\d+)-(\d+)", "call 555-0100");
+println(m["groups"]);                                  // [555, 0100]
+println(regex.replace(r"\s+", "a   b  c", " "));       // a b c
+```
+
+## `std/test` - Testing
+
+A small test runner, written in Walrus.
+
+| Function                               | Description                                                     |
+| -------------------------------------- | --------------------------------------------------------------- |
+| `test.assert(condition, message)`      | Throw `message` unless `condition` holds                        |
+| `test.assert_eq(actual, expected)`     | Throw unless the two are equal                                  |
+| `test.assert_ne(actual, unexpected)`   | Throw if the two are equal                                      |
+| `test.assert_near(a, b, tolerance)`    | Throw unless two numbers are within `tolerance`                 |
+| `test.assert_throws(f)`                | Call `f`; throw unless it throws. Returns what it threw         |
+| `test.fail(message)`                   | Throw `message`                                                 |
+| `test.run(tests)`                      | Run tests and print a report; returns `{passed, failed, failures}` |
+| `test.main(tests)`                     | `run`, then exit with status 1 if any test failed               |
+
+`tests` is a dict of name to zero-parameter function (run in name order)
+or a list of `(name, function)` tuples (run in list order).
+
+```walrus
+import "std/test";
+
+fn add : a, b { return a + b; }
+
+test.main({
+    "adds": : { test.assert_eq(add(2, 3), 5); },
+    "rejects strings": : {
+        test.assert_throws(: { add(1, "x"); });
+    },
+});
 ```

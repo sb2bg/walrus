@@ -686,9 +686,14 @@ impl<'a> Analyzer<'a> {
             NodeKind::Range(None, right) => {
                 self.walk(right);
             }
-            NodeKind::IndexAssign(target, index, value) => {
+            NodeKind::IndexAssign(target, index, value)
+            | NodeKind::IndexUpdate(target, index, _, value) => {
                 self.walk(target);
                 self.walk(index);
+                self.walk(value);
+            }
+            NodeKind::MemberUpdate(target, _, _, value) => {
+                self.walk(target);
                 self.walk(value);
             }
             NodeKind::FunctionCall(callee, args) => {

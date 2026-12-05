@@ -31,10 +31,9 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::mpsc;
 
 use log::{debug, log_enabled};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use instruction_set::InstructionSet;
 
@@ -175,15 +174,21 @@ pub struct VM<'a> {
     /// Contexts set aside while another one runs on this VM (for example the
     /// caller of `asyncx.yield` while queued tasks run). They are GC roots.
     saved_contexts: Vec<ExecutionContext>,
+    /// Methods written in Walrus found so far, by receiver kind and name
+    /// (see `methods::WALRUS_METHODS`). Their module keeps them alive.
+    walrus_methods: FxHashMap<(&'static str, crate::arenas::StringKey), Value>,
 
     // Scheduler state.
     async_task_queue: VecDeque<TaskKey>,
     suspended_main: Option<SuspendedExecution>,
     suspended_tasks: FxHashMap<TaskKey, SuspendedExecution>,
     task_waiters: FxHashMap<TaskKey, Vec<TaskKey>>,
+    /// The tasks in `task_waiters` the scheduler polls (see
+    /// `refresh_waiting_tasks`).
+    polled_waits: FxHashSet<TaskKey>,
     /// Worker threads send `()` here to wake the event loop.
-    io_wakeup_tx: mpsc::Sender<()>,
-    io_wakeup_rx: mpsc::Receiver<()>,
+    /// Wakes the event loop when the blocking I/O pool finishes a job.
+    io_waker: std::sync::Arc<mio::Waker>,
 
     source_ref: SourceRef<'a>,
 
@@ -226,6 +231,7 @@ impl<'a> VM<'a> {
                         waiting_on,
                     });
 
+                    let mut steps = 0u32;
                     while self.suspended_main.is_some() {
                         self.refresh_waiting_tasks()?;
                         if self.resume_main_if_ready()? {
@@ -234,6 +240,12 @@ impl<'a> VM<'a> {
 
                         if let Some(task_key) = self.next_runnable_task()? {
                             self.run_pending_task_to_completion(task_key)?;
+                            // Tasks that keep each other busy must not
+                            // starve sockets: look at them now and then.
+                            steps += 1;
+                            if steps.is_multiple_of(64) && crate::stdlib::has_parked() {
+                                self.poll_io(Some(std::time::Duration::ZERO))?;
+                            }
                             continue;
                         }
 

@@ -49,6 +49,16 @@ const MAX_CODE_LEN: usize = 20_000;
 /// Code with more locals and operands than this stays interpreted.
 const MAX_SLOTS: usize = 2_000;
 
+/// Where the caches that a code unit's native code embeds live.
+#[derive(Clone, Copy)]
+pub struct CacheAddresses {
+    /// Its [`call_sites`] call caches.
+    pub calls: usize,
+    /// Its field caches: one per instruction of the code, then of each
+    /// function to inline, in order.
+    pub fields: usize,
+}
+
 /// Owns the executable memory of compiled code. Code is never freed: a
 /// compiled function stays valid for the life of the thread.
 pub struct Compiler {
@@ -91,14 +101,14 @@ impl Compiler {
 
     /// Compile `code`, analyzed as `analysis`, calling the runtime through
     /// `helpers`. `arity` is the number of arguments its function takes, and
-    /// `caches` the address of its [`call_sites`] call caches.
+    /// `caches` where its caches are.
     pub fn compile(
         &mut self,
         code: &CodeImage,
         analysis: &Analysis,
         helpers: fn(Helper) -> HelperFn,
         arity: usize,
-        caches: usize,
+        caches: CacheAddresses,
         inline: Vec<Inlinee>,
     ) -> Result<Compiled, String> {
         let frame_size = code.frame_size();
@@ -112,9 +122,17 @@ impl Compiler {
         self.module.clear_context(&mut self.ctx);
         self.ctx.func.signature = native_signature(self.ctx.func.signature.call_conv);
 
+        // The field caches of inlined code follow the code unit's, in order.
+        let mut cache_offset = code.len();
         let plans: Vec<InlinePlan> = inline
             .into_iter()
-            .filter_map(|inlinee| InlinePlan::new(inlinee, analysis, code.opcodes()))
+            .filter_map(|inlinee| {
+                let offset = cache_offset;
+                cache_offset += inlinee.code.len();
+                let mut plan = InlinePlan::new(inlinee, analysis, code.opcodes())?;
+                plan.field_caches = offset;
+                Some(plan)
+            })
             .collect();
         let max_depth = plans
             .iter()
@@ -123,16 +141,7 @@ impl Compiler {
 
         let resume_points = {
             let builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_ctx);
-            Gen::new(
-                builder,
-                code,
-                analysis,
-                helpers,
-                arity,
-                caches as i64,
-                &plans,
-            )
-            .run()
+            Gen::new(builder, code, analysis, helpers, arity, caches, &plans).run()
         };
 
         let id = self
@@ -256,7 +265,7 @@ impl CodeImage {
         self.frame_size
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.opcodes.len()
     }
 
@@ -330,8 +339,8 @@ struct HeapLayout {
     /// its `StructInstance` is.
     instances: VecLayout,
     instance_entry: (i64, i32),
-    /// An instance's fields (see `structs::layout`).
-    fields: VecLayout,
+    /// A shape's field names (see `structs::layout`).
+    names: VecLayout,
 }
 
 /// The heap layout, or `None` if Rust laid a `Vec` out in a way it cannot
@@ -346,7 +355,7 @@ fn heap_layout() -> Option<&'static HeapLayout> {
                 values: arena::layout::vec(|| Value::Void)?,
                 instances: arena::entries_layout::<StructInstance>()?,
                 instance_entry: arena::layout::entry::<StructInstance>(),
-                fields: arena::layout::vec(structs::layout::sample_field)?,
+                names: arena::layout::vec(StringKey::default)?,
             })
         })
         .as_ref()
@@ -361,6 +370,9 @@ struct Frame<'a> {
     arity: usize,
     /// The address of the call cache of each call site, by instruction.
     caches: Vec<i64>,
+    /// The address of the field cache of the first instruction; each
+    /// instruction has one (see `FieldCache`).
+    field_caches: i64,
     /// The first of the frame's variables: a tag and a payload per local
     /// and operand, then the frame's two addresses.
     vars: usize,
@@ -386,6 +398,7 @@ impl<'a> Frame<'a> {
         an: &'a Analysis,
         arity: usize,
         caches: Vec<i64>,
+        field_caches: i64,
         vars: usize,
     ) -> Self {
         let len = code.len();
@@ -397,6 +410,7 @@ impl<'a> Frame<'a> {
             frame_size: code.frame_size(),
             arity,
             caches,
+            field_caches,
             vars,
             fp: placeholder,
             base: placeholder,
@@ -429,6 +443,8 @@ struct Inlined {
 
 /// Generates one function.
 struct Gen<'a> {
+    /// The address of the code unit's field caches (see [`Frame::field_caches`]).
+    field_caches: i64,
     b: FunctionBuilder<'a>,
     helpers: fn(Helper) -> HelperFn,
     helper_sig: SigRef,
@@ -463,9 +479,10 @@ impl<'a> Gen<'a> {
         an: &'a Analysis,
         helpers: fn(Helper) -> HelperFn,
         arity: usize,
-        caches: i64,
+        caches: CacheAddresses,
         plans: &'a [InlinePlan],
     ) -> Self {
+        let field_caches = caches.fields as i64;
         // The variables of the code unit's frame, then of each inlined one.
         let mut vars = Frame::var_count(code, an);
         let mut plan_vars = Vec::with_capacity(plans.len());
@@ -502,7 +519,15 @@ impl<'a> Gen<'a> {
             helper_sig,
             native_sig,
             heap: heap_layout(),
-            f: Frame::new(code, an, arity, cache_addresses(code, caches), 0),
+            f: Frame::new(
+                code,
+                an,
+                arity,
+                cache_addresses(code, caches.calls as i64),
+                field_caches,
+                0,
+            ),
+            field_caches,
             plans,
             plan_vars,
             ctx: placeholder,
@@ -1111,6 +1136,21 @@ impl<'a> Gen<'a> {
         self.b.ins().iadd_imm(entry, i64::from(value_offset))
     }
 
+    /// To `slow` unless native code may change the object at `object` (as
+    /// [`Self::arena_object`] gives it, from entries with `entry` layout) in
+    /// place: an old object that has not changed since the last collection
+    /// must be changed by the runtime, which remembers it (the write
+    /// barrier; see `arena::Generation`).
+    fn check_writable(&mut self, object: IrValue, (_, value_offset): (i64, i32), slow: Block) {
+        let state = self
+            .b
+            .ins()
+            .uload8(I64, TRUSTED, object, arena::layout::STATE - value_offset);
+        let unchanged_old = i64::from(arena::layout::UNCHANGED_OLD);
+        let writable = self.b.ins().icmp_imm(IntCC::NotEqual, state, unchanged_old);
+        self.continue_if(writable, slow);
+    }
+
     /// The address of element `index` of the `Vec<Value>` at `vec`,
     /// counting from the end if negative; to `slow` if out of bounds.
     fn element(&mut self, vec: IrValue, index: IrValue, slow: Block) -> IrValue {
@@ -1127,43 +1167,86 @@ impl<'a> Gen<'a> {
     }
 
     /// The address of the value of the field named `name` of the
-    /// `StructInstance` at `instance`; to `slow` if it has none.
-    fn field(&mut self, instance: IrValue, name: IrValue, slow: Block) -> IrValue {
-        let layout = self.heap.expect("heap layout").fields;
-        let fields = self
+    /// `StructInstance` at `instance`; to `slow` if it has none. The field
+    /// cache of instruction `ip` remembers the slot for the instance's shape.
+    fn field(&mut self, ip: usize, instance: IrValue, name: IrValue, slow: Block) -> IrValue {
+        let layout = self.heap.expect("heap layout");
+        let cache = self.f.field_caches + ip as i64 * i64::from(offset::FIELD_CACHE_SIZE);
+        let cache = self.b.ins().iconst(I64, cache);
+        let shape = self
             .b
             .ins()
-            .iadd_imm(instance, i64::from(structs::layout::FIELDS));
-        let data = self.b.ins().load(I64, TRUSTED, fields, layout.ptr);
-        let len = self.b.ins().load(I64, TRUSTED, fields, layout.len);
-        let end_offset = self.b.ins().imul_imm(len, structs::layout::FIELD_SIZE);
-        let end = self.b.ins().iadd(data, end_offset);
+            .load(I64, TRUSTED, instance, structs::layout::SHAPE);
+        let found = self.b.create_block();
+        self.b.append_block_param(found, I64);
+        let search = self.b.create_block();
 
-        // Structs have few fields: search them in order.
+        // The shape and name the access saw last?
+        let cached_shape = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_SHAPE);
+        let cached_name = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_NAME);
+        let same_shape = self.b.ins().icmp(IntCC::Equal, shape, cached_shape);
+        let same_name = self.b.ins().icmp(IntCC::Equal, name, cached_name);
+        let hit = self.b.ins().band(same_shape, same_name);
+        let cached_slot = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, cache, offset::FIELD_CACHE_SLOT);
+        self.b.ins().brif(hit, found, &[cached_slot], search, &[]);
+
+        // Otherwise search the shape's names, and remember where the field is.
+        self.b.switch_to_block(search);
+        let names = self
+            .b
+            .ins()
+            .iadd_imm(shape, i64::from(structs::layout::SHAPE_NAMES));
+        let data = self.b.ins().load(I64, TRUSTED, names, layout.names.ptr);
+        let len = self.b.ins().load(I64, TRUSTED, names, layout.names.len);
         let head = self.b.create_block();
         self.b.append_block_param(head, I64);
         let body = self.b.create_block();
-        let found = self.b.create_block();
-        self.b.ins().jump(head, &[data]);
+        let hit = self.b.create_block();
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().jump(head, &[zero]);
 
         self.b.switch_to_block(head);
-        let entry = self.b.block_params(head)[0];
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, entry, end);
+        let slot = self.b.block_params(head)[0];
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, slot, len);
         self.b.ins().brif(more, body, &[], slow, &[]);
 
         self.b.switch_to_block(body);
-        let key = self
+        let entry_offset = self.b.ins().ishl_imm(slot, 3);
+        let entry = self.b.ins().iadd(data, entry_offset);
+        let key = self.b.ins().load(I64, TRUSTED, entry, 0);
+        let matched = self.b.ins().icmp(IntCC::Equal, key, name);
+        let next = self.b.ins().iadd_imm(slot, 1);
+        self.b.ins().brif(matched, hit, &[], head, &[next]);
+
+        self.b.switch_to_block(hit);
+        for (value, field) in [
+            (shape, offset::FIELD_CACHE_SHAPE),
+            (name, offset::FIELD_CACHE_NAME),
+            (slot, offset::FIELD_CACHE_SLOT),
+        ] {
+            self.b.ins().store(TRUSTED, value, cache, field);
+        }
+        self.b.ins().jump(found, &[slot]);
+
+        // The value at the slot: the shape says the instance has it.
+        self.b.switch_to_block(found);
+        let slot = self.b.block_params(found)[0];
+        let values = self
             .b
             .ins()
-            .load(I64, TRUSTED, entry, structs::layout::FIELD_NAME);
-        let hit = self.b.ins().icmp(IntCC::Equal, key, name);
-        let next = self.b.ins().iadd_imm(entry, structs::layout::FIELD_SIZE);
-        self.b.ins().brif(hit, found, &[], head, &[next]);
-
-        self.b.switch_to_block(found);
-        self.b
-            .ins()
-            .iadd_imm(entry, i64::from(structs::layout::FIELD_VALUE))
+            .iadd_imm(instance, i64::from(structs::layout::VALUES));
+        let data = self.b.ins().load(I64, TRUSTED, values, layout.values.ptr);
+        let value_offset = self.b.ins().imul_imm(slot, i64::from(VALUE_SIZE));
+        self.b.ins().iadd(data, value_offset)
     }
 
     /// The `StructInstance` that `instance`, a struct instance value, names;
@@ -1280,6 +1363,7 @@ impl<'a> Gen<'a> {
                 object.payload,
                 slow,
             );
+            self.check_writable(items, layout.sequence_entry, slow);
             let element = self.element(items, index.payload, slow);
             self.store_value_at(element, value);
             self.b.ins().jump(done, &[]);
@@ -1292,7 +1376,8 @@ impl<'a> Gen<'a> {
             let ok = self.b.ins().band(is_instance, is_name);
             self.continue_if(ok, slow);
             let instance = self.instance(object, slow);
-            let field = self.field(instance, index.payload, slow);
+            self.check_writable(instance, layout.instance_entry, slow);
+            let field = self.field(ip, instance, index.payload, slow);
             self.store_value_at(field, value);
             self.b.ins().jump(done, &[]);
         } else {
@@ -1318,7 +1403,7 @@ impl<'a> Gen<'a> {
         let ok = self.b.ins().band(is_instance, is_name);
         self.continue_if(ok, slow);
         let instance = self.instance(object, slow);
-        let field = self.field(instance, member.payload, slow);
+        let field = self.field(ip, instance, member.payload, slow);
         let (tag, payload) = self.load_value(field);
         self.b.ins().jump(merge, &[tag, payload]);
 
@@ -1438,11 +1523,14 @@ impl<'a> Gen<'a> {
         let fp = self.b.ins().iadd_imm(self.f.base, plan.frame_start as i64);
         let stack_pointer = self.b.ins().iadd_imm(self.f.base, plan.result_index as i64);
         let code = &inlinee.code;
+        let field_caches =
+            self.field_caches + plan.field_caches as i64 * i64::from(offset::FIELD_CACHE_SIZE);
         let mut frame = Frame::new(
             code,
             &plan.analysis,
             args.len(),
             vec![0; code.len()],
+            field_caches,
             self.plan_vars[index],
         );
         frame.fp = fp;
@@ -2973,6 +3061,7 @@ impl<'a> Gen<'a> {
                     receiver.payload,
                     generic,
                 );
+                self.check_writable(items, layout.sequence_entry, generic);
                 let values = layout.values;
                 let len = self.b.ins().load(I64, TRUSTED, items, values.len);
                 let capacity = self.b.ins().load(I64, TRUSTED, items, values.cap);

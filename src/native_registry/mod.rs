@@ -9,13 +9,17 @@ use crate::vm::VM;
 
 mod asyncx;
 mod core;
+mod fs;
 mod helpers;
 mod http;
 mod io;
 mod json;
 mod math;
 mod net;
+mod process;
+mod regex;
 mod sys;
+mod time;
 
 pub type NativeHandler = for<'a> fn(&mut VM<'a>, &[Value], Span) -> WalrusResult<Value>;
 
@@ -61,6 +65,10 @@ pub static NATIVE_SPECS: Lazy<Vec<NativeSpec>> = Lazy::new(|| {
     specs.extend_from_slice(http::SPECS);
     specs.extend_from_slice(math::SPECS);
     specs.extend_from_slice(json::SPECS);
+    specs.extend_from_slice(time::SPECS);
+    specs.extend_from_slice(fs::SPECS);
+    specs.extend_from_slice(process::SPECS);
+    specs.extend_from_slice(regex::SPECS);
     specs.sort_by_key(|spec| spec.id as usize);
     for (index, spec) in specs.iter().enumerate() {
         assert_eq!(

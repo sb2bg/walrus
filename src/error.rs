@@ -81,6 +81,10 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
         String {
             escape: bool,
         },
+        /// `r"..."` (hashed: `r#"..."#`): no escapes.
+        RawString {
+            hashed: bool,
+        },
         LineComment,
         BlockComment {
             prev_star: bool,
@@ -126,6 +130,28 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
                     continue;
                 }
 
+                let starts_raw =
+                    ch == 'r' && prev_char.is_none_or(|prev| !is_ident_char(prev)) && {
+                        let mut ahead = chars.clone();
+                        match ahead.next() {
+                            Some('"') => true,
+                            Some('#') => ahead.next() == Some('"'),
+                            _ => false,
+                        }
+                    };
+                if starts_raw {
+                    out.push(ch);
+                    let hashed = chars.peek() == Some(&'#');
+                    if hashed {
+                        out.push(chars.next().unwrap_or('#'));
+                    }
+                    let quote = chars.next().unwrap_or('"');
+                    out.push(quote);
+                    prev_char = Some(quote);
+                    state = ScannerState::RawString { hashed };
+                    continue;
+                }
+
                 let starts_fstring = ch == 'f'
                     && matches!(chars.peek(), Some('"'))
                     && prev_char.is_none_or(|prev| !is_ident_char(prev));
@@ -161,6 +187,17 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
 
                 prev_char = Some(ch);
                 state = ScannerState::String { escape };
+            }
+            ScannerState::RawString { hashed } => {
+                out.push(ch);
+                prev_char = Some(ch);
+                if ch == '"' && (!hashed || chars.peek() == Some(&'#')) {
+                    if hashed {
+                        out.push(chars.next().unwrap_or('#'));
+                        prev_char = Some('#');
+                    }
+                    state = ScannerState::Normal;
+                }
             }
             ScannerState::LineComment => {
                 out.push(ch);
@@ -326,6 +363,13 @@ pub fn escape_string<T>(
             }
         }
     }
+}
+
+/// A raw string literal's text: everything between `r` plus `hashes` `#`
+/// and the quotes, taken as written.
+pub fn raw_string(spanned: Spanned<String>, hashes: usize) -> NodeKind {
+    let literal = spanned.value();
+    NodeKind::String(literal[2 + hashes..literal.len() - 1 - hashes].to_string())
 }
 
 pub fn parse_fstring<T>(

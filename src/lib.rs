@@ -8,6 +8,7 @@ mod arena;
 mod arenas;
 mod ast;
 pub mod error;
+pub mod format;
 mod function;
 mod gc;
 mod iter;

@@ -1,0 +1,50 @@
+// Compound assignment to variables, fields and indices. The object and
+// index are evaluated once.
+
+let x = 3;
+x **= 2;
+println(x);
+let flag = true;
+flag or= false;
+println(flag);
+let calls = 0;
+fn bump : v { calls += 1; return v; }
+let t = true;
+t or= bump(false);
+let f = false;
+f and= bump(true);
+println([t, f, calls]);
+
+struct Counter {
+    fn new { let c = Counter(); c.n = 0; c.log = []; return c; }
+}
+let c = Counter.new();
+c.n += 5;
+c.n *= 3;
+c.n -= 1;
+c.log += ["a"];
+println([c.n, c.log]);
+
+let xs = [1, 2, 3];
+xs[0] += 10;
+xs[-1] **= 2;
+println(xs);
+let d = {"hits": 1};
+d["hits"] += 1;
+d["hits"] %= 2;
+println(d);
+
+let picks = 0;
+fn pick : i { picks += 1; return i; }
+let grid = [[1, 2], [3, 4]];
+grid[pick(1)][pick(0)] *= 10;
+println([grid, picks]);
+
+fn make { picks += 1; return c; }
+make().n /= 2;
+println([c.n, picks]);
+
+// In a loop hot enough to compile.
+let counts = [0, 0, 0];
+for i in 0..3000 { counts[i % 3] += i; }
+println(counts);

@@ -54,10 +54,23 @@ equality and hashing compare keys. Each stored string keeps a polynomial hash
 of its bytes, from which the hash of a concatenation follows without reading
 the result, so building a string piece by piece stays linear.
 
-Struct definitions keep their methods, and instances their fields, in small
-vectors searched linearly by interned name: for the handful of entries a
-struct has, comparing a few one-word keys beats hashing, and an instance
-costs a fraction of a hash table's memory.
+Struct definitions keep their methods in a small vector searched linearly
+by interned name: for the handful of methods a struct has, comparing a few
+one-word keys beats hashing.
+
+Struct instances use hidden classes (`structs.rs`). An instance holds a
+pointer to its `Shape`, the ordered list of its field names, and a vector
+of values in that order. Shapes form a tree: adding a field follows (or
+makes) the transition from the current shape for that name, so instances
+whose fields were added in the same order share one shape and pay for the
+names once. Shapes are never freed; there are at most 65,536 of them, of at
+most 64 fields. An instance that would pass either limit switches to
+dictionary mode: it keeps its own names next to its values, under a shared
+`DICTIONARY` shape that no cache ever matches. Native code caches the
+slot a field had for a shape at each field access (`FieldCache` in
+`jit/native.rs`): when the instance's shape is the cached one, a field read
+or write is a compare and a load; otherwise it scans the shape's names
+inline and fills the cache.
 
 A program owns exactly one heap. The compiler interns constants into it, the
 VM takes it over to run, and imported modules run on it too. There are no
@@ -129,6 +142,14 @@ the stack to the caller's height and pushes the result. Native functions read
 their arguments in place on the stack, so they stay rooted if the native
 re-enters the VM.
 
+Built-in methods of lists, strings and dicts (`vm/methods.rs`) that run no
+program code are Rust. Those that take a function (`map`, `filter`,
+`sort_by`, ...) are written in Walrus (`vm/methods.walrus`): the module is
+compiled and run on the heap the first time one of them is called, and
+`list.map(f)` then calls its `list_map` with the list as the first
+argument, an ordinary call, so the native code never has to re-enter the
+VM from Rust and the JIT compiles these methods like any other function.
+
 The call stack is limited to `MAX_CALL_DEPTH` (100,000) frames. Exceeding it
 raises a catchable `StackOverflow` error instead of overflowing the native
 stack.
@@ -152,7 +173,31 @@ the middle).
 
 ## Garbage collection
 
-The collector is a precise, non-moving mark-and-sweep over the arenas.
+The collector is a precise, non-moving, generational mark-and-sweep over
+the arenas.
+
+**Generations without moving.** Each arena entry has a mark state that
+stays set after a collection ("sticky" mark bits): an object that survived
+a collection is old. Each arena also lists the objects allocated since the
+last collection. Most collections are young: they mark from the roots, stop
+at objects that are already marked (old), and sweep only the young list, so
+their cost follows what was allocated and what survived, not the size of
+the heap. Once the old generation has doubled since the last full
+collection, the next collection is full: it clears every mark first and
+sweeps every arena.
+
+**Write barrier.** An old object that comes to refer to a young one must
+keep it alive. Every change to a heap object goes through `Arena::get_mut`,
+which adds an old object to the arena's remembered list the first time it
+changes after a collection (its state says so, so it is listed once). A
+young collection marks the young objects that remembered objects refer to,
+then forgets them. Native code stores list elements, pushes and struct
+fields in place only into young or already remembered objects; an old one
+it leaves to the runtime, which remembers it (`check_writable` in
+`jit/codegen.rs`). A young collection reads every value of each remembered
+object, so one large list that changes all the time would make each one
+cost as much as its length: the next young collection is put off until as
+many objects have been allocated, which bounds the work per allocation.
 
 **Roots are explicit.** `VM::collect_roots` gathers everything the VM can
 reach:
@@ -177,10 +222,14 @@ first parks the current context in `saved_contexts` so its values stay rooted.
 **Marking is iterative**, using an explicit work list, so deeply nested data
 cannot overflow the native stack. Channels mark the values buffered in them.
 
-**When to collect** is decided by `gc.rs`: after a number of allocations or
-an estimated number of bytes, whichever comes first, with thresholds that grow
-with the live heap. `core.gc()` forces a collection, `core.gc_threshold(n)`
-tunes the allocation threshold, and `core.heap_stats()` reports counts.
+**When to collect** is decided by `gc.rs`: a young collection after 4,096
+allocations or an estimated 4 MiB, whichever comes first; a full one when
+the old generation has doubled. `core.gc()` forces a full collection,
+`core.gc_threshold(n)` sets the allocation threshold, and
+`core.heap_stats()` reports counts. For testing the collector,
+`WALRUS_GC_THRESHOLD=n` sets the threshold a program starts with, and
+`WALRUS_GC_VERIFY=1` checks after each collection that no object refers to a
+freed one, which is what a missing write barrier causes.
 
 ## Modules
 
@@ -201,10 +250,26 @@ not re-export that implicit import.
 
 `async fn` calls create tasks; tasks are scheduled cooperatively on one
 thread. `await` on a pending task suspends the current context (stack,
-frames, handlers) and runs other work until the task settles. Blocking
-I/O runs on a small thread pool (`vm/io_pool.rs`) and wakes the scheduler over
-a channel when it completes. Channels created by `asyncx.channel()` are heap
-objects; their ends are opaque `Sender` / `Receiver` values.
+frames, handlers) and runs other work until the task settles. Channels
+created by `asyncx.channel()` are heap objects; their ends are opaque
+`Sender` / `Receiver` values.
+
+Sockets run on an event loop (`stdlib/net.rs`): every socket is
+non-blocking and registered with one `mio` poller per thread. A socket
+operation (accept, read, read a line, read an HTTP request, write) is tried
+at once on the VM thread and returns a settled task when the data is
+already there. Otherwise it is parked on its socket, in order, as a
+`Socket` task, and when nothing else can run the scheduler waits in the
+poller and retries the parked operations of the sockets that became ready.
+Read and write timeouts are deadlines on parked operations. Connecting
+(which resolves host names) and file I/O run on a thread pool
+(`vm/io_pool.rs`) that grows when every thread is blocked and wakes the
+poller when a job finishes.
+
+The scheduler polls only the awaited tasks that settle without telling it
+(sleeps, timeouts, pool jobs, channel receives and the combinators); a
+finished task or socket operation wakes its waiters itself, so a server
+with thousands of idle connections does no work for them.
 
 ## Profiling and the JIT
 
@@ -243,7 +308,8 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   The heap arenas (`src/arena.rs`) have a fixed layout that native code
   reads: an entry is a version, a mark bit and the value, so a key's index
   and version find and validate an object with two loads. The layouts of
-  `Vec` and of struct fields (`structs::layout`) are probed at startup.
+  `Vec` and of struct instances and shapes (`structs::layout`) are probed
+  at startup; field accesses go through per-instruction field caches.
 - **Bounds.** The analysis remembers compare-and-branch facts such as
   `i < n` on integer locals until either side is stored to. A `+ 1` or
   `- 1` on a local known to be below (or above) another value cannot
@@ -296,4 +362,21 @@ Optional `.stdin`, `.env` and `.exitcode` files configure a run, and
 is a separate test, so `cargo test --test language_suite -- pass/async` runs a
 subset. With the `jit` feature (the default), each pass fixture runs twice,
 with the JIT and with `--no-jit`, and both must produce the same output; set `WALRUS_JIT_THRESHOLD=0` to compile every
-function they run.
+function they run. CI also runs the suite with `WALRUS_GC_THRESHOLD=64
+WALRUS_GC_VERIFY=1`, which collects often and checks the heap each time.
+
+`tests/repl.rs` drives the REPL through stdin. `tests/format.rs` formats
+every program in the repository and checks that each keeps its syntax tree
+and that formatting again changes nothing; CI also runs `walrus fmt
+--check` on them.
+
+## Formatter
+
+`src/format.rs` classifies each character as code, string or comment with
+the lexer's rules (f-string interpolations included), then rewrites
+whitespace in code only: indentation from a stack of open brackets (each
+remembering the indent of the line that opened it, so `xs.map(: x {`
+indents its body once), one extra level for a continued expression, and
+spacing around brackets and separators. `format_checked` parses the file
+before and after and refuses to write a result whose syntax tree, spans
+aside, differs.

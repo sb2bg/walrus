@@ -1,0 +1,19 @@
+import "std/time";
+
+println(time.iso(0));
+println(time.iso(1709210096));
+let d = time.date(1709210096);
+println([d["year"], d["month"], d["day"], d["hour"], d["minute"], d["second"], d["weekday"]]);
+println(time.date(-1)["year"]);
+println(time.from_date(2024, 2, 29, 12, 34, 56));
+println(time.from_date(1970, 1, 1, 0, 0, 0));
+println(time.now() > 1700000000);
+println(time.now_ms() > 1700000000000);
+let a = time.monotonic();
+let b = time.monotonic();
+println(b >= a);
+try {
+    time.from_date(2024, 13, 1, 0, 0, 0);
+} catch e {
+    println("bad date");
+}

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::arenas::{StringKey, StructDefKey};
@@ -12,11 +13,9 @@ pub struct NameMap<V> {
     entries: Vec<Named<V>>,
 }
 
-/// An entry of a [`NameMap`]. Native code compiled by the JIT reads struct
-/// fields directly, so the layout is fixed (see [`layout`]).
+/// An entry of a [`NameMap`].
 #[derive(Debug, Clone)]
-#[repr(C)]
-pub struct Named<V> {
+struct Named<V> {
     name: StringKey,
     value: V,
 }
@@ -92,18 +91,107 @@ impl StructDefinition {
     }
 }
 
-/// An instance of a struct. Fields are keyed by interned name.
+// ----------------------------------------------------------------------
+// Shapes
+// ----------------------------------------------------------------------
+
+/// The most fields an instance has before it stops sharing shapes.
+const MAX_SHAPE_FIELDS: usize = 64;
+/// The most shapes a thread makes; instances that would need more keep
+/// their field names themselves.
+const MAX_SHAPES: usize = 1 << 16;
+
+/// The layout of struct instances that gained the same fields in the same
+/// order (a "hidden class"): the names of their fields, by slot.
+///
+/// Shapes form a tree from the empty shape: adding field `x` to an instance
+/// moves it to the child of its shape for `x`, so instances built alike share
+/// one shape, and a field access can remember the slot it found for a shape.
+/// Shapes live as long as the thread (they are leaked), so a remembered
+/// shape is never a different shape at the same address.
+#[derive(Debug)]
+#[repr(C)]
+pub struct Shape {
+    names: Vec<StringKey>,
+    transitions: RefCell<Vec<(StringKey, &'static Shape)>>,
+}
+
+thread_local! {
+    static EMPTY_SHAPE: &'static Shape = Shape::make(Vec::new());
+    /// The shape of instances that keep their own field names. It has no
+    /// names, so a remembered slot never matches it.
+    static DICTIONARY_SHAPE: &'static Shape = Shape::make(Vec::new());
+    static SHAPE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Shape {
+    fn make(names: Vec<StringKey>) -> &'static Shape {
+        SHAPE_COUNT.with(|count| count.set(count.get() + 1));
+        Box::leak(Box::new(Shape {
+            names,
+            transitions: RefCell::new(Vec::new()),
+        }))
+    }
+
+    fn empty() -> &'static Shape {
+        EMPTY_SHAPE.with(|shape| *shape)
+    }
+
+    fn dictionary() -> &'static Shape {
+        DICTIONARY_SHAPE.with(|shape| *shape)
+    }
+
+    #[inline]
+    fn slot(&self, name: StringKey) -> Option<usize> {
+        self.names.iter().position(|&field| field == name)
+    }
+
+    /// This shape with field `name` added, or `None` if there would be too
+    /// many fields or shapes.
+    fn with_field(&'static self, name: StringKey) -> Option<&'static Shape> {
+        let existing = self
+            .transitions
+            .borrow()
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|&(_, shape)| shape);
+        if existing.is_some() {
+            return existing;
+        }
+        if self.names.len() >= MAX_SHAPE_FIELDS || SHAPE_COUNT.with(Cell::get) >= MAX_SHAPES {
+            return None;
+        }
+        let mut names = Vec::with_capacity(self.names.len() + 1);
+        names.extend_from_slice(&self.names);
+        names.push(name);
+        let shape = Shape::make(names);
+        self.transitions.borrow_mut().push((name, shape));
+        Some(shape)
+    }
+}
+
+/// An instance of a struct: its definition, its shape, and its field values
+/// by slot.
 #[derive(Debug, Clone)]
+#[repr(C)]
 pub struct StructInstance {
     struct_def: StructDefKey,
-    fields: NameMap<Value>,
+    shape: &'static Shape,
+    values: Vec<Value>,
+    /// The field names, for an instance in dictionary mode (see
+    /// [`MAX_SHAPES`]); its shape is then the dictionary shape. Boxed so
+    /// that an instance with a shape pays one word for it, not three.
+    #[allow(clippy::box_collection)]
+    names: Option<Box<Vec<StringKey>>>,
 }
 
 impl StructInstance {
     pub fn new(struct_def: StructDefKey) -> Self {
         Self {
             struct_def,
-            fields: NameMap::default(),
+            shape: Shape::empty(),
+            values: Vec::new(),
+            names: None,
         }
     }
 
@@ -111,41 +199,116 @@ impl StructInstance {
         self.struct_def
     }
 
+    fn names(&self) -> &[StringKey] {
+        match &self.names {
+            Some(names) => names,
+            None => &self.shape.names,
+        }
+    }
+
+    #[inline]
+    fn slot(&self, name: StringKey) -> Option<usize> {
+        match &self.names {
+            Some(names) => names.iter().position(|&field| field == name),
+            None => self.shape.slot(name),
+        }
+    }
+
     pub fn set_field(&mut self, name: StringKey, value: Value) {
-        self.fields.insert(name, value);
+        if let Some(slot) = self.slot(name) {
+            self.values[slot] = value;
+            return;
+        }
+        match &mut self.names {
+            Some(names) => names.push(name),
+            None => match self.shape.with_field(name) {
+                Some(shape) => self.shape = shape,
+                None => {
+                    let mut names = self.shape.names.clone();
+                    names.push(name);
+                    self.names = Some(Box::new(names));
+                    self.shape = Shape::dictionary();
+                }
+            },
+        }
+        self.values.push(value);
     }
 
+    #[inline]
     pub fn get_field(&self, name: StringKey) -> Option<Value> {
-        self.fields.get(name).copied()
+        self.slot(name).map(|slot| self.values[slot])
     }
 
-    pub fn fields(&self) -> &NameMap<Value> {
-        &self.fields
+    pub fn field_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// The fields in the order they were added.
+    pub fn fields(&self) -> impl Iterator<Item = (StringKey, &Value)> {
+        self.names().iter().copied().zip(&self.values)
     }
 }
 
-/// Where native code finds an instance's definition and fields.
+/// Where native code finds an instance's definition, shape and fields.
 #[cfg(feature = "jit")]
 pub mod layout {
-    use super::{NameMap, Named, StructInstance};
-    use crate::value::Value;
-    use std::mem::{offset_of, size_of};
+    use super::{Shape, StructInstance};
+    use std::mem::offset_of;
 
     /// The `StructDefKey` of an instance.
     pub const DEFINITION: i32 = offset_of!(StructInstance, struct_def) as i32;
-    /// The `Vec` of an instance's fields, entries of [`FIELD_SIZE`] bytes.
-    pub const FIELDS: i32 =
-        (offset_of!(StructInstance, fields) + offset_of!(NameMap<Value>, entries)) as i32;
-    pub const FIELD_SIZE: i64 = size_of::<Named<Value>>() as i64;
-    /// The `StringKey` name of a field entry, and its value.
-    pub const FIELD_NAME: i32 = offset_of!(Named<Value>, name) as i32;
-    pub const FIELD_VALUE: i32 = offset_of!(Named<Value>, value) as i32;
+    /// The `&Shape` of an instance.
+    pub const SHAPE: i32 = offset_of!(StructInstance, shape) as i32;
+    /// The `Vec<Value>` of an instance's field values, by slot.
+    pub const VALUES: i32 = offset_of!(StructInstance, values) as i32;
+    /// The `Vec<StringKey>` of a shape's field names, by slot.
+    pub const SHAPE_NAMES: i32 = offset_of!(Shape, names) as i32;
+}
 
-    /// A field entry, for finding the layout of their `Vec`.
-    pub fn sample_field() -> Named<Value> {
-        Named {
-            name: Default::default(),
-            value: Value::Void,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::ArenaKey;
+
+    fn name(index: u32) -> StringKey {
+        StringKey::from_parts(index, 1)
+    }
+
+    #[test]
+    fn instances_built_alike_share_a_shape() {
+        let mut a = StructInstance::new(StructDefKey::default());
+        let mut b = StructInstance::new(StructDefKey::default());
+        for instance in [&mut a, &mut b] {
+            instance.set_field(name(1), Value::Int(1));
+            instance.set_field(name(2), Value::Int(2));
         }
+        assert!(std::ptr::eq(a.shape, b.shape));
+        b.set_field(name(1), Value::Int(5));
+        assert!(std::ptr::eq(a.shape, b.shape));
+        assert_eq!(b.get_field(name(1)), Some(Value::Int(5)));
+
+        let mut c = StructInstance::new(StructDefKey::default());
+        c.set_field(name(2), Value::Int(2));
+        c.set_field(name(1), Value::Int(1));
+        assert!(!std::ptr::eq(a.shape, c.shape));
+        assert_eq!(c.get_field(name(1)), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn many_fields_switch_to_dictionary_mode() {
+        let mut instance = StructInstance::new(StructDefKey::default());
+        for index in 0..(MAX_SHAPE_FIELDS as u32 + 5) {
+            instance.set_field(name(index + 1), Value::Int(i64::from(index)));
+        }
+        assert!(std::ptr::eq(instance.shape, Shape::dictionary()));
+        assert_eq!(instance.field_count(), MAX_SHAPE_FIELDS + 5);
+        assert_eq!(instance.get_field(name(3)), Some(Value::Int(2)));
+        assert_eq!(
+            instance.get_field(name(MAX_SHAPE_FIELDS as u32 + 3)),
+            Some(Value::Int(66))
+        );
+        let names: Vec<StringKey> = instance.fields().map(|(name, _)| name).collect();
+        assert_eq!(names.len(), MAX_SHAPE_FIELDS + 5);
+        assert_eq!(names[0], name(1));
     }
 }
