@@ -528,14 +528,41 @@ impl<'a> VM<'a> {
             .opcodes()
             .get(self.ip.saturating_sub(1))
             .map_or(Opcode::Void, |op| op.operator());
+        // `2 * v` for a struct that defines `*`: its method takes the
+        // struct on the left.
+        let hint = match BinaryOp::of(op) {
+            Some(binary) if !matches!(a, Value::StructInst(_)) => {
+                match self.operator_method(binary, b) {
+                    Ok(Some(_)) => format!(
+                        "; '{right}' defines '{op}' with a {right} on the left, so put it first",
+                        right = self.operand_type(b)
+                    ),
+                    _ => String::new(),
+                }
+            }
+            _ => String::new(),
+        };
         Box::new(WalrusError::InvalidOperation {
             op,
-            left: a.get_type().to_string(),
-            right: b.get_type().to_string(),
+            left: self.operand_type(a),
+            right: self.operand_type(b),
+            hint,
             left_span: Some(spans.lhs),
             right_span: Some(spans.rhs),
             context: self.error_context(),
         })
+    }
+
+    /// The type of an operand as errors name it: a struct instance by its
+    /// struct's name.
+    fn operand_type(&self, value: Value) -> String {
+        if let Value::StructInst(instance) = value
+            && let Ok(instance) = self.heap.get_struct_inst(instance)
+            && let Ok(def) = self.heap.get_struct_def(instance.struct_def())
+        {
+            return def.name().to_string();
+        }
+        value.get_type().to_string()
     }
 
     #[cold]

@@ -14,6 +14,7 @@ mod gc;
 mod iter;
 pub mod jit;
 pub mod lsp_support;
+mod lsp_types;
 mod native_registry;
 pub mod package;
 pub mod program;

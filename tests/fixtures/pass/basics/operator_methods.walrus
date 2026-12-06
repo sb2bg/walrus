@@ -1,0 +1,93 @@
+// A struct can define + - * / % for itself on the left of the operator.
+struct Vec : x, y, z {
+    fn + : self, o {
+        return Vec(self.x + o.x, self.y + o.y, self.z + o.z);
+    }
+
+    fn - : self, o {
+        return Vec(self.x - o.x, self.y - o.y, self.z - o.z);
+    }
+
+    // The right operand can be anything: here a number.
+    fn * : self, s {
+        return Vec(self.x * s, self.y * s, self.z * s);
+    }
+
+    fn / : self, s {
+        return Vec(self.x / s, self.y / s, self.z / s);
+    }
+
+    fn % : self, m {
+        return Vec(self.x % m, self.y % m, self.z % m);
+    }
+
+    fn show : self {
+        return f"({self.x}, {self.y}, {self.z})";
+    }
+}
+
+let a = Vec(1, 2, 3);
+let b = Vec(10, 20, 30);
+println((a + b).show());
+println((b - a).show());
+println((a * 2).show());
+println((b / 10).show());
+println((b % 7).show());
+// Precedence is the operators' own.
+println((a + b * 2 - a).show());
+
+// Compound assignment, to locals, globals, fields and elements.
+fn compound : v {
+    v += Vec(1, 1, 1);
+    v *= 10;
+    return v;
+}
+println(compound(a).show());
+let g = a;
+g -= a;
+println(g.show());
+struct Holder {}
+let h = Holder();
+h.v = a;
+h.v *= 3;
+println(h.v.show());
+let list = [a];
+list[0] += b;
+println(list[0].show());
+
+// The method gets its operands as they are.
+struct Money : cents {
+    fn + : self, other {
+        if other == void {
+            return self;
+        }
+        return Money(self.cents + other.cents);
+    }
+}
+println((Money(150) + Money(275)).cents);
+println((Money(5) + void).cents);
+
+// Many operations, so the JIT compiles them.
+fn walk : n {
+    let p = Vec(0, 0, 0);
+    let step = Vec(1, 2, 3);
+    for i in 0..n {
+        p = p + step * 2;
+        p -= step;
+    }
+    return p;
+}
+println(walk(20000).show());
+
+// Errors: the number on the left, and a struct without the operator.
+try {
+    println(2 * a);
+} catch e {
+    println(e);
+}
+struct Plain {}
+try {
+    println(Plain() + 1);
+} catch e {
+    println(e);
+}

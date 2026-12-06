@@ -22,7 +22,8 @@ use crate::jit::codegen::{CacheAddresses, CodeImage, KnownMethods, call_sites};
 use crate::jit::inline::{self, Inlinee};
 use crate::jit::native::{
     CallCache, CallKind, CompiledCode, FieldCache, Helper, HelperFn, JitContext, JitStats,
-    PendingFrame, Status, binary_op_from_code,
+    PendingFrame, Status, binary_op_from_code, operator_from_immediate, pending_return,
+    pending_return_parts,
 };
 use crate::jit::worker::{self, Finished, Job};
 use crate::structs::StructInstance;
@@ -382,12 +383,15 @@ impl<'a> VM<'a> {
                 (Rc::from_raw(record.function), record)
             };
             let (function, record) = function;
-            self.call_stack.push(CallFrame::new(
+            let (return_ip, result_slot) = pending_return_parts(record.return_ip);
+            let mut frame = CallFrame::new(
                 function,
-                record.return_ip as usize,
+                return_ip,
                 record.frame_pointer as usize,
                 record.stack_pointer as usize,
-            ));
+            );
+            frame.result_slot = result_slot.unwrap_or(PUSH_RESULT);
+            self.call_stack.push(frame);
         }
         ctx.materialized = ctx.pending_len;
     }
@@ -479,7 +483,10 @@ impl<'a> VM<'a> {
                 .add(context.pending_len as usize)
                 .write(PendingFrame {
                     function: Rc::as_ptr(&frame.function),
-                    return_ip: frame.return_ip as u64,
+                    return_ip: pending_return(
+                        frame.return_ip as usize,
+                        (frame.result_slot != PUSH_RESULT).then_some(frame.result_slot),
+                    ),
                     frame_pointer: frame.frame_pointer as u64,
                     stack_pointer: frame.stack_pointer as u64,
                 });
@@ -499,6 +506,12 @@ impl<'a> VM<'a> {
                 context.materialized -= 1;
             }
             Status::Exit | Status::Unwind | Status::Error => {}
+        }
+        if status == Status::Return
+            && let Some(frame) = self.call_stack.last_mut()
+        {
+            // Native code puts the result where it goes.
+            frame.result_slot = PUSH_RESULT;
         }
         match status {
             Status::Return => match self.return_from_frame(context.result) {
@@ -829,6 +842,7 @@ fn helper(helper: Helper) -> HelperFn {
         Helper::Collect => helper_collect,
         Helper::Call => helper_call,
         Helper::CallMethod => helper_call_method,
+        Helper::Operator => helper_operator,
         Helper::StructDefOf => helper_struct_def_of,
         Helper::CallBuiltin => helper_call_builtin,
         Helper::PopFrame => helper_pop_frame,
@@ -1235,6 +1249,52 @@ unsafe extern "C" fn helper_call_method(
     }
 }
 
+unsafe extern "C" fn helper_operator(
+    ctx: *mut JitContext,
+    ip: u32,
+    immediate: u32,
+    operands: *mut Value,
+    cache: *mut Value,
+    out: *mut Value,
+) -> u32 {
+    unsafe {
+        let vm = vm(ctx, ip);
+        let (a, b) = (*operands, *operands.add(1));
+        let (Some(op), result_slot) = operator_from_immediate(immediate) else {
+            return FAILED;
+        };
+        prepare_call(vm, ctx);
+        match vm.operator_method(op, a) {
+            Err(err) => return vm.fail(err),
+            // No method: whatever the operator does with these operands.
+            Ok(None) => {
+                return match vm.binary_op(op, a, b) {
+                    Ok(value) => {
+                        out.write(value);
+                        OK
+                    }
+                    Err(err) => vm.fail(err),
+                };
+            }
+            Ok(Some(_)) => {}
+        }
+        let target = match a {
+            Value::StructInst(instance) => vm
+                .heap
+                .get_struct_inst(instance)
+                .ok()
+                .map(|instance| (instance.struct_def().to_bits(), CallKind::Instance)),
+            _ => None,
+        };
+        let called = vm.struct_operator(op, a, b, result_slot.unwrap_or(PUSH_RESULT));
+        vm.refresh_context(ctx);
+        if let Err(err) = called {
+            return vm.fail(err);
+        }
+        vm.run_entered_frame(ctx, target, 1, cache.cast(), out)
+    }
+}
+
 unsafe extern "C" fn helper_call_builtin(
     ctx: *mut JitContext,
     ip: u32,
@@ -1331,12 +1391,13 @@ unsafe extern "C" fn helper_struct_def_of(
 unsafe extern "C" fn helper_construct(
     ctx: *mut JitContext,
     ip: u32,
-    _: u32,
+    argc: u32,
     def: *mut Value,
-    _: *mut Value,
+    args: *mut Value,
     out: *mut Value,
 ) -> u32 {
-    const HAS_INIT: u32 = 1;
+    /// Construction runs code, or the arguments do not fit: call it.
+    const CALL: u32 = 1;
     unsafe {
         let vm = vm(ctx, ip);
         let Value::StructDef(key) = *def else {
@@ -1345,10 +1406,16 @@ unsafe extern "C" fn helper_construct(
         let Ok(definition) = vm.heap.get_struct_def(key) else {
             return FAILED;
         };
-        if definition.init().is_some() {
-            return HAS_INIT;
+        let mut instance = StructInstance::with_capacity(key, definition.field_hint());
+        match definition.field_init() {
+            Some(names) if names.len() == argc as usize => {
+                for (index, &name) in names.iter().enumerate() {
+                    instance.set_field(name, *args.add(index));
+                }
+            }
+            None if argc == 0 && definition.init().is_none() => {}
+            _ => return CALL,
         }
-        let instance = StructInstance::with_capacity(key, definition.field_hint());
         out.write(Value::StructInst(vm.heap.alloc_struct_instance(instance)));
     }
     OK

@@ -13,23 +13,19 @@ import "std/math";
 import "std/sys";
 import "std/time";
 
-struct Vec {
-    fn new : x, y, z {
-        let v = Vec();
-        v.x = x;
-        v.y = y;
-        v.z = z;
-        return v;
-    }
+struct Vec : x, y, z {
+    fn + : self, o { return Vec(self.x + o.x, self.y + o.y, self.z + o.z); }
+    fn - : self, o { return Vec(self.x - o.x, self.y - o.y, self.z - o.z); }
 
-    fn add : self, o { return Vec.new(self.x + o.x, self.y + o.y, self.z + o.z); }
-    fn sub : self, o { return Vec.new(self.x - o.x, self.y - o.y, self.z - o.z); }
-    fn scale : self, s { return Vec.new(self.x * s, self.y * s, self.z * s); }
-    fn mul : self, o { return Vec.new(self.x * o.x, self.y * o.y, self.z * o.z); }
+    // Scaled by a number.
+    fn * : self, s { return Vec(self.x * s, self.y * s, self.z * s); }
+
+    // Two colors, channel by channel.
+    fn mul : self, o { return Vec(self.x * o.x, self.y * o.y, self.z * o.z); }
     fn dot : self, o { return self.x * o.x + self.y * o.y + self.z * o.z; }
 
     fn cross : self, o {
-        return Vec.new(
+        return Vec(
             self.y * o.z - self.z * o.y,
             self.z * o.x - self.x * o.z,
             self.x * o.y - self.y * o.x
@@ -37,41 +33,25 @@ struct Vec {
     }
 
     fn length : self { return math.sqrt(self.dot(self)); }
-    fn unit : self { return self.scale(1.0 / self.length()); }
+    fn unit : self { return self * (1.0 / self.length()); }
 
     // This direction mirrored about the normal n.
-    fn reflect : self, n { return self.sub(n.scale(2.0 * self.dot(n))); }
+    fn reflect : self, n { return self - n * (2.0 * self.dot(n)); }
 }
 
-struct Material {
-    // `shine` squares the highlight that many times (exponent 2^shine);
-    // `mirror` is the share of reflected light; `ior` > 0 makes it glass.
-    fn new : color, diffuse, specular, shine, mirror, ior {
-        let m = Material();
-        m.color = color;
-        m.diffuse = diffuse;
-        m.specular = specular;
-        m.shine = shine;
-        m.mirror = mirror;
-        m.ior = ior;
-        return m;
-    }
-}
+// `shine` squares the highlight that many times (exponent 2^shine);
+// `mirror` is the share of reflected light; `ior` > 0 makes it glass.
+struct Material : color, diffuse, specular, shine, mirror, ior {}
 
-struct Sphere {
-    fn new : center, radius, material {
-        let s = Sphere();
-        s.center = center;
-        s.radius = radius;
-        s.r2 = radius * radius;
-        s.material = material;
-        return s;
+struct Sphere : center, radius, material {
+    fn init : self {
+        self.r2 = radius * radius;
     }
 
     // How far along the ray (dir is a unit vector) it first meets the
     // sphere, or -1 if it misses.
     fn hit : self, origin, dir {
-        let oc = origin.sub(self.center);
+        let oc = origin - self.center;
         let b = oc.dot(dir);
         let disc = b * b - (oc.dot(oc) - self.r2);
         if disc < 0 {
@@ -90,40 +70,24 @@ struct Sphere {
     }
 }
 
-struct Hit {
-    fn new : t, point, normal, material {
-        let h = Hit();
-        h.t = t;
-        h.point = point;
-        h.normal = normal;
-        h.material = material;
-        return h;
-    }
-}
+struct Hit : t, point, normal, material {}
 
-struct Light {
-    fn new : position, color {
-        let l = Light();
-        l.position = position;
-        l.color = color;
-        return l;
-    }
-}
+struct Light : position, color {}
 
 let EPS = 0.0001;
 let MAX_DEPTH = 6;
 let AMBIENT = 0.08;
-let BLACK = Vec.new(0.0, 0.0, 0.0);
-let UP = Vec.new(0.0, 1.0, 0.0);
+let BLACK = Vec(0.0, 0.0, 0.0);
+let UP = Vec(0.0, 1.0, 0.0);
 
-let CHECK_LIGHT = Material.new(Vec.new(0.9, 0.9, 0.86), 0.9, 0.1, 3, 0.12, 0.0);
-let CHECK_DARK = Material.new(Vec.new(0.12, 0.14, 0.18), 0.9, 0.1, 3, 0.12, 0.0);
+let CHECK_LIGHT = Material(Vec(0.9, 0.9, 0.86), 0.9, 0.1, 3, 0.12, 0.0);
+let CHECK_DARK = Material(Vec(0.12, 0.14, 0.18), 0.9, 0.1, 3, 0.12, 0.0);
 
 let SPHERES = [
-    Sphere.new(Vec.new(-2.0, 1.25, 2.2), 1.25, Material.new(Vec.new(0.95, 0.95, 0.95), 0.05, 0.9, 7, 0.9, 0.0)),
-    Sphere.new(Vec.new(0.35, 0.85, -0.1), 0.85, Material.new(Vec.new(0.97, 1.0, 0.98), 0.0, 0.9, 8, 0.0, 1.5)),
-    Sphere.new(Vec.new(2.4, 0.75, 1.9), 0.75, Material.new(Vec.new(0.85, 0.22, 0.16), 0.85, 0.5, 5, 0.08, 0.0)),
-    Sphere.new(Vec.new(0.4, 0.45, 3.4), 0.45, Material.new(Vec.new(0.95, 0.7, 0.2), 0.6, 0.8, 6, 0.45, 0.0)),
+    Sphere(Vec(-2.0, 1.25, 2.2), 1.25, Material(Vec(0.95, 0.95, 0.95), 0.05, 0.9, 7, 0.9, 0.0)),
+    Sphere(Vec(0.35, 0.85, -0.1), 0.85, Material(Vec(0.97, 1.0, 0.98), 0.0, 0.9, 8, 0.0, 1.5)),
+    Sphere(Vec(2.4, 0.75, 1.9), 0.75, Material(Vec(0.85, 0.22, 0.16), 0.85, 0.5, 5, 0.08, 0.0)),
+    Sphere(Vec(0.4, 0.45, 3.4), 0.45, Material(Vec(0.95, 0.7, 0.2), 0.6, 0.8, 6, 0.45, 0.0)),
 ];
 
 // A ring of small spheres in a spectrum of colors.
@@ -138,13 +102,13 @@ let RING_XZ = [
 for i in 0..8 {
     let c = RING[i];
     let xz = RING_XZ[i];
-    let material = Material.new(Vec.new(c[0], c[1], c[2]), 0.8, 0.6, 5, 0.2, 0.0);
-    SPHERES.push(Sphere.new(Vec.new(xz[0] * 0.9 + 0.2, 0.3, xz[1] * 0.9 + 1.4), 0.3, material));
+    let material = Material(Vec(c[0], c[1], c[2]), 0.8, 0.6, 5, 0.2, 0.0);
+    SPHERES.push(Sphere(Vec(xz[0] * 0.9 + 0.2, 0.3, xz[1] * 0.9 + 1.4), 0.3, material));
 }
 
 let LIGHTS = [
-    Light.new(Vec.new(-4.0, 7.0, -3.0), Vec.new(0.85, 0.8, 0.75)),
-    Light.new(Vec.new(5.0, 4.0, -1.5), Vec.new(0.35, 0.4, 0.5)),
+    Light(Vec(-4.0, 7.0, -3.0), Vec(0.85, 0.8, 0.75)),
+    Light(Vec(5.0, 4.0, -1.5), Vec(0.35, 0.4, 0.5)),
 ];
 
 // The nearest thing the ray hits, or void.
@@ -163,20 +127,20 @@ fn nearest : origin, dir {
         floor_t = -origin.y / dir.y;
     }
     if floor_t > EPS and floor_t < best_t {
-        let point = origin.add(dir.scale(floor_t));
+        let point = origin + dir * floor_t;
         let squares = math.floor(point.x) + math.floor(point.z);
         let material = CHECK_DARK;
         if squares - 2 * math.floor(squares / 2) == 0 {
             material = CHECK_LIGHT;
         }
-        return Hit.new(floor_t, point, UP, material);
+        return Hit(floor_t, point, UP, material);
     }
     if best == void {
         return void;
     }
-    let point = origin.add(dir.scale(best_t));
-    let normal = point.sub(best.center).scale(1.0 / best.radius);
-    return Hit.new(best_t, point, normal, best.material);
+    let point = origin + dir * best_t;
+    let normal = (point - best.center) * (1.0 / best.radius);
+    return Hit(best_t, point, normal, best.material);
 }
 
 // Whether a sphere sits between a point and a light `dist` away.
@@ -196,7 +160,7 @@ fn sky : dir {
     if t < 0 {
         t = 0.0;
     }
-    return Vec.new(0.85 - 0.65 * t, 0.9 - 0.5 * t, 1.0 - 0.15 * t);
+    return Vec(0.85 - 0.65 * t, 0.9 - 0.5 * t, 1.0 - 0.15 * t);
 }
 
 fn trace : origin, dir, depth {
@@ -210,28 +174,28 @@ fn trace : origin, dir, depth {
     }
     let p = hit.point;
     let n = hit.normal;
-    let lifted = p.add(n.scale(EPS));
-    let color = m.color.scale(AMBIENT);
+    let lifted = p + n * EPS;
+    let color = m.color * AMBIENT;
     for light in LIGHTS {
-        let to_light = light.position.sub(p);
+        let to_light = light.position - p;
         let dist = to_light.length();
-        let l = to_light.scale(1.0 / dist);
+        let l = to_light * (1.0 / dist);
         let ndl = n.dot(l);
         if ndl > 0 and not shadowed(lifted, l, dist) {
-            color = color.add(m.color.mul(light.color).scale(m.diffuse * ndl));
-            let nh = n.dot(l.sub(dir).unit());
+            color += m.color.mul(light.color) * (m.diffuse * ndl);
+            let nh = n.dot((l - dir).unit());
             if nh > 0 {
                 let spec = nh;
                 for k in 0..m.shine {
                     spec = spec * spec;
                 }
-                color = color.add(light.color.scale(m.specular * spec));
+                color += light.color * (m.specular * spec);
             }
         }
     }
     if m.mirror > 0 and depth < MAX_DEPTH {
         let bounce = trace(lifted, dir.reflect(n), depth + 1);
-        color = color.scale(1.0 - m.mirror).add(bounce.scale(m.mirror));
+        color = color * (1.0 - m.mirror) + bounce * m.mirror;
     }
     return color;
 }
@@ -249,22 +213,22 @@ fn glass : hit, dir, depth {
     if cos_i < 0 {
         // Leaving the glass.
         cos_i = -cos_i;
-        n = n.scale(-1.0);
+        n = n * -1.0;
         eta = m.ior;
     }
     let r0 = (1.0 - m.ior) / (1.0 + m.ior);
     r0 = r0 * r0;
     let x = 1.0 - cos_i;
     let fresnel = r0 + (1.0 - r0) * x * x * x * x * x;
-    let reflected = trace(hit.point.add(n.scale(EPS)), dir.reflect(n), depth + 1);
+    let reflected = trace(hit.point + n * EPS, dir.reflect(n), depth + 1);
     let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
     if k < 0 {
         // Total internal reflection.
         return reflected;
     }
-    let bent = dir.scale(eta).add(n.scale(eta * cos_i - math.sqrt(k))).unit();
-    let refracted = trace(hit.point.sub(n.scale(EPS)), bent, depth + 1);
-    let mixed = reflected.scale(fresnel).add(refracted.scale(1.0 - fresnel));
+    let bent = (dir * eta + n * (eta * cos_i - math.sqrt(k))).unit();
+    let refracted = trace(hit.point - n * EPS, bent, depth + 1);
+    let mixed = reflected * fresnel + refracted * (1.0 - fresnel);
     return mixed.mul(m.color);
 }
 
@@ -280,8 +244,8 @@ fn channel : v {
 }
 
 fn render : width, height, samples {
-    let eye = Vec.new(0.3, 2.0, -4.6);
-    let forward = Vec.new(0.2, 0.75, 1.3).sub(eye).unit();
+    let eye = Vec(0.3, 2.0, -4.6);
+    let forward = (Vec(0.2, 0.75, 1.3) - eye).unit();
     let right = UP.cross(forward).unit();
     let up = forward.cross(right);
     let half_h = 0.55;
@@ -297,11 +261,11 @@ fn render : width, height, samples {
                 for sx in 0..samples {
                     let u = (2.0 * (x + (sx + 0.5) / samples) / width - 1.0) * half_w;
                     let v = (1.0 - 2.0 * (y + (sy + 0.5) / samples) / height) * half_h;
-                    let dir = forward.add(right.scale(u)).add(up.scale(v)).unit();
-                    sum = sum.add(trace(eye, dir, 0));
+                    let dir = (forward + right * u + up * v).unit();
+                    sum += trace(eye, dir, 0);
                 }
             }
-            let c = sum.scale(weight);
+            let c = sum * weight;
             row.push(channel(c.x));
             row.push(channel(c.y));
             row.push(channel(c.z));

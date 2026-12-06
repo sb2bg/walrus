@@ -65,6 +65,7 @@ pub struct JitContext {
 pub struct PendingFrame {
     /// Kept alive by the [`CallCache`] the call went through.
     pub function: *const VmFunction,
+    /// See [`pending_return`].
     pub return_ip: u64,
     pub frame_pointer: u64,
     pub stack_pointer: u64,
@@ -321,6 +322,10 @@ pub enum Helper {
     /// Call method `*a` (a name) of the object below the `imm` arguments,
     /// like `Call`, filling the call cache `b`.
     CallMethod,
+    /// `*a op *(a + 1)` where `*a` is a struct instance, with the operator
+    /// from [`operator_immediate`]: calls the instance's operator method,
+    /// whose frame starts at `a`, like `Call`, filling the call cache `b`.
+    Operator,
     /// `*c =` the struct definition of instance `*a`. Fails for anything
     /// else.
     StructDefOf,
@@ -347,9 +352,10 @@ pub enum Helper {
     /// `*c = iter(*a)`. Fails, changing nothing, for a struct instance,
     /// whose `iter` method the interpreter runs in a frame.
     GetIter,
-    /// `*c =` a new instance of struct definition `*a`, called with no
-    /// arguments. Returns 1, changing nothing, if the definition has an
-    /// `init` method (call it with `Call`).
+    /// `*c =` a new instance of struct definition `*a`, called with the
+    /// `imm` arguments from `b`. Returns 1, changing nothing, unless the
+    /// definition has no `init` method and `imm` is 0, or its `init` only
+    /// sets its `imm` declared fields (otherwise call it with `Call`).
     Construct,
     /// `(*a)[name] = *c`, where `*b` holds the address of the instruction's
     /// `FieldCache` in place of its tag and the name in its payload. Fills
@@ -388,6 +394,33 @@ pub fn binary_op_code(op: BinaryOp) -> u32 {
 /// The operator [`binary_op_code`] encoded.
 pub fn binary_op_from_code(code: u32) -> Option<BinaryOp> {
     BINARY_OPS.get(code as usize).copied()
+}
+
+/// The immediate of [`Helper::Operator`]: the operator's code, and the
+/// local the result goes to, if not on the stack.
+pub fn operator_immediate(op: BinaryOp, result_slot: Option<u32>) -> u32 {
+    binary_op_code(op) | result_slot.map_or(0, |slot| (slot + 1) << 8)
+}
+
+/// The operator and result local of a [`Helper::Operator`] immediate.
+pub fn operator_from_immediate(immediate: u32) -> (Option<BinaryOp>, Option<u32>) {
+    let slot = immediate >> 8;
+    (binary_op_from_code(immediate & 0xff), slot.checked_sub(1))
+}
+
+/// A [`PendingFrame::return_ip`] that also says which local of the caller
+/// the callee's result goes to, if not on the stack.
+pub fn pending_return(return_ip: usize, result_slot: Option<u32>) -> u64 {
+    return_ip as u64 | result_slot.map_or(0, |slot| u64::from(slot + 1) << 32)
+}
+
+/// The return address and result local of a [`pending_return`].
+pub fn pending_return_parts(encoded: u64) -> (usize, Option<u32>) {
+    let slot = (encoded >> 32) as u32;
+    (
+        (encoded & u64::from(u32::MAX)) as usize,
+        slot.checked_sub(1),
+    )
 }
 
 /// A compiled code unit.

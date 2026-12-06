@@ -13,6 +13,20 @@ A small Whitted-style ray tracer:
 
 It writes the image as a plain-text PPM.
 
+Vectors are a struct with declared fields and operator methods, so the
+shading reads like the math:
+
+```walrus
+struct Vec : x, y, z {
+    fn + : self, o {
+        return Vec(self.x + o.x, self.y + o.y, self.z + o.z);
+    }
+    ...
+}
+
+color += m.color.mul(light.color) * (m.diffuse * ndl);
+```
+
 ```bash
 walrus examples/raytracer/main.walrus [width] [height] [samples] [out.ppm]
 ```
@@ -25,8 +39,9 @@ every pixel. The defaults are 640x360 with 2 samples, written to
 
 ## The same program in other languages
 
-`raytracer.py`, `raytracer.js` and `raytracer.lua` are line-for-line ports
-that take the same arguments:
+`raytracer.py`, `raytracer.js` and `raytracer.lua` are ports that follow the
+Walrus program function for function and take the same arguments. They call
+`add`, `sub` and `scale` methods where Walrus uses `+`, `-` and `*`:
 
 ```bash
 python3 examples/raytracer/raytracer.py 640 360 2 py.ppm
@@ -57,15 +72,17 @@ machine, timing only the render.
 
 | Runtime | Time | Relative to Walrus |
 | --- | ---: | ---: |
-| Node.js 22 (V8) | 0.84 s | 15.6x faster |
-| LuaJIT 2.1 | 9.1 s | 1.4x faster |
-| **Walrus** | **13.1 s** | 1x |
-| Python 3.13 | 28.1 s | 2.1x slower |
-| Lua 5.4 | 29.9 s | 2.3x slower |
+| Node.js 22 (V8) | 0.84 s | 12.9x faster |
+| LuaJIT 2.1 | 9.1 s | 1.2x faster |
+| **Walrus** | **10.8 s** | 1x |
+| Python 3.13 | 28.1 s | 2.6x slower |
+| Lua 5.4 | 29.9 s | 2.8x slower |
 
 Walrus runs this with its default JIT. The hot functions are compiled to
 machine code, with inlined field reads and writes, direct native-to-native
-calls and type speculation on field reads. It stays at about 40 MB of memory
+calls and type speculation on field reads. An operator on a struct instance
+calls its method directly from native code, and a struct with only declared
+fields is built without running any code for its `init`. It stays at about 40 MB of memory
 throughout. V8's lead comes mostly from escape analysis and inline object
 allocation, which remove nearly all of the short-lived `Vec`s that Walrus
 still allocates on its heap.

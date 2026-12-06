@@ -210,8 +210,10 @@ Params: Vec<String> = {
     () => Vec::new(),
 };
 
+// `struct Vec : x, y, z { ... }`: the fields, if any, are set from the
+// arguments of `Vec(...)`.
 Struct: NodeKind = {
-    "struct" <n: IdentStr> <m: Brace<StructMembers>> => NodeKind::StructDefinition(n, m),
+    "struct" <n: IdentStr> <f: Params> <m: Brace<StructMembers>> => NodeKind::StructDefinition(n, f, m),
 };
 
 StructMembers: Vec<Node> = {
@@ -224,6 +226,16 @@ StructMember: Node = {
 
 StructFunc: NodeKind = {
     "fn" <n: IdentStr> <a: Params> <b: SpBlock> => NodeKind::StructFunctionDefinition(n, a, b),
+    "fn" <n: OperatorName> <a: Params> <b: SpBlock> => NodeKind::StructFunctionDefinition(n, a, b),
+};
+
+// The operators a struct can define: `fn + : self, other { ... }`.
+OperatorName: String = {
+    "+" => "+".to_string(),
+    "-" => "-".to_string(),
+    "*" => "*".to_string(),
+    "/" => "/".to_string(),
+    "%" => "%".to_string(),
 };
 
 Lambda: NodeKind = {

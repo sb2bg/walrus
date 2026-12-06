@@ -176,6 +176,19 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// The name of the method a struct defines for this operator
+    /// (`fn + : self, other`), for the operators a struct can define.
+    pub fn method_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::Divide => "/",
+            Self::Modulo => "%",
+            _ => return None,
+        })
+    }
+
     /// The operation performed by a plain binary opcode.
     pub fn of(opcode: Opcode) -> Option<Self> {
         Some(match opcode {

@@ -520,7 +520,7 @@ impl<'a> VM<'a> {
         let next_ip = if handler.frame_index + 1 == depth {
             self.ip
         } else {
-            self.call_stack[handler.frame_index + 1].return_ip
+            self.call_stack[handler.frame_index + 1].return_ip as usize
         };
         let ip = next_ip.saturating_sub(1);
         handler.start_ip <= ip && ip < handler.end_ip

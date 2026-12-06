@@ -1,5 +1,5 @@
 use crate::WalrusResult;
-use crate::arenas::{HeapValue, ValueHolder};
+use crate::arenas::{HeapValue, StringKey, ValueHolder};
 use crate::ast::FStringPart;
 use crate::ast::{Node, NodeKind};
 use crate::error::WalrusError;
@@ -874,7 +874,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                         match node.kind() {
                             NodeKind::FunctionDefinition(_, _, _)
                             | NodeKind::AsyncFunctionDefinition(_, _, _)
-                            | NodeKind::StructDefinition(_, _) => {
+                            | NodeKind::StructDefinition(_, _, _) => {
                                 self.emit(node.clone())?;
                             }
                             _ => {}
@@ -886,7 +886,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                         match node.kind() {
                             NodeKind::FunctionDefinition(_, _, _)
                             | NodeKind::AsyncFunctionDefinition(_, _, _)
-                            | NodeKind::StructDefinition(_, _) => {
+                            | NodeKind::StructDefinition(_, _, _) => {
                                 // Already compiled above
                             }
                             _ => {
@@ -953,7 +953,14 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     }));
                 }
             }
-            NodeKind::StructDefinition(name, members) => {
+            NodeKind::StructDefinition(name, fields, members) => {
+                let declared_fields = fields.len();
+                let user_init = members.iter().any(|member| {
+                    matches!(member.kind(), NodeKind::StructFunctionDefinition(method, _, _) if method == "init")
+                });
+                let field_init: Option<Rc<[StringKey]>> = (!fields.is_empty() && !user_init)
+                    .then(|| fields.iter().map(|field| self.heap.intern(field)).collect());
+                let members = self.with_field_init(&name, fields, members, span)?;
                 let is_global = self.depth == 0;
 
                 // Get the struct index - use pre-registered index if it exists (forward declaration),
@@ -974,6 +981,10 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
 
                 // Create a new struct definition
                 let mut struct_def = crate::structs::StructDefinition::new(name.clone());
+                struct_def.note_field_count(declared_fields);
+                if let Some(names) = field_init {
+                    struct_def.set_field_init(names);
+                }
                 let method_names: FxHashSet<String> = members
                     .iter()
                     .filter_map(|member| match member.kind() {
@@ -1195,7 +1206,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
         match node.kind() {
             NodeKind::FunctionDefinition(name, _, _)
             | NodeKind::AsyncFunctionDefinition(name, _, _)
-            | NodeKind::StructDefinition(name, _)
+            | NodeKind::StructDefinition(name, _, _)
                 if self.depth == 0 =>
             {
                 if self.instructions.resolve_global_index(name).is_some() {
@@ -1259,6 +1270,81 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
         self.instructions
             .push(Instruction::new(Opcode::StoreGlobal(index), span));
         Ok(())
+    }
+
+    /// The members of a struct with declared fields, with an `init` that
+    /// sets each field from its argument and then runs the struct's own
+    /// `init : self`, if it has one. The fields are also in scope as
+    /// variables in that `init`.
+    fn with_field_init(
+        &self,
+        name: &str,
+        fields: Vec<String>,
+        mut members: Vec<Node>,
+        span: Span,
+    ) -> WalrusResult<Vec<Node>> {
+        if fields.is_empty() {
+            return Ok(members);
+        }
+        let invalid = |message: String| {
+            Box::new(WalrusError::InvalidStruct {
+                message,
+                context: self.source_ref.error_context(span),
+            })
+        };
+        for (index, field) in fields.iter().enumerate() {
+            if field == "self" {
+                return Err(invalid(format!(
+                    "Struct '{name}' cannot have a field named 'self'"
+                )));
+            }
+            if fields[..index].contains(field) {
+                return Err(invalid(format!(
+                    "Struct '{name}' declares the field '{field}' twice"
+                )));
+            }
+        }
+
+        let init = members.iter().position(|member| {
+            matches!(member.kind(), NodeKind::StructFunctionDefinition(method, _, _) if method == "init")
+        });
+        let (init_span, body) = match init.map(|index| members.remove(index)) {
+            Some(member) => {
+                let init_span = *member.span();
+                let NodeKind::StructFunctionDefinition(_, args, body) = member.into_kind() else {
+                    unreachable!("found as a method above");
+                };
+                if args != ["self"] {
+                    return Err(invalid(format!(
+                        "'init' of struct '{name}' must take only 'self': its fields ({}) are \
+                         set from the arguments of '{name}(...)' before it runs",
+                        fields.join(", ")
+                    )));
+                }
+                (init_span, Some(*body))
+            }
+            None => (span, None),
+        };
+
+        let node = |kind| Node::new(kind, init_span);
+        let mut statements: Vec<Node> = fields
+            .iter()
+            .map(|field| {
+                node(NodeKind::IndexAssign(
+                    Box::new(node(NodeKind::Ident("self".to_string()))),
+                    Box::new(node(NodeKind::String(field.clone()))),
+                    Box::new(node(NodeKind::Ident(field.clone()))),
+                ))
+            })
+            .collect();
+        statements.extend(body);
+        let args = std::iter::once("self".to_string()).chain(fields).collect();
+        members.push(node(NodeKind::StructFunctionDefinition(
+            "init".to_string(),
+            args,
+            Box::new(node(NodeKind::Statements(statements))),
+        )));
+        Ok(members)
     }
 
     fn redefined_variable(&self, name: String, span: Span) -> Box<WalrusError> {

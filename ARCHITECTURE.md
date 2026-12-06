@@ -33,6 +33,7 @@ source ──► parser (LALRPOP) ──► AST ──► bytecode compiler ─�
 | `src/native_registry/`    | Native functions (the standard library) and their dispatch      |
 | `src/jit/`                | Profiling, and the Cranelift JIT compiler for hot functions     |
 | `src/lsp_support.rs`      | Analysis used by the `walrus-lsp` language server               |
+| `src/lsp_types.rs`        | Type inference that finds operators calling struct methods      |
 
 ## Values and the heap
 
@@ -120,7 +121,8 @@ The VM is a stack machine. Its state is:
   above them;
 - a **call stack** of `CallFrame`s. A frame holds an `Rc` of the function it
   runs (bytecode, name, upvalues and module binding), its return address,
-  frame pointer and the stack height to restore on return;
+  frame pointer, the stack height to restore on return, and where its
+  result goes: pushed, or into one of the caller's locals;
 - **exception handlers** for active `try` blocks.
 
 `dispatch` is the dispatch loop: one `match` over the opcode. It keeps the
@@ -149,6 +151,19 @@ compiled and run on the heap the first time one of them is called, and
 `list.map(f)` then calls its `list_map` with the list as the first
 argument, an ordinary call, so the native code never has to re-enter the
 VM from Rust and the JIT compiles these methods like any other function.
+
+A struct's declared fields (`struct Vec : x, y, z`) compile to an `init`
+that takes them as arguments and sets them, followed by the body of the
+struct's own `init : self`, if any. Without one, the definition records the
+fields, and construction sets them on the new instance with no frame at
+all, natively too.
+
+An arithmetic instruction whose left operand is a struct instance calls the
+struct's operator method (`fn + : self, other`) as a method call with one
+argument. A superinstruction that writes its result to a local
+(`BinaryLLTo`, `IncrementLocal`, ...) has the method's frame write it there
+on return instead of pushing it, so the instruction completes when the frame
+returns, as it would have in place.
 
 The call stack is limited to `MAX_CALL_DEPTH` (100,000) frames. Exceeding it
 raises a catchable `StackOverflow` error instead of overflowing the native
@@ -316,8 +331,10 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   and version find and validate an object with two loads. The layouts of
   `Vec` and of struct instances and shapes (`structs::layout`) are probed
   at startup; field accesses go through per-instruction field caches.
-  Calling a struct definition with no `init` allocates the instance in a
-  helper, sized for the fields its instances ended up with before. A store
+  Calling a struct definition with no `init`, or with only declared
+  fields, allocates the instance in a helper, sized for the fields its
+  instances ended up with before, and sets the declared fields from the
+  arguments. A store
   that adds a field takes the cached shape transition in place when the
   instance has room. Loads and stores carry Cranelift alias regions
   (object memory, arena tables, field caches), so a store into an object
@@ -344,7 +361,9 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   native code at the next loop header.
 - **Calls.** Each call site has a cache of the compiled function it last
   called: plain functions, and struct methods keyed by the receiver's
-  definition (an inline cache). A hit calls the callee's native code
+  definition (an inline cache). An arithmetic instruction whose left
+  operand is a struct instance calls the struct's operator method the
+  same way, through a cache of its own. A hit calls the callee's native code
   directly, with no `CallFrame`: the caller records the frame in a pending
   list in the `JitContext` (`PendingFrame`), and the runtime turns pending
   frames into `CallFrame`s only when something needs them (a call through
@@ -396,3 +415,23 @@ indents its body once), one extra level for a continued expression, and
 spacing around brackets and separators. `format_checked` parses the file
 before and after and refuses to write a result whose syntax tree, spans
 aside, differs.
+
+## Language server
+
+`walrus-lsp` (`src/bin/walrus-lsp.rs`) serves diagnostics, symbols, hover,
+signature help, go-to-definition, references, highlights, rename,
+completion and formatting from the analysis in `lsp_support.rs`.
+
+Because `a + b` can call a method, the server marks every arithmetic
+operator that may do so with a semantic token, and hover and
+go-to-definition on the operator lead to the method. `lsp_types.rs` decides
+which operators those are with a flow-insensitive type inference over the
+whole file: each variable, parameter, field (per struct), function result
+and method result gets one type, joined over every assignment and
+iterated to a fixed point. Values the program has not given a type yet
+start as unknown-but-optimistic, so a field set later in `init` does not
+make every use of it unknown. An operator whose left operand is an
+instance of a struct that defines it is `overloaded`; one whose left
+operand could be any value, in a file where some struct defines that
+operator, is `possiblyOverloaded`, and lists every candidate. Operators on
+numbers, strings, lists and the other built-in types are not marked.

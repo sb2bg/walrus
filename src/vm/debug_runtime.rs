@@ -68,7 +68,7 @@ impl<'a> VM<'a> {
             .iter()
             .map(|frame| debugger::DebugCallFrame {
                 function_name: frame.function.name.to_string(),
-                return_ip: frame.return_ip,
+                return_ip: frame.return_ip as usize,
                 frame_pointer: frame.frame_pointer,
             })
             .collect();

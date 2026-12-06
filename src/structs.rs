@@ -63,6 +63,9 @@ pub struct StructDefinition {
     /// The name of the `init` method, if it has one, so that construction
     /// finds it without looking the name up.
     init: Option<StringKey>,
+    /// The declared fields of a struct whose `init` only sets them from its
+    /// arguments, in order: construction sets them without running it.
+    field_init: Option<Rc<[StringKey]>>,
     /// The most fields native code has seen an instance gain, so that new
     /// instances start with room for them (see `StructInstance::with_capacity`).
     field_hint: Cell<u32>,
@@ -74,6 +77,7 @@ impl StructDefinition {
             name: name.into(),
             methods: NameMap::default(),
             init: None,
+            field_init: None,
             field_hint: Cell::new(0),
         }
     }
@@ -114,6 +118,17 @@ impl StructDefinition {
     }
 
     /// The method construction runs, if any.
+    /// Note that `init` only sets the fields `names` from its arguments.
+    pub fn set_field_init(&mut self, names: Rc<[StringKey]>) {
+        self.field_init = Some(names);
+    }
+
+    /// The fields construction sets from its arguments, when `init` does
+    /// nothing else.
+    pub fn field_init(&self) -> Option<&[StringKey]> {
+        self.field_init.as_deref()
+    }
+
     pub fn init(&self) -> Option<&WalrusFunction> {
         self.init.and_then(|name| self.methods.get(name))
     }

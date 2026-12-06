@@ -44,7 +44,8 @@ pub enum NodeKind {
     AsyncAnonFunctionDefinition(Vec<String>, Box<Node>),
     FunctionDefinition(String, Vec<String>, Box<Node>),
     AsyncFunctionDefinition(String, Vec<String>, Box<Node>),
-    StructDefinition(String, Vec<Node>),
+    /// A struct's name, its declared fields and its methods.
+    StructDefinition(String, Vec<String>, Vec<Node>),
     StructFunctionDefinition(String, Vec<String>, Box<Node>),
     Return(Box<Node>),
     If(Box<Node>, Box<Node>, Option<Box<Node>>),
@@ -111,7 +112,7 @@ impl Display for NodeKind {
             }
             NodeKind::FunctionDefinition(_, _, _) => write!(f, "FunctionDefinition"),
             NodeKind::AsyncFunctionDefinition(_, _, _) => write!(f, "AsyncFunctionDefinition"),
-            NodeKind::StructDefinition(_, _) => write!(f, "StructDefinition"),
+            NodeKind::StructDefinition(_, _, _) => write!(f, "StructDefinition"),
             NodeKind::StructFunctionDefinition(_, _, _) => write!(f, "StructFunctionDefinition"),
             NodeKind::Return(_) => write!(f, "Return"),
             NodeKind::If(_, _, _) => write!(f, "If"),

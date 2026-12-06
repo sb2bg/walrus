@@ -35,6 +35,7 @@ use super::analysis::{
 use super::inline::{InlinePlan, Inlinee};
 use super::native::{
     CallCache, CallKind, Helper, HelperFn, NativeFn, Status, binary_op_code, offset,
+    operator_immediate, pending_return,
 };
 use crate::arena::{self, layout::VecLayout};
 use crate::arenas::StringKey;
@@ -140,7 +141,9 @@ impl Compiler {
         let max_depth = plans
             .iter()
             .map(InlinePlan::stack_needed)
-            .fold(analysis.max_depth, usize::max);
+            .fold(analysis.max_depth, usize::max)
+            // An operator method's two arguments go above the operands.
+            + 2;
 
         let resume_points = {
             let builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_ctx);
@@ -223,6 +226,16 @@ pub struct KnownMethods {
     pub push: Option<StringKey>,
 }
 
+/// The stack of a function called directly: where its frame starts, where
+/// the stack ends when it returns, and the local its result goes to, if
+/// not on the stack.
+#[derive(Clone, Copy)]
+struct CalleeFrame {
+    args_start: IrValue,
+    stack_pointer: IrValue,
+    result_slot: Option<u32>,
+}
+
 /// A built-in method native code does in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListMethod {
@@ -303,7 +316,29 @@ fn caches_at(op: Opcode) -> usize {
     match op {
         Opcode::Call(_) | Opcode::CallGlobal(..) | Opcode::CallMethod(..) => 1,
         Opcode::TailCall(_) => 2,
+        _ if operator_site(op).is_some() => 1,
         _ => 0,
+    }
+}
+
+/// For an arithmetic instruction, which a struct's operator method can
+/// carry out: how many of its operands are on the stack, and the local its
+/// result goes to, if not on the stack.
+fn operator_site(op: Opcode) -> Option<(usize, Option<u32>)> {
+    let overloadable = |op: BinaryOp| op.method_name().is_some();
+    match op {
+        Opcode::Add | Opcode::Subtract | Opcode::Multiply | Opcode::Divide | Opcode::Modulo => {
+            Some((2, None))
+        }
+        Opcode::BinarySL(op, _) | Opcode::BinarySK(op, _) if overloadable(op) => Some((1, None)),
+        Opcode::BinaryLL(op, ..) | Opcode::BinaryLK(op, ..) if overloadable(op) => Some((0, None)),
+        Opcode::BinaryLLTo(op, _, _, dst) | Opcode::BinaryLKTo(op, _, _, dst)
+            if overloadable(op) =>
+        {
+            Some((0, Some(dst)))
+        }
+        Opcode::IncrementLocal(slot) | Opcode::DecrementLocal(slot) => Some((0, Some(slot))),
+        _ => None,
     }
 }
 
@@ -2029,7 +2064,7 @@ impl<'a> Gen<'a> {
             && Self::may_be_number(b.ty)
             && !matches!(op, BinaryOp::Power | BinaryOp::Index);
         if !dynamic {
-            let mut result = self.call_helper_out(Helper::Binary, ip, binary_op_code(op), &[a, b]);
+            let mut result = self.binary_slow(ip, op, a, b);
             result.ty = result_ty;
             return result;
         }
@@ -2065,12 +2100,91 @@ impl<'a> Gen<'a> {
         }
 
         self.b.switch_to_block(slow);
-        let result = self.call_helper_out(Helper::Binary, ip, binary_op_code(op), &[a, b]);
+        let result = self.binary_slow(ip, op, a, b);
         self.b.ins().jump(merge, &[result.tag, result.payload]);
 
         self.b.switch_to_block(merge);
         V {
             ty: result_ty,
+            ..self.block_value(merge)
+        }
+    }
+
+    /// `a op b` for operands that are not both numbers. A struct instance
+    /// on the left calls its struct's operator method: directly when the
+    /// site's cache holds it, else through the runtime, which fills the
+    /// cache. Anything else goes through the runtime.
+    fn binary_slow(&mut self, ip: usize, op: BinaryOp, a: V, b: V) -> V {
+        let site = operator_site(self.f.code.opcodes()[ip])
+            .filter(|_| op.method_name().is_some() && Self::may_be_object(a.ty))
+            .filter(|_| self.f.inlined.is_none() && self.heap.is_some());
+        let Some((on_stack, result_slot)) = site else {
+            return self.call_helper_out(Helper::Binary, ip, binary_op_code(op), &[a, b]);
+        };
+        let merge = self.value_block();
+        let instance = self.b.create_block();
+        let other = self.b.create_block();
+        let is_instance = self.has_tag(a, Value::TAG_STRUCT_INST);
+        self.b.ins().brif(is_instance, instance, &[], other, &[]);
+
+        self.b.switch_to_block(other);
+        let result = self.call_helper_out(Helper::Binary, ip, binary_op_code(op), &[a, b]);
+        self.b.ins().jump(merge, &[result.tag, result.payload]);
+
+        // The method's frame starts where the operands were.
+        self.b.switch_to_block(instance);
+        let depth = self.f.an.state(ip).stack.len();
+        let start = depth - on_stack;
+        self.flush(ip, depth);
+        let operands = self.operands();
+        let args = self
+            .b
+            .ins()
+            .iadd_imm(operands, start as i64 * i64::from(VALUE_SIZE));
+        self.store_value_at(args, a);
+        let second = self.b.ins().iadd_imm(args, i64::from(VALUE_SIZE));
+        self.store_value_at(second, b);
+
+        let slow = self.b.create_block();
+        let try_direct = self.b.create_block();
+        let cache = self.b.ins().iconst(I64, self.f.caches[ip]);
+        let object = self.instance(a, slow);
+        let def = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, object, structs::layout::DEFINITION);
+        let key = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KEY);
+        let kind = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KIND);
+        let same_def = self.b.ins().icmp(IntCC::Equal, def, key);
+        let same_kind = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, CallKind::Instance as i64);
+        let hit = self.b.ins().band(same_def, same_kind);
+        self.b.ins().brif(hit, try_direct, &[], slow, &[]);
+
+        self.b.switch_to_block(try_direct);
+        let frame_start = self.b.ins().iadd_imm(self.f.base, start as i64);
+        let frame = CalleeFrame {
+            args_start: frame_start,
+            stack_pointer: frame_start,
+            result_slot,
+        };
+        self.direct_call_at(ip, cache, frame, slow, merge);
+
+        self.b.switch_to_block(slow);
+        let exit_base = self.b.ins().iadd_imm(self.f.base, start as i64);
+        self.b
+            .ins()
+            .store(TRUSTED, exit_base, self.ctx, offset::EXIT_BASE);
+        let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
+        let immediate = operator_immediate(op, result_slot);
+        let status = self.call_helper_with(Helper::Operator, ip, immediate, [args, cache, out]);
+        self.finish_runtime_call(status, out, merge);
+
+        self.b.switch_to_block(merge);
+        V {
+            ty: Ty::Any,
             ..self.block_value(merge)
         }
     }
@@ -2686,39 +2800,38 @@ impl<'a> Gen<'a> {
                 .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
         let same = self.b.ins().icmp(IntCC::Equal, callee.payload, key);
         let hit = self.b.ins().band(is_function, same);
-        let not_cached = if argc == 0 {
-            self.b.create_block()
-        } else {
-            slow
-        };
+        let not_cached = self.b.create_block();
         self.b.ins().brif(hit, try_direct, &[], not_cached, &[]);
 
         self.b.switch_to_block(try_direct);
         self.direct_call(ip, cache, args_offset, args_offset, slow, merge);
 
-        if argc == 0 {
-            // `S()` of a struct without `init`: a new instance, made without
-            // the runtime's call machinery.
-            self.b.switch_to_block(not_cached);
-            let construct = self.b.create_block();
-            let is_def =
-                self.b
-                    .ins()
-                    .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_STRUCT_DEF as i64);
-            self.b.ins().brif(is_def, construct, &[], slow, &[]);
+        // `S(args)` of a struct without `init`, or whose `init` only sets
+        // its declared fields: a new instance, made without the runtime's
+        // call machinery.
+        self.b.switch_to_block(not_cached);
+        let construct = self.b.create_block();
+        let is_def = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_STRUCT_DEF as i64);
+        self.b.ins().brif(is_def, construct, &[], slow, &[]);
 
-            self.b.switch_to_block(construct);
-            let def = self.b.ins().stack_addr(I64, self.scratch[0], 0);
-            self.store_value_at(def, callee);
-            let unused = self.b.ins().stack_addr(I64, self.scratch[1], 0);
-            let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
-            let status = self.call_helper_with(Helper::Construct, ip, 0, [def, unused, out]);
-            let made = self.b.create_block();
-            self.b.ins().brif(status, slow, &[], made, &[]);
-            self.b.switch_to_block(made);
-            let (tag, payload) = self.load_value(out);
-            self.b.ins().jump(merge, &[tag, payload]);
-        }
+        self.b.switch_to_block(construct);
+        let def = self.b.ins().stack_addr(I64, self.scratch[0], 0);
+        self.store_value_at(def, callee);
+        let operands = self.operands();
+        let args = self
+            .b
+            .ins()
+            .iadd_imm(operands, args_offset * i64::from(VALUE_SIZE));
+        let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
+        let status = self.call_helper_with(Helper::Construct, ip, argc, [def, args, out]);
+        let made = self.b.create_block();
+        self.b.ins().brif(status, slow, &[], made, &[]);
+        self.b.switch_to_block(made);
+        let (tag, payload) = self.load_value(out);
+        self.b.ins().jump(merge, &[tag, payload]);
 
         // Through the runtime, with the arguments on top of the stack.
         self.b.switch_to_block(slow);
@@ -2894,7 +3007,12 @@ impl<'a> Gen<'a> {
     ) {
         let args_start = self.b.ins().iadd_imm(self.f.base, args_offset);
         let stack_pointer = self.b.ins().iadd_imm(self.f.base, stack_pointer_offset);
-        self.direct_call_at(ip, cache, args_start, stack_pointer, slow, merge);
+        let frame = CalleeFrame {
+            args_start,
+            stack_pointer,
+            result_slot: None,
+        };
+        self.direct_call_at(ip, cache, frame, slow, merge);
     }
 
     /// [`Self::direct_call`] with the frame's stack indices.
@@ -2902,11 +3020,15 @@ impl<'a> Gen<'a> {
         &mut self,
         ip: usize,
         cache: IrValue,
-        args_start: IrValue,
-        stack_pointer: IrValue,
+        frame: CalleeFrame,
         slow: Block,
         merge: Block,
     ) {
+        let CalleeFrame {
+            args_start,
+            stack_pointer,
+            result_slot,
+        } = frame;
         let direct = self.b.create_block();
         let returned = self.b.create_block();
         let pop_frame = self.b.create_block();
@@ -2959,7 +3081,10 @@ impl<'a> Gen<'a> {
         self.b
             .ins()
             .store(TRUSTED, function, record, offset::PENDING_FUNCTION);
-        let return_ip = self.b.ins().iconst(I64, ip as i64 + 1);
+        let return_ip = self
+            .b
+            .ins()
+            .iconst(I64, pending_return(ip + 1, result_slot) as i64);
         self.b
             .ins()
             .store(TRUSTED, return_ip, record, offset::PENDING_RETURN_IP);
@@ -3178,7 +3303,12 @@ impl<'a> Gen<'a> {
         let args = self.b.ins().iadd_imm(self.f.base, object_offset + 1);
         let object = self.b.ins().iadd_imm(self.f.base, object_offset);
         let args_start = self.b.ins().select(is_instance, object, args);
-        self.direct_call_at(ip, cache, args_start, object, slow, merge);
+        let frame = CalleeFrame {
+            args_start,
+            stack_pointer: object,
+            result_slot: None,
+        };
+        self.direct_call_at(ip, cache, frame, slow, merge);
 
         // Through the runtime.
         self.b.switch_to_block(slow);

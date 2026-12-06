@@ -1,0 +1,3 @@
+struct Point : x, y {
+    fn init : self, z {}
+}

@@ -1,0 +1,180 @@
+// Operator methods called from compiled code, at every kind of site.
+struct Vec : x, y {
+    fn + : self, o {
+        return Vec(self.x + o.x, self.y + o.y);
+    }
+
+    fn - : self, o {
+        return Vec(self.x - o.x, self.y - o.y);
+    }
+
+    fn * : self, s {
+        return Vec(self.x * s, self.y * s);
+    }
+
+    fn show : self {
+        return f"({self.x}, {self.y})";
+    }
+}
+
+// A counter that adds numbers: `c += 1` and `c -= 1` step it.
+struct Counter : n {
+    fn + : self, k {
+        return Counter(self.n + k);
+    }
+
+    fn - : self, k {
+        return Counter(self.n - k);
+    }
+}
+
+// Results go to the stack, to locals and to compound assignments.
+fn sites : n {
+    let a = Vec(1, 2);
+    let b = Vec(3, 4);
+    let sum = Vec(0, 0);
+    let c = Counter(0);
+    for i in 0..n {
+        let d = a + b;
+        sum = sum + d;
+        sum += a;
+        sum -= b * 2;
+        c += 1;
+        c -= 2;
+        c += 3;
+    }
+    return [sum.show(), c.n];
+}
+println(sites(5000));
+
+// One site, many kinds of operands: numbers, strings and two structs.
+struct Wrap : v {
+    fn + : self, o {
+        return Wrap(self.v + o.v);
+    }
+}
+
+fn add : a, b {
+    return a + b;
+}
+
+fn mixed : n {
+    let total = 0;
+    let v = Vec(0, 0);
+    let w = Wrap(0);
+    let s = "";
+    for i in 0..n {
+        total = add(total, i);
+        v = add(v, Vec(i, 1));
+        w = add(w, Wrap(2));
+        if i % 1000 == 0 {
+            s = add(s, "x");
+        }
+        total = add(total, 0.5);
+    }
+    return [total, v.show(), w.v, s];
+}
+println(mixed(4000));
+
+// A method that the interpreter has to finish: its result still goes
+// where the operator's would.
+struct Careful : v {
+    fn + : self, o {
+        try {
+            if o == 13 {
+                throw "unlucky";
+            }
+            return Careful(self.v + o);
+        } catch e {
+            return Careful(self.v);
+        }
+    }
+}
+
+fn careful : n {
+    let c = Careful(0);
+    let pushed = 0;
+    for i in 0..n {
+        c += i % 20;
+        pushed = pushed + (c + 1).v - c.v;
+    }
+    return [c.v, pushed];
+}
+println(careful(3000));
+
+// An error in a method, caught by the caller after many good calls.
+struct Fragile : v {
+    fn + : self, o {
+        if o > 2900 {
+            throw f"too big: {o}";
+        }
+        return Fragile(self.v + 1);
+    }
+}
+
+fn fragile : n {
+    let f = Fragile(0);
+    try {
+        for i in 0..n {
+            f = f + i;
+        }
+    } catch e {
+        println(e);
+    }
+    return f.v;
+}
+println(fragile(3000));
+
+// A struct without the operator, after many calls with one.
+fn add_all : items {
+    let total = items[0];
+    for i in 1..items.len() {
+        total = total + items[i];
+    }
+    return total;
+}
+let vecs = [];
+for i in 0..3000 {
+    vecs.push(Vec(i, 2 * i));
+}
+println(add_all(vecs).show());
+struct Plain {}
+try {
+    add_all([Plain(), Plain()]);
+} catch e {
+    println(e);
+}
+
+// Operators nest: the method of one calls the method of another.
+struct Pair : a, b {
+    fn + : self, o {
+        return Pair(self.a + o.a, self.b + o.b);
+    }
+}
+
+fn pairs : n {
+    let p = Pair(Vec(0, 0), Counter(0));
+    for i in 0..n {
+        p = p + Pair(Vec(1, -1), 2);
+    }
+    return [p.a.show(), p.b.n];
+}
+println(pairs(3000));
+
+// A field-list struct is built without running `init`, natively too.
+struct Point : x, y {}
+
+fn points : n {
+    let sum = 0;
+    for i in 0..n {
+        let p = Point(i, i * 2);
+        sum = sum + p.x + p.y;
+    }
+    return sum;
+}
+println(points(5000));
+try {
+    Point(1);
+} catch e {
+    println(e);
+}

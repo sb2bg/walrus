@@ -29,7 +29,7 @@ println(f"fib(25) = {fib(25)}");
 
 - **Values**: integers, floats, booleans, strings, lists, tuples, dicts, ranges and `void`
 - **Functions**: first-class functions, closures over mutable variables, anonymous functions, tail calls
-- **Structs** with instance and static methods
+- **Structs** with declared fields, instance and static methods, and operator methods
 - **Control flow**: `if`/`else`, `while`, `for … in` over ranges and iterables, `break`/`continue`
 - **Errors**: `try`/`catch`/`throw`; runtime errors (including integer overflow and runaway recursion) are catchable
 - **Async**: `async fn`, `await`, tasks and channels (`std/async`)
@@ -233,22 +233,52 @@ can be passed around and called later without supplying `self` explicitly.
 ### Structs
 
 ```walrus
-struct Point {
-    fn new : x, y {
-            return {"x": x, "y": y};
+// Declared fields are the constructor's arguments, in order.
+struct Point : x, y {
+    fn distance : self, other {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        return (dx * dx + dy * dy) ** 0.5;
     }
 
-    fn distance : p1, p2 {
-            let dx = p1["x"] - p2["x"];
-            let dy = p1["y"] - p2["y"];
-            return (dx * dx + dy * dy) ** 0.5;
+    // A static method: no `self`.
+    fn origin {
+        return Point(0, 0);
     }
 }
 
-let p1 = Point.new(3, 4);
-let p2 = Point.new(0, 0);
-let dist = Point.distance(p1, p2);  // 5.0
+let p = Point(3, 4);
+println(p.distance(Point.origin())); // 5
+
+// `init` runs after the declared fields are set, and can add more.
+struct Circle : center, radius {
+    fn init : self {
+        self.area = 3.14159 * radius * radius;
+    }
+}
 ```
+
+A struct can define `+`, `-`, `*`, `/` and `%` for an instance on the left
+of the operator. `a + b` then calls `a`'s method `+` with `b`:
+
+```walrus
+struct Vec : x, y {
+    fn + : self, o {
+        return Vec(self.x + o.x, self.y + o.y);
+    }
+
+    fn * : self, s {
+        return Vec(self.x * s, self.y * s);
+    }
+}
+
+let v = Vec(1, 2) + Vec(3, 4) * 2; // Vec(7, 10)
+v += Vec(1, 1);
+```
+
+So that an overloaded operator never hides in plain sight, the language
+server marks every operator that may call a method, and hover and
+go-to-definition lead to it (see [`vscode/walrus`](vscode/walrus/README.md)).
 
 ### Control Flow
 

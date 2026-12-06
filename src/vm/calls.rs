@@ -113,16 +113,29 @@ impl<'a> VM<'a> {
     /// Instantiate a struct, running its `init` method if it has one.
     fn construct(&mut self, def_key: StructDefKey, argc: usize) -> WalrusResult<Callee> {
         let def = self.heap.get_struct_def(def_key)?;
+        // An `init` that only sets the declared fields needs no frame.
+        if let Some(names) = def.field_init()
+            && names.len() == argc
+        {
+            let start = self.stack.len() - argc;
+            let mut instance = StructInstance::with_capacity(def_key, def.field_hint());
+            for (&name, &value) in names.iter().zip(&self.stack[start..]) {
+                instance.set_field(name, value);
+            }
+            let instance = self.heap.alloc_struct_instance(instance);
+            self.stack.truncate(start);
+            return Ok(Callee::Done(Value::StructInst(instance)));
+        }
         match def.init() {
             Some(WalrusFunction::Vm(init)) => {
                 let expected = init.arity.saturating_sub(1);
                 if argc != expected {
-                    return Err(self.arg_count_error(&init.name, expected, argc));
+                    let name = def.shared_name();
+                    return Err(self.arg_count_error(&name, expected, argc));
                 }
                 let function = Rc::clone(init);
-                let instance = self
-                    .heap
-                    .alloc_struct_instance(StructInstance::new(def_key));
+                let instance = StructInstance::with_capacity(def_key, def.field_hint());
+                let instance = self.heap.alloc_struct_instance(instance);
                 Ok(Callee::Frame(FrameSetup {
                     function,
                     receiver: Some(Value::StructInst(instance)),
@@ -208,7 +221,8 @@ impl<'a> VM<'a> {
         self.call_stack.reserve(1);
         let len = self.call_stack.len();
         self.call_stack.spare_capacity_mut()[0].write(CallFrame {
-            return_ip: self.ip,
+            return_ip: self.ip as u32,
+            result_slot: PUSH_RESULT,
             frame_pointer,
             stack_pointer,
             function,
@@ -247,7 +261,7 @@ impl<'a> VM<'a> {
             .expect("a running context always has a call frame");
         frame.function = setup.function;
         // A constructor keeps returning its own instance even when its `init`
-        // ends in a tail call.
+        // ends in a tail call. The result still goes where the frame's did.
         frame.return_override = frame.return_override.or(setup.return_override);
         self.ip = 0;
 
@@ -277,9 +291,13 @@ impl<'a> VM<'a> {
         // stores which wrote it, often only a few instructions ago.
         let depth = self.call_stack.len() - 1;
         let frame = &self.call_stack[depth];
-        let (frame_pointer, stack_pointer, return_ip) =
-            (frame.frame_pointer, frame.stack_pointer, frame.return_ip);
+        let (frame_pointer, stack_pointer, return_ip) = (
+            frame.frame_pointer,
+            frame.stack_pointer,
+            frame.return_ip as usize,
+        );
         let value = frame.return_override.map_or(value, Value::StructInst);
+        let result_slot = frame.result_slot;
         let awaiting_task = frame.awaiting_task;
         self.call_stack.truncate(depth);
 
@@ -294,7 +312,12 @@ impl<'a> VM<'a> {
         debug_assert!(stack_pointer <= frame_pointer);
         self.stack.truncate(stack_pointer);
         self.ip = return_ip;
-        self.push(value);
+        if result_slot == PUSH_RESULT {
+            self.push(value);
+        } else {
+            let fp = self.frame().frame_pointer;
+            self.write_local(fp, result_slot, value)?;
+        }
         Ok(None)
     }
 
@@ -324,6 +347,66 @@ impl<'a> VM<'a> {
     // ------------------------------------------------------------------
     // Methods
     // ------------------------------------------------------------------
+
+    /// `a op b` for a struct instance `a`: enter the method its struct
+    /// defines for the operator (`fn + : self, other`) with `a` and `b` as
+    /// its arguments, its result going to `result_slot` (see
+    /// [`CallFrame::result_slot`]). A struct without one fails as the
+    /// operator does on other values.
+    pub(super) fn struct_operator(
+        &mut self,
+        op: BinaryOp,
+        a: Value,
+        b: Value,
+        result_slot: u32,
+    ) -> WalrusResult<()> {
+        if let Some(method) = self.operator_method(op, a)? {
+            if method.arity != 2 {
+                let expected = method.arity.saturating_sub(1);
+                return Err(self.arg_count_error(&method.name, expected, 1));
+            }
+            let base = self.stack.len();
+            self.push(a);
+            self.push(b);
+            self.enter_frame(method, None, base, base)?;
+            if let Some(frame) = self.call_stack.last_mut() {
+                frame.result_slot = result_slot;
+            }
+            return Ok(());
+        }
+        let result = self.binary_op(op, a, b)?;
+        if result_slot == PUSH_RESULT {
+            self.push(result);
+            Ok(())
+        } else {
+            let fp = self.frame().frame_pointer;
+            self.write_local(fp, result_slot, result)
+        }
+    }
+
+    /// The method `a op b` calls: the one the struct of instance `a`
+    /// defines for an arithmetic operator.
+    pub(super) fn operator_method(
+        &self,
+        op: BinaryOp,
+        a: Value,
+    ) -> WalrusResult<Option<Rc<VmFunction>>> {
+        let Value::StructInst(instance) = a else {
+            return Ok(None);
+        };
+        let Some(symbol) = op.method_name() else {
+            return Ok(None);
+        };
+        // No struct can define it if its name was never interned.
+        let Some(name) = self.heap.lookup_interned(symbol) else {
+            return Ok(None);
+        };
+        let def = self.heap.get_struct_inst(instance)?.struct_def();
+        match self.heap.get_struct_def(def)?.get_method(name) {
+            Some(WalrusFunction::Vm(method)) => Ok(Some(Rc::clone(method))),
+            _ => Ok(None),
+        }
+    }
 
     /// `object.name(args...)`. Stack: `[object, args...]`.
     pub(super) fn call_method(&mut self, name: Value, argc: usize) -> WalrusResult<()> {

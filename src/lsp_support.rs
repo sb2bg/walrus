@@ -6,6 +6,7 @@ use lalrpop_util::lexer::Token;
 use crate::ast::{FStringPart, Node, NodeKind};
 use crate::error::{RecoveredParseError, preprocess_fstrings_for_lexer};
 use crate::grammar::ProgramParser;
+pub use crate::lsp_types::{OperatorTarget, OperatorUse};
 use crate::span::{FileId, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,8 @@ pub struct Analysis {
     pub definitions: Vec<Definition>,
     pub references: Vec<Reference>,
     pub scopes: Vec<ScopeInfo>,
+    /// The operators that call, or may call, a struct's operator method.
+    pub operators: Vec<OperatorUse>,
     definitions_by_scope: HashMap<usize, Vec<usize>>,
 }
 
@@ -93,8 +96,17 @@ impl Analysis {
                 parent: None,
                 span: Span::unknown(0, source_len),
             }],
+            operators: Vec::new(),
             definitions_by_scope: HashMap::new(),
         }
+    }
+
+    /// The operator use at byte `offset`, if it calls or may call a
+    /// struct's operator method.
+    pub fn operator_at_offset(&self, offset: usize) -> Option<&OperatorUse> {
+        self.operators
+            .iter()
+            .find(|operator| operator.span.0 <= offset && offset < operator.span.1)
     }
 
     pub fn definition_by_id(&self, id: usize) -> Option<&Definition> {
@@ -212,6 +224,7 @@ pub fn analyze(source: &str) -> Analysis {
                 definitions: analyzer.definitions,
                 references: analyzer.references,
                 scopes: analyzer.scopes,
+                operators: crate::lsp_types::operator_uses(&ast, &parse_source),
                 definitions_by_scope: HashMap::new(),
             };
 
@@ -286,6 +299,9 @@ struct Analyzer<'a> {
     references: Vec<Reference>,
     current_scope: usize,
     container_stack: Vec<usize>,
+    /// The declared fields of the struct being walked, with their spans:
+    /// its `init` sees them as variables.
+    struct_fields: Vec<(String, Span)>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -302,6 +318,7 @@ impl<'a> Analyzer<'a> {
             references: Vec::new(),
             current_scope: 0,
             container_stack: Vec::new(),
+            struct_fields: Vec::new(),
         }
     }
 
@@ -532,13 +549,30 @@ impl<'a> Analyzer<'a> {
                     });
                 });
             }
-            NodeKind::StructDefinition(name, members) => {
+            NodeKind::StructDefinition(name, fields, members) => {
                 let definition_id = self.add_definition(
                     name,
                     *node.span(),
                     SymbolKind::Struct,
-                    Some(format!("struct {name}")),
-                    Vec::new(),
+                    Some(function_signature(name, fields).replacen("fn", "struct", 1)),
+                    fields.clone(),
+                );
+                // The fields are listed between the name and the `{`.
+                let header_start = node.span().0.min(self.source.len());
+                let header_end = self.source[header_start..]
+                    .find('{')
+                    .map_or(node.span().1, |brace| header_start + brace);
+                let fields_start = self.source[header_start..header_end]
+                    .find(':')
+                    .map_or(header_start, |colon| header_start + colon);
+                let spans = find_parameter_spans(
+                    self.source,
+                    Span::unknown(fields_start, header_end),
+                    fields,
+                );
+                let outer_fields = std::mem::replace(
+                    &mut self.struct_fields,
+                    fields.iter().cloned().zip(spans).collect(),
                 );
 
                 let struct_scope = self.push_scope(*node.span());
@@ -549,6 +583,7 @@ impl<'a> Analyzer<'a> {
                         }
                     });
                 });
+                self.struct_fields = outer_fields;
             }
             NodeKind::StructFunctionDefinition(name, args, body) => {
                 let signature = method_signature(name, args);
@@ -573,6 +608,11 @@ impl<'a> Analyzer<'a> {
                                 find_name_span(analyzer.source, header_span, parameter)
                             });
                             analyzer.add_parameter(parameter, span);
+                        }
+                        if name == "init" {
+                            for (field, span) in analyzer.struct_fields.clone() {
+                                analyzer.add_parameter(&field, span);
+                            }
                         }
 
                         analyzer.walk(body);
@@ -1020,5 +1060,99 @@ let total = add(1, 2);
             add_definition.documentation.as_deref(),
             Some("Adds numbers")
         );
+    }
+
+    #[test]
+    fn declared_fields_are_variables_in_init() {
+        let source = r#"
+struct Sphere : center, radius {
+    fn init : self {
+        self.r2 = radius * radius;
+    }
+}
+"#;
+
+        let analysis = analyze(source);
+        assert!(analysis.diagnostics.is_empty());
+        let sphere = analysis
+            .definitions
+            .iter()
+            .find(|definition| definition.name == "Sphere")
+            .unwrap();
+        assert_eq!(
+            sphere.detail.as_deref(),
+            Some("struct Sphere : center, radius")
+        );
+
+        let use_offset = source.find("= radius").unwrap() + 2;
+        let reference = analysis.reference_at_offset(use_offset).unwrap();
+        let definition = analysis
+            .definition_by_id(reference.resolved_definition.unwrap())
+            .unwrap();
+        assert_eq!(definition.kind, SymbolKind::Parameter);
+        let declared = source.find("radius {").unwrap();
+        assert_eq!(definition.declaration_start, declared);
+    }
+
+    /// The operators of `source` the analysis marks, as (operator text,
+    /// struct called or `?` for one that may call a method), in order.
+    fn marked_operators(source: &str) -> Vec<(String, String)> {
+        let analysis = analyze(source);
+        assert!(analysis.diagnostics.is_empty());
+        let mut operators = analysis.operators.clone();
+        operators.sort_by_key(|operator| operator.span.0);
+        operators
+            .iter()
+            .map(|operator| {
+                let target = match &operator.target {
+                    super::OperatorTarget::Method { struct_name, .. } => struct_name.clone(),
+                    super::OperatorTarget::Possible(_) => "?".to_string(),
+                };
+                (source[operator.span.0..operator.span.1].to_string(), target)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marks_operators_that_call_struct_methods() {
+        let source = r#"
+struct Vec : x, y {
+    fn + : self, o { return Vec(self.x + o.x, self.y + o.y); }
+    fn * : self, s { return Vec(self.x * s, self.y * s); }
+    fn length : self { return self.x * self.x + self.y * self.y; }
+}
+
+fn step : position, velocity {
+    return position + velocity * 0.5;
+}
+
+let p = Vec(1.0, 2.0);
+for i in 0..10 {
+    p = step(p, Vec(0.0, 1.0));
+    p += Vec(1.0, 0.0);
+}
+let n = p.length() * 2 + 1;
+let mystery = core.input("?");
+let m = mystery + 1;
+"#;
+        let marked = marked_operators(source);
+        let pair = |op: &str, target: &str| (op.to_string(), target.to_string());
+        assert_eq!(
+            marked,
+            vec![
+                // `step`'s parameters are known from its one call.
+                pair("+", "Vec"),
+                pair("*", "Vec"),
+                pair("+=", "Vec"),
+                // An input could be anything, so this may call `Vec.+`.
+                pair("+", "?"),
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_nothing_without_operator_methods() {
+        let source = "struct Point : x, y {}\nlet p = Point(1, 2);\nlet sum = p.x + p.y;\n";
+        assert!(marked_operators(source).is_empty());
     }
 }

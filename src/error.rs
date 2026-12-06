@@ -834,11 +834,13 @@ pub enum WalrusError {
         second_arg: String,
     },
 
-    #[error("Invalid operation '{op}' on operands '{left}' and '{right}'")]
+    #[error("Invalid operation '{op}' on operands '{left}' and '{right}'{hint}")]
     InvalidOperation {
         op: Opcode,
         left: String,
         right: String,
+        /// More on what went wrong, starting with its punctuation, or empty.
+        hint: String,
         left_span: Option<Span>,
         right_span: Option<Span>,
         context: ErrorContext,
@@ -1018,6 +1020,12 @@ pub enum WalrusError {
         context: ErrorContext,
     },
 
+    #[error("{message}")]
+    InvalidStruct {
+        message: String,
+        context: ErrorContext,
+    },
+
     #[error("Struct methods must compile to VM bytecode functions")]
     StructMethodMustBeVmFunction { context: ErrorContext },
 
@@ -1097,6 +1105,7 @@ impl WalrusError {
                 op,
                 left,
                 right,
+                hint: _,
                 left_span,
                 right_span,
                 context,
@@ -1213,6 +1222,7 @@ impl WalrusError {
             }
             WalrusError::Exception { .. } => "exception thrown here",
             WalrusError::RuntimeError { .. } => "runtime error occurs here",
+            WalrusError::InvalidStruct { .. } => "in this struct definition",
             WalrusError::InvalidEscapeSequence { .. } => "invalid escape sequence",
             WalrusError::InvalidUnicodeEscapeSequence { .. } => "invalid unicode escape",
             WalrusError::FStringParseError { .. } => "invalid expression inside f-string",
@@ -1423,6 +1433,7 @@ impl WalrusError {
             MethodNotFound,
             MemberNotFound,
             InvalidMemberAccessTarget,
+            InvalidStruct,
             StructMethodMustBeVmFunction,
             InvalidMethodReceiver,
             ModuleNotFound,

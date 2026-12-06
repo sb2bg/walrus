@@ -147,6 +147,13 @@
     "function-definitions": {
       "patterns": [
         {
+          "comment": "An operator method: fn + : self, other",
+          "match": "\\bfn\\s+([-+*/%])(?=\\s*:)",
+          "captures": {
+            "1": { "name": "entity.name.function.operator.walrus" }
+          }
+        },
+        {
           "name": "entity.name.function.walrus",
           "match": "\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {

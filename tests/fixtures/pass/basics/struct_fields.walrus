@@ -1,0 +1,59 @@
+// Declared fields: `Vec(...)` sets them in order.
+struct Vec : x, y, z {
+    fn dot : self, o {
+        return self.x * o.x + self.y * o.y + self.z * o.z;
+    }
+}
+
+let v = Vec(1, 2, 3);
+println(v.dot(Vec(4, 5, 6)));
+println(f"{v.x} {v.y} {v.z}");
+
+// `init : self` runs after the fields are set, and sees them as variables.
+struct Sphere : center, radius {
+    fn init : self {
+        self.r2 = radius * radius;
+        self.label = f"sphere of radius {self.radius}";
+    }
+
+    fn area : self {
+        return 4 * self.r2;
+    }
+}
+
+let sphere = Sphere(v, 3);
+println(sphere.r2);
+println(sphere.area());
+println(sphere.label);
+println(sphere.center.y);
+
+// Fields stay ordinary fields: they can be changed, and others added.
+v.x = 10;
+v.w = 0;
+println(v.x + v.w);
+
+// A struct declared inside a function.
+fn pair : a, b {
+    struct Pair : first, second {}
+    return Pair(a, b);
+}
+let p = pair("left", "right");
+println(f"{p.first} {p.second}");
+
+// The arity is checked.
+try {
+    Vec(1, 2);
+} catch e {
+    println(e);
+}
+
+// Many constructions, so the JIT compiles them.
+fn total : n {
+    let sum = 0;
+    for i in 0..n {
+        let s = Sphere(Vec(i, i, i), i);
+        sum += s.r2 + s.center.x;
+    }
+    return sum;
+}
+println(total(5000));

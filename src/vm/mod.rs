@@ -72,7 +72,11 @@ pub const MAX_CALL_DEPTH: usize = 100_000;
 #[derive(Debug, Clone)]
 struct CallFrame {
     /// Instruction to resume at in the caller.
-    return_ip: usize,
+    return_ip: u32,
+    /// The caller's local slot the result is stored in, or [`PUSH_RESULT`]
+    /// to push it. An operator method called by an instruction that stores
+    /// its result (`c = a + b`) stores it.
+    result_slot: u32,
     /// Index into the stack where this frame's locals start.
     frame_pointer: usize,
     /// Operand stack height to restore when this frame returns.
@@ -90,6 +94,9 @@ struct CallFrame {
 
 const _: () = assert!(std::mem::size_of::<CallFrame>() == 48);
 
+/// See [`CallFrame::result_slot`].
+const PUSH_RESULT: u32 = u32::MAX;
+
 impl CallFrame {
     fn new(
         function: Rc<VmFunction>,
@@ -98,10 +105,12 @@ impl CallFrame {
         stack_pointer: usize,
     ) -> Self {
         Self {
-            return_ip,
+            // Code is addressed with `u32` operands, so an offset fits.
+            return_ip: return_ip as u32,
             frame_pointer,
             stack_pointer,
             function,
+            result_slot: PUSH_RESULT,
             return_override: None,
             awaiting_task: None,
         }
@@ -438,9 +447,46 @@ impl<'a> VM<'a> {
                 let Some(&a) = self.stack.last() else {
                     return Err(self.stack_underflow());
                 };
-                let result = self.binary_op($op, a, b)?;
-                if let Some(top) = self.stack.last_mut() {
-                    *top = result;
+                if let Value::StructInst(_) = a {
+                    self.stack.pop();
+                    struct_operator!($op, a, b, PUSH_RESULT);
+                } else {
+                    let result = self.binary_op($op, a, b)?;
+                    if let Some(top) = self.stack.last_mut() {
+                        *top = result;
+                    }
+                }
+            }};
+        }
+
+        // `a op b` for a struct instance `a`, whose operands are off the
+        // stack: call its operator method, which then runs, or fail.
+        macro_rules! struct_operator {
+            ($op:expr, $a:expr, $b:expr, $result_slot:expr) => {{
+                self.struct_operator($op, $a, $b, $result_slot)?;
+                reload_frame!();
+                enter_callee!();
+            }};
+        }
+
+        // `a op b` for an arithmetic operator, on the top two stack values,
+        // at instruction `$ip`.
+        macro_rules! arithmetic {
+            ($op:expr, $ip:expr) => {{
+                let len = self.stack.len();
+                if len < 2 {
+                    return Err(self.stack_underflow());
+                }
+                let (a, b) = (self.stack[len - 2], self.stack[len - 1]);
+                if profiling && $op == BinaryOp::Add {
+                    self.profile_operands(&code, $ip, a, b);
+                }
+                if let Value::StructInst(_) = a {
+                    self.stack.truncate(len - 2);
+                    struct_operator!($op, a, b, PUSH_RESULT);
+                } else {
+                    self.stack[len - 2] = self.binary_op($op, a, b)?;
+                    self.stack.truncate(len - 1);
                 }
             }};
         }
@@ -531,8 +577,16 @@ impl<'a> VM<'a> {
                     let value = self.pop()?;
                     self.define_local(fp, index, value)?;
                 }
-                Opcode::IncrementLocal(index) => self.add_to_local(fp, index, 1)?,
-                Opcode::DecrementLocal(index) => self.add_to_local(fp, index, -1)?,
+                Opcode::IncrementLocal(index) | Opcode::DecrementLocal(index) => {
+                    let (op, delta) = match opcode {
+                        Opcode::IncrementLocal(_) => (BinaryOp::Add, 1),
+                        _ => (BinaryOp::Subtract, -1),
+                    };
+                    match self.read_local(fp, index)? {
+                        a @ Value::StructInst(_) => struct_operator!(op, a, Value::Int(1), index),
+                        _ => self.add_to_local(fp, index, delta)?,
+                    }
+                }
                 Opcode::LoadUpvalue(index) => {
                     let value = self.read_upvalue(index)?;
                     self.push(value);
@@ -718,16 +772,11 @@ impl<'a> VM<'a> {
                 // ---------------------------------------------------------
                 // Operators
                 // ---------------------------------------------------------
-                Opcode::Add => binary!(|a, b| {
-                    if profiling {
-                        self.profile_operands(&code, ip, a, b);
-                    }
-                    self.binary_op(BinaryOp::Add, a, b)?
-                }),
-                Opcode::Subtract => binary!(|a, b| self.binary_op(BinaryOp::Subtract, a, b)?),
-                Opcode::Multiply => binary!(|a, b| self.binary_op(BinaryOp::Multiply, a, b)?),
-                Opcode::Divide => binary!(|a, b| self.binary_op(BinaryOp::Divide, a, b)?),
-                Opcode::Modulo => binary!(|a, b| self.binary_op(BinaryOp::Modulo, a, b)?),
+                Opcode::Add => arithmetic!(BinaryOp::Add, ip),
+                Opcode::Subtract => arithmetic!(BinaryOp::Subtract, ip),
+                Opcode::Multiply => arithmetic!(BinaryOp::Multiply, ip),
+                Opcode::Divide => arithmetic!(BinaryOp::Divide, ip),
+                Opcode::Modulo => arithmetic!(BinaryOp::Modulo, ip),
                 Opcode::Power => binary!(|a, b| self.binary_op(BinaryOp::Power, a, b)?),
                 Opcode::Negate => {
                     let a = self.pop()?;
@@ -770,8 +819,12 @@ impl<'a> VM<'a> {
                     if profiling && op == BinaryOp::Add {
                         self.profile_operands(&code, ip, a, b);
                     }
-                    let result = self.binary_op(op, a, b)?;
-                    self.push(result);
+                    if let Value::StructInst(_) = a {
+                        struct_operator!(op, a, b, PUSH_RESULT);
+                    } else {
+                        let result = self.binary_op(op, a, b)?;
+                        self.push(result);
+                    }
                 }
                 Opcode::BinaryLK(op, a, k) => {
                     let a = self.read_local(fp, a)?;
@@ -779,8 +832,12 @@ impl<'a> VM<'a> {
                     if profiling && op == BinaryOp::Add {
                         self.profile_operands(&code, ip, a, b);
                     }
-                    let result = self.binary_op(op, a, b)?;
-                    self.push(result);
+                    if let Value::StructInst(_) = a {
+                        struct_operator!(op, a, b, PUSH_RESULT);
+                    } else {
+                        let result = self.binary_op(op, a, b)?;
+                        self.push(result);
+                    }
                 }
                 Opcode::BinaryLLTo(op, a, b, dst) => {
                     let a = self.read_local(fp, a)?;
@@ -788,8 +845,12 @@ impl<'a> VM<'a> {
                     if profiling && op == BinaryOp::Add {
                         self.profile_operands(&code, ip, a, b);
                     }
-                    let result = self.binary_op(op, a, b)?;
-                    self.write_local(fp, dst, result)?;
+                    if let Value::StructInst(_) = a {
+                        struct_operator!(op, a, b, dst);
+                    } else {
+                        let result = self.binary_op(op, a, b)?;
+                        self.write_local(fp, dst, result)?;
+                    }
                 }
                 Opcode::BinaryLKTo(op, a, k, dst) => {
                     let a = self.read_local(fp, a)?;
@@ -797,8 +858,12 @@ impl<'a> VM<'a> {
                     if profiling && op == BinaryOp::Add {
                         self.profile_operands(&code, ip, a, b);
                     }
-                    let result = self.binary_op(op, a, b)?;
-                    self.write_local(fp, dst, result)?;
+                    if let Value::StructInst(_) = a {
+                        struct_operator!(op, a, b, dst);
+                    } else {
+                        let result = self.binary_op(op, a, b)?;
+                        self.write_local(fp, dst, result)?;
+                    }
                 }
                 Opcode::BinarySL(op, b) => binary_with_top!(op, self.read_local(fp, b)?),
                 Opcode::BinarySK(op, k) => binary_with_top!(op, code.get_constant(k)),
