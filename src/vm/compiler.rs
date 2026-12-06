@@ -415,6 +415,25 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     Instruction::new(Opcode::Jump(self.instructions.len() as u32), span),
                 );
             }
+            NodeKind::Ternary(value, cond, otherwise) => {
+                self.emit(*cond)?;
+                let jump = self.instructions.len();
+                self.instructions
+                    .push(Instruction::new(Opcode::JumpIfFalse(0), span));
+                self.emit(*value)?;
+                let jump_end = self.instructions.len();
+                self.instructions
+                    .push(Instruction::new(Opcode::Jump(0), span));
+                self.instructions.set(
+                    jump,
+                    Instruction::new(Opcode::JumpIfFalse(self.instructions.len() as u32), span),
+                );
+                self.emit(*otherwise)?;
+                self.instructions.set(
+                    jump_end,
+                    Instruction::new(Opcode::Jump(self.instructions.len() as u32), span),
+                );
+            }
             NodeKind::While(cond, body) => {
                 let start = self.instructions.len();
 

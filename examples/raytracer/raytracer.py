@@ -1,4 +1,4 @@
-"""The ray tracer in main.walrus, line for line, for comparison.
+"""The ray tracer in main.walrus, function for function, for comparison.
 
     python3 raytracer.py [width] [height] [samples] [out.ppm]
 """
@@ -153,9 +153,7 @@ def nearest(origin, dir):
     if floor_t > EPS and floor_t < best_t:
         point = origin.add(dir.scale(floor_t))
         squares = math.floor(point.x) + math.floor(point.z)
-        material = CHECK_DARK
-        if squares - 2 * math.floor(squares / 2) == 0:
-            material = CHECK_LIGHT
+        material = CHECK_LIGHT if squares % 2 == 0 else CHECK_DARK
         return Hit(floor_t, point, UP, material)
     if best is None:
         return None
@@ -263,9 +261,7 @@ def render(width, height, samples):
                     dir = forward.add(right.scale(u)).add(up.scale(v)).unit()
                     sum = sum.add(trace(eye, dir, 0))
             c = sum.scale(weight)
-            row.append(str(channel(c.x)))
-            row.append(str(channel(c.y)))
-            row.append(str(channel(c.z)))
+            row.append(f"{channel(c.x)} {channel(c.y)} {channel(c.z)}")
         rows.append(" ".join(row))
     return f"P3\n{width} {height}\n255\n" + "\n".join(rows) + "\n"
 

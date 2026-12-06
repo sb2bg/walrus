@@ -1,5 +1,5 @@
--- The ray tracer in main.walrus, line for line, for comparison. Runs on
--- Lua 5.4 and LuaJIT.
+-- The ray tracer in main.walrus, function for function, for comparison.
+-- Runs on Lua 5.4 and LuaJIT.
 --
 --     lua raytracer.lua [width] [height] [samples] [out.ppm]
 
@@ -103,8 +103,7 @@ local function nearest(origin, dir)
     if floor_t > EPS and floor_t < best_t then
         local point = origin:add(dir:scale(floor_t))
         local squares = floor(point.x) + floor(point.z)
-        local mat = CHECK_DARK
-        if squares - 2 * floor(squares / 2) == 0 then mat = CHECK_LIGHT end
+        local mat = squares % 2 == 0 and CHECK_LIGHT or CHECK_DARK
         return { t = floor_t, point = point, normal = UP, material = mat }
     end
     if best == nil then return nil end

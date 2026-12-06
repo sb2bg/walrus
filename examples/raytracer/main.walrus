@@ -5,8 +5,9 @@
 //     walrus examples/raytracer/main.walrus [width] [height] [samples] [out.ppm]
 //
 // `samples` is per side: 2 traces a 2x2 grid in every pixel. The image is
-// written as a PPM. Only +, -, *, / and sqrt touch the numbers, so the Python,
-// JavaScript and Lua versions in this directory write byte-identical images.
+// written as a PPM. Only +, -, *, /, %, sqrt and floor touch the numbers, so
+// the Python, JavaScript and Lua versions in this directory write
+// byte-identical images.
 
 import "std/io";
 import "std/math";
@@ -129,10 +130,7 @@ fn nearest : origin, dir {
     if floor_t > EPS and floor_t < best_t {
         let point = origin + dir * floor_t;
         let squares = math.floor(point.x) + math.floor(point.z);
-        let material = CHECK_DARK;
-        if squares - 2 * math.floor(squares / 2) == 0 {
-            material = CHECK_LIGHT;
-        }
+        let material = CHECK_LIGHT if squares % 2 == 0 else CHECK_DARK;
         return Hit(floor_t, point, UP, material);
     }
     if best == void {
@@ -266,9 +264,7 @@ fn render : width, height, samples {
                 }
             }
             let c = sum * weight;
-            row.push(channel(c.x));
-            row.push(channel(c.y));
-            row.push(channel(c.z));
+            row.push(f"{channel(c.x)} {channel(c.y)} {channel(c.z)}");
         }
         rows.push(row.join(" "));
     }
@@ -276,22 +272,10 @@ fn render : width, height, samples {
 }
 
 let args = sys.args();
-let width = 640;
-let height = 360;
-let samples = 2;
-let out = "raytrace.ppm";
-if core.len(args) > 1 {
-    width = args[1].to_int();
-}
-if core.len(args) > 2 {
-    height = args[2].to_int();
-}
-if core.len(args) > 3 {
-    samples = args[3].to_int();
-}
-if core.len(args) > 4 {
-    out = args[4];
-}
+let width = args[1].to_int() if args.len() > 1 else 640;
+let height = args[2].to_int() if args.len() > 2 else 360;
+let samples = args[3].to_int() if args.len() > 3 else 2;
+let out = args[4] if args.len() > 4 else "raytrace.ppm";
 
 let began = time.monotonic();
 let image = render(width, height, samples);

@@ -55,7 +55,7 @@ node examples/raytracer/raytracer.js 640 360 2 js.ppm
 lua examples/raytracer/raytracer.lua 640 360 2 lua.ppm
 ```
 
-The numbers only pass through `+`, `-`, `*`, `/`, `sqrt` and `floor`, which
+The numbers only pass through `+`, `-`, `*`, `/`, `%`, `sqrt` and `floor`, which
 IEEE 754 defines exactly. That makes all four programs write byte-identical
 images, and you can check it with `md5sum *.ppm`.
 

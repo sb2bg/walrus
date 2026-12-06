@@ -60,7 +60,12 @@ BinOp<Op, Next>: NodeKind = {
     Next,
 };
 
-Expr = BinOp<OrOp, And>;
+// `value if condition else other`, below `or`; the `else` side chains.
+Expr: NodeKind = {
+    <v: Sp<Or>> "if" <c: Sp<Or>> "else" <e: Sp<Expr>> => NodeKind::Ternary(v, c, e),
+    Or,
+};
+Or = BinOp<OrOp, And>;
 And = BinOp<AndOp, Comparison>;
 Comparison = BinOp<ComparisonOp, MathExpr>;
 MathExpr = BinOp<ExprOp, MathFactor>;
@@ -180,10 +185,6 @@ Ident: NodeKind = {
 IdentStr: String = r"[a-zA-Z_][a-zA-Z0-9_]*" => <>.to_string();
 
 If: NodeKind = "if" <c: SpExpr> <b: SpBlock> <e: Else> => NodeKind::If(c, b, e);
-
-Ternary: NodeKind = {
-    <r: SpExpr> "if" <c: SpExpr> "else" <e: SpExpr> => NodeKind::Ternary(r, c, e),
-}
 
 Else: Option<Box<Node>> = {
 	"else" <SpBlock> => Some(<>),

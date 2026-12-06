@@ -293,6 +293,9 @@ if score >= 90 {
     println("C");
 }
 
+// Conditional expression: `value if condition else other`
+let grade = "pass" if score >= 60 else "fail";
+
 // While loop
 let i = 0;
 while i < 5 {

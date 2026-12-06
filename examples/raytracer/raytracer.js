@@ -1,4 +1,4 @@
-// The ray tracer in main.walrus, line for line, for comparison.
+// The ray tracer in main.walrus, function for function, for comparison.
 //
 //     node raytracer.js [width] [height] [samples] [out.ppm]
 
@@ -127,8 +127,7 @@ function nearest(origin, dir) {
     if (floorT > EPS && floorT < bestT) {
         const point = origin.add(dir.scale(floorT));
         const squares = Math.floor(point.x) + Math.floor(point.z);
-        let material = CHECK_DARK;
-        if (squares - 2 * Math.floor(squares / 2) === 0) material = CHECK_LIGHT;
+        const material = squares % 2 === 0 ? CHECK_LIGHT : CHECK_DARK;
         return new Hit(floorT, point, UP, material);
     }
     if (best === null) return null;

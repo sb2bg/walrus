@@ -1,0 +1,58 @@
+// `value if condition else other` picks a value.
+let n = 7;
+println("odd" if n % 2 == 1 else "even");
+
+// Only the chosen side runs.
+fn loud : text {
+    println(f"ran {text}");
+    return text;
+}
+println(loud("yes") if true else loud("no"));
+println(loud("yes") if false else loud("no"));
+
+// It binds looser than `or`: the condition is `a or b`.
+let a = false;
+let b = true;
+println(1 if a or b else 2);
+// Arithmetic on either side belongs to that side.
+println(n + 1 if n > 5 else n - 1);
+
+// The `else` side chains.
+fn sign : x {
+    return "negative" if x < 0 else "zero" if x == 0 else "positive";
+}
+println([sign(-3), sign(0), sign(9)]);
+
+// Parenthesized, inside other expressions, arguments and lambdas.
+println(10 + (1 if n > 0 else -1) * 5);
+println([0..4].len() if true else 0);
+println([1, 2, 3].map(: x { return x if x % 2 == 0 else -x; }));
+let pick = : flag { return "on" if flag else "off"; };
+println([pick(true), pick(false)]);
+let items = [3, 1, 2];
+println(items[0 if items.len() > 0 else 1]);
+
+// A captured variable in a condition.
+fn make : limit {
+    return : x { return x if x < limit else limit; };
+}
+let clamp = make(5);
+println([clamp(3), clamp(9)]);
+
+// Hot enough for the JIT, with both sides typed differently.
+fn mixed : count {
+    let ints = 0;
+    let floats = 0.0;
+    let total = 0;
+    for i in 0..count {
+        let v = i if i % 3 == 0 else 0.5;
+        total = total + v;
+        if i % 3 == 0 {
+            ints = ints + 1;
+        } else {
+            floats = floats + 1;
+        }
+    }
+    return [total, ints, floats];
+}
+println(mixed(9000));
