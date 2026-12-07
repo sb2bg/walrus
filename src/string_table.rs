@@ -144,18 +144,18 @@ const POWERS: [u64; 9] = {
 /// modulo 2^64. Digits are offset by one so that zero bytes still count.
 fn poly_hash(bytes: &[u8]) -> u64 {
     let digit = |byte: u8| u64::from(byte) + 1;
-    let mut chunks = bytes.chunks_exact(8);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut hash = 0u64;
     // Eight bytes per step: their contribution does not depend on `hash`, so
     // only one multiply per step is on the dependency chain.
-    for chunk in &mut chunks {
+    for chunk in chunks {
         let mut step = 0u64;
         for (j, &byte) in chunk.iter().enumerate() {
             step = step.wrapping_add(digit(byte).wrapping_mul(POWERS[7 - j]));
         }
         hash = hash.wrapping_mul(POWERS[8]).wrapping_add(step);
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         hash = hash.wrapping_mul(BASE).wrapping_add(digit(byte));
     }
     hash

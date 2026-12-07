@@ -101,8 +101,7 @@ impl<'a> VM<'a> {
     /// A dict of the key/value pairs laid out one after the other in `items`.
     pub(super) fn dict_from_pairs(&mut self, items: &[Value]) -> WalrusResult<Value> {
         let mut dict = FxHashMap::with_capacity_and_hasher(items.len() / 2, Default::default());
-        for pair in items.chunks_exact(2) {
-            let (key, value) = (pair[0], pair[1]);
+        for &[key, value] in items.as_chunks::<2>().0 {
             if !key.is_hashable_key() {
                 return Err(self.unhashable(key));
             }

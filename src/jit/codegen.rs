@@ -1065,8 +1065,8 @@ impl<'a> Gen<'a> {
         }
         if depth > 0 {
             let operands = self.operands();
-            for index in 0..depth {
-                let value = self.read_vars(self.operand_vars(index), state.stack[index]);
+            for (index, &kind) in state.stack.iter().enumerate().take(depth) {
+                let value = self.read_vars(self.operand_vars(index), kind);
                 self.store_value(operands, index, value);
             }
         }
@@ -2904,8 +2904,14 @@ impl<'a> Gen<'a> {
         let state = self.f.an.state(ip).clone();
         let first = self.f.depth - slots;
         let operands = self.operands();
-        for index in first..self.f.depth {
-            let value = self.read_vars(self.operand_vars(index), state.stack[index]);
+        for (index, &kind) in state
+            .stack
+            .iter()
+            .enumerate()
+            .take(self.f.depth)
+            .skip(first)
+        {
+            let value = self.read_vars(self.operand_vars(index), kind);
             self.store_value(operands, index, value);
         }
         let items = self

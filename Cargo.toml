@@ -3,6 +3,7 @@ name = "walrus"
 authors = ["Sullivan Bognar"]
 version = "0.1.6"
 edition = "2024"
+default-run = "walrus"
 
 [build-dependencies]
 lalrpop = "0.22"
