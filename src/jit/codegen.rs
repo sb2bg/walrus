@@ -224,6 +224,8 @@ pub struct CodeImage {
 pub struct KnownMethods {
     pub len: Option<StringKey>,
     pub push: Option<StringKey>,
+    pub pop: Option<StringKey>,
+    pub is_empty: Option<StringKey>,
 }
 
 /// The stack of a function called directly: where its frame starts, where
@@ -243,6 +245,10 @@ enum ListMethod {
     Len,
     /// `list.push(value)`.
     Push,
+    /// `list.pop()`.
+    Pop,
+    /// `list.is_empty()`.
+    IsEmpty,
 }
 
 impl KnownMethods {
@@ -250,12 +256,13 @@ impl KnownMethods {
         let Value::String(name) = name else {
             return None;
         };
-        if self.len == Some(name) && argc == 0 {
-            Some(ListMethod::Len)
-        } else if self.push == Some(name) && argc == 1 {
-            Some(ListMethod::Push)
-        } else {
-            None
+        let name = Some(name);
+        match argc {
+            0 if self.len == name => Some(ListMethod::Len),
+            0 if self.pop == name => Some(ListMethod::Pop),
+            0 if self.is_empty == name => Some(ListMethod::IsEmpty),
+            1 if self.push == name => Some(ListMethod::Push),
+            _ => None,
         }
     }
 }
@@ -2088,6 +2095,9 @@ impl<'a> Gen<'a> {
             }
             _ => {}
         }
+        if let Some(holds) = self.void_equality(ip, op, a, b) {
+            return self.boolean(holds);
+        }
 
         let dynamic = Self::may_be_number(a.ty)
             && Self::may_be_number(b.ty)
@@ -2266,6 +2276,9 @@ impl<'a> Gen<'a> {
             let value = self.binary(ip, op, a, b);
             return self.b.ins().ireduce(I8, value.payload);
         }
+        if let Some(holds) = self.void_equality(ip, op, a, b) {
+            return holds;
+        }
 
         let dynamic = op.is_comparison() && Self::may_be_number(a.ty) && Self::may_be_number(b.ty);
         if !dynamic {
@@ -2308,6 +2321,50 @@ impl<'a> Gen<'a> {
 
         self.b.switch_to_block(merge);
         self.b.block_params(merge)[0]
+    }
+
+    /// Whether `a op b` holds (`i8`) for `==` or `!=` when one side is
+    /// known to be void, or `None` for anything else. Nothing else equals
+    /// void, and equality cannot be overloaded, so the tag decides, except
+    /// for a closure cell, which compares as its contents (the runtime's
+    /// business).
+    fn void_equality(&mut self, ip: usize, op: BinaryOp, a: V, b: V) -> Option<IrValue> {
+        let equal = match op {
+            BinaryOp::Equal => true,
+            BinaryOp::NotEqual => false,
+            _ => return None,
+        };
+        let other = match (a.ty, b.ty) {
+            (Ty::Void, _) => b,
+            (_, Ty::Void) => a,
+            _ => return None,
+        };
+        let known = match other.ty {
+            Ty::Void => Some(true),
+            Ty::Int | Ty::Float | Ty::Bool => Some(false),
+            Ty::Bottom | Ty::Any => None,
+        };
+        if let Some(is_void) = known {
+            return Some(self.b.ins().iconst(I8, i64::from(is_void == equal)));
+        }
+        let slow = self.b.create_block();
+        let fast = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.append_block_param(merge, I8);
+        let is_cell = self.has_tag(other, Value::TAG_CELL);
+        self.b.ins().brif(is_cell, slow, &[], fast, &[]);
+
+        self.b.switch_to_block(fast);
+        let cc = if equal { IntCC::Equal } else { IntCC::NotEqual };
+        let holds = self.b.ins().icmp_imm(cc, other.tag, Value::TAG_VOID as i64);
+        self.b.ins().jump(merge, &[holds]);
+
+        self.b.switch_to_block(slow);
+        let holds = self.compare_helper(ip, op, a, b);
+        self.b.ins().jump(merge, &[holds]);
+
+        self.b.switch_to_block(merge);
+        Some(self.b.block_params(merge)[0])
     }
 
     fn compare_helper(&mut self, ip: usize, op: BinaryOp, a: V, b: V) -> IrValue {
@@ -3447,7 +3504,7 @@ impl<'a> Gen<'a> {
 
     /// A built-in list method done in place, going to `merge` with its
     /// result, or to `generic` when the receiver is not a list (or a full
-    /// one, to push).
+    /// one, to push, or an empty one, to pop).
     fn list_method(
         &mut self,
         ip: usize,
@@ -3501,6 +3558,45 @@ impl<'a> Gen<'a> {
                 self.b.ins().store(HEAP, new_len, items, values.len);
                 let tag = self.b.ins().iconst(I64, Value::TAG_VOID as i64);
                 let payload = self.b.ins().iconst(I64, 0);
+                self.b.ins().jump(merge, &[tag, payload]);
+            }
+            ListMethod::Pop => {
+                self.continue_if(is_list, generic);
+                let items = self.arena_object(
+                    lists,
+                    layout.sequences,
+                    layout.sequence_entry,
+                    receiver.payload,
+                    generic,
+                );
+                self.check_writable(items, layout.sequence_entry, generic);
+                let values = layout.values;
+                let len = self.b.ins().load(I64, HEAP, items, values.len);
+                // Popping an empty list is an error the runtime reports.
+                let nonempty = self.b.ins().icmp_imm(IntCC::NotEqual, len, 0);
+                self.continue_if(nonempty, generic);
+                let new_len = self.b.ins().iadd_imm(len, -1);
+                let data = self.b.ins().load(I64, HEAP, items, values.ptr);
+                let offset = self.b.ins().imul_imm(new_len, i64::from(VALUE_SIZE));
+                let slot = self.b.ins().iadd(data, offset);
+                let tag = self.b.ins().load(I64, HEAP, slot, 0);
+                let payload = self.b.ins().load(I64, HEAP, slot, 8);
+                self.b.ins().store(HEAP, new_len, items, values.len);
+                self.b.ins().jump(merge, &[tag, payload]);
+            }
+            ListMethod::IsEmpty => {
+                self.continue_if(is_list, generic);
+                let items = self.arena_object(
+                    lists,
+                    layout.sequences,
+                    layout.sequence_entry,
+                    receiver.payload,
+                    generic,
+                );
+                let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
+                let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
+                let payload = self.b.ins().uextend(I64, empty);
+                let tag = self.b.ins().iconst(I64, Value::TAG_BOOL as i64);
                 self.b.ins().jump(merge, &[tag, payload]);
             }
         }

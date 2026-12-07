@@ -182,6 +182,14 @@ impl GcPolicy {
         self.bytes += bytes;
     }
 
+    /// Account for an object that grew by roughly `bytes` bytes, so that
+    /// garbage which grew after it was allocated still brings on a
+    /// collection.
+    #[inline]
+    pub fn record_growth(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+
     /// Whether enough has been allocated since the last collection to run one.
     #[inline]
     pub fn should_collect(&self) -> bool {

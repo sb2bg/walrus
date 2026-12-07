@@ -554,8 +554,7 @@ impl<'a> VM<'a> {
                 if !key.is_hashable_key() {
                     return Err(self.unhashable(key));
                 }
-                self.heap.get_mut_dict(dict)?.insert(key, value);
-                Ok(())
+                self.heap.dict_insert(dict, key, value)
             }
             (Value::StructInst(instance), Value::String(field)) => {
                 self.heap

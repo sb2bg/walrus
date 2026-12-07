@@ -1,0 +1,109 @@
+// Native code compares with void by tag, and pops and tests lists for
+// emptiness in place; everything here runs hot enough to be compiled.
+
+struct Node : val, left, right {}
+
+struct Stack {
+    fn new { let s = Stack(); s.items = []; return s; }
+    fn pop : self { return "own pop"; }
+    fn is_empty : self { return "own is_empty"; }
+}
+
+fn count_nodes : root {
+    let count = 0;
+    let stack = [root];
+    while not stack.is_empty() {
+        let node = stack.pop();
+        count += 1;
+        if node.left != void { stack.push(node.left); }
+        if node.right != void { stack.push(node.right); }
+    }
+    return count;
+}
+
+// Every kind of value against void, both ways round, as a branch and as a
+// value.
+fn void_checks : values, n {
+    let equal = 0;
+    let unequal = 0;
+    let as_values = [];
+    for i in 0..n {
+        let v = values[i % values.len()];
+        if v == void { equal += 1; }
+        if void != v { unequal += 1; }
+        if i < values.len() {
+            as_values.push(v == void);
+            as_values.push(void != v);
+        }
+    }
+    return [equal, unequal, as_values];
+}
+
+// The same call sites see lists, strings, dicts and structs with methods of
+// their own.
+fn mixed_receivers : receivers, n {
+    let results = [];
+    for i in 0..n {
+        let r = receivers[i % receivers.len()];
+        let empty = r.is_empty();
+        if i < receivers.len() { results.push(empty); }
+    }
+    return results;
+}
+
+fn drain : n {
+    let total = 0;
+    for round in 0..n {
+        let xs = [1, 2, 3];
+        while not xs.is_empty() {
+            total += xs.pop();
+        }
+    }
+    return total;
+}
+
+fn pop_until_empty : xs {
+    let popped = 0;
+    try {
+        while true {
+            xs.pop();
+            popped += 1;
+        }
+    } catch e {
+        return [popped, xs.len(), xs.is_empty()];
+    }
+}
+
+fn own_methods : n {
+    let s = Stack.new();
+    let last = void;
+    for i in 0..n {
+        last = [s.pop(), s.is_empty()];
+    }
+    return last;
+}
+
+let tree = Node(1, Node(2, Node(4, void, void), void), Node(3, void, Node(5, void, void)));
+let total = 0;
+for i in 0..2000 { total += count_nodes(tree); }
+println(total);
+
+let values = [void, 0, 1, 0.0, true, false, "", "void", [], {}, (), Node(0, void, void), 0..1];
+println(void_checks(values, 5000));
+
+println(mixed_receivers([[], [1], "", "x", {}, {"a": 1}, Stack.new()], 5000));
+println(drain(3000));
+
+let long = [];
+for i in 0..5000 { long.push(i); }
+println(pop_until_empty(long));
+println(pop_until_empty([]));
+println(own_methods(3000));
+
+// A list that has survived collections, so is in the old generation.
+let old = [];
+for i in 0..3000 { old.push([i]); }
+for i in 0..20000 { let garbage = [i]; }
+let sum = 0;
+while not old.is_empty() { sum += old.pop()[0]; }
+println(sum);

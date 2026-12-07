@@ -241,6 +241,32 @@ impl ValueHolder {
         Self::check(self.dicts.get_mut(key))
     }
 
+    /// Set `dict[key] = value`, accounting for the table's growth.
+    pub fn dict_insert(&mut self, dict: DictKey, key: Value, value: Value) -> WalrusResult<()> {
+        let entries = self.get_mut_dict(dict)?;
+        let before = entries.capacity();
+        entries.insert(key, value);
+        let after = entries.capacity();
+        if after > before {
+            self.gc
+                .record_growth(estimate_dict_size(after) - estimate_dict_size(before));
+        }
+        Ok(())
+    }
+
+    /// Push `value` onto a list, accounting for its growth.
+    pub fn list_push(&mut self, list: ListKey, value: Value) -> WalrusResult<()> {
+        let items = self.get_mut_list(list)?;
+        let before = items.capacity();
+        items.push(value);
+        let after = items.capacity();
+        if after > before {
+            self.gc
+                .record_growth(estimate_list_size(after) - estimate_list_size(before));
+        }
+        Ok(())
+    }
+
     // A module is a dict from each exported name to its slot, plus an entry
     // under `MODULE_VALUES` for the list of values. Code in the module reads
     // and writes its globals in that list in place, by index; everyone else
@@ -1293,6 +1319,28 @@ mod tests {
             unreachable!()
         };
         assert_eq!(heap.get_string(inner_key).unwrap(), "inner");
+    }
+
+    #[test]
+    fn growing_dicts_and_lists_count_towards_the_next_collection() {
+        let mut heap = ValueHolder::new();
+        let Value::Dict(dict) = heap.push(HeapValue::Dict(FxHashMap::default())) else {
+            unreachable!()
+        };
+        let Value::List(list) = heap.push(HeapValue::List(Vec::new())) else {
+            unreachable!()
+        };
+        let before = heap.gc_stats().bytes_allocated;
+        for i in 0..10_000 {
+            heap.dict_insert(dict, Value::Int(i), Value::Int(i))
+                .unwrap();
+            heap.list_push(list, Value::Int(i)).unwrap();
+        }
+        let grown = heap.gc_stats().bytes_allocated - before;
+        let at_least = estimate_dict_size(10_000) + estimate_list_size(10_000)
+            - estimate_dict_size(0)
+            - estimate_list_size(0);
+        assert!(grown >= at_least, "{grown} < {at_least}");
     }
 
     #[test]

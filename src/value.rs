@@ -232,6 +232,7 @@ impl Value {
     pub const TAG_BOOL: u64 = 2;
     pub const TAG_STRING: u64 = 4;
     pub const TAG_LIST: u64 = 5;
+    pub const TAG_CELL: u64 = 6;
     pub const TAG_TUPLE: u64 = 7;
     pub const TAG_MODULE: u64 = 9;
     pub const TAG_FUNCTION: u64 = 10;
@@ -475,6 +476,7 @@ mod tests {
         assert_eq!(Value::Void.tag(), Value::TAG_VOID);
         assert_eq!(Value::String(StringKey::default()).tag(), Value::TAG_STRING);
         assert_eq!(Value::List(ListKey::default()).tag(), Value::TAG_LIST);
+        assert_eq!(Value::Cell(ListKey::default()).tag(), Value::TAG_CELL);
         assert_eq!(Value::Tuple(TupleKey::default()).tag(), Value::TAG_TUPLE);
         assert_eq!(
             Value::StructDef(StructDefKey::default()).tag(),

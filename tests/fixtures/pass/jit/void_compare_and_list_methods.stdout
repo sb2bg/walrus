@@ -1,0 +1,8 @@
+10000
+[385, 4615, [true, false, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, false, true]]
+[true, false, true, false, true, false, own is_empty]
+18000
+[5000, 0, true]
+[0, 0, true]
+[own pop, own is_empty]
+4498500

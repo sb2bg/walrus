@@ -311,7 +311,7 @@ pub fn dispatch_list_method(
     let value = match method {
         "push" => {
             arity(1)?;
-            heap.get_mut_list(key)?.push(args[0]);
+            heap.list_push(key, args[0])?;
             Value::Void
         }
         "pop" => {
@@ -716,7 +716,7 @@ pub fn dispatch_dict_method(
         "set" => {
             arity(2)?;
             check_dict_key(args[0], span, source_ref)?;
-            heap.get_mut_dict(key)?.insert(args[0], args[1]);
+            heap.dict_insert(key, args[0], args[1])?;
             Value::Void
         }
         "merge" | "update" => {

@@ -554,6 +554,8 @@ impl<'a> VM<'a> {
         let known_methods = KnownMethods {
             len: self.heap.lookup_interned("len"),
             push: self.heap.lookup_interned("push"),
+            pop: self.heap.lookup_interned("pop"),
+            is_empty: self.heap.lookup_interned("is_empty"),
         };
         let image = CodeImage::new(code, known_methods, !generic);
         let analysis = match analysis::analyze(image.view(), entry, cells) {
