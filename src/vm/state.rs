@@ -541,6 +541,32 @@ impl<'a> VM<'a> {
         }
     }
 
+    /// Install a handler for the current frame's `try` block, which starts
+    /// at `self.ip` and whose catch block is at `catch_ip`.
+    pub(super) fn push_exception_handler(&mut self, catch_ip: usize, stack_len: usize) {
+        self.prune_exception_handlers();
+        self.exception_handlers.push(ExceptionHandler {
+            frame_index: self.call_stack.len() - 1,
+            start_ip: self.ip,
+            end_ip: catch_ip,
+            catch_ip,
+            stack_len,
+        });
+    }
+
+    /// Remove the current frame's innermost handler, at the end of its
+    /// `try` block.
+    pub(super) fn pop_exception_handler(&mut self) {
+        self.prune_exception_handlers();
+        if self
+            .exception_handlers
+            .last()
+            .is_some_and(|handler| handler.frame_index == self.call_stack.len() - 1)
+        {
+            self.exception_handlers.pop();
+        }
+    }
+
     /// Remove every handler installed by `frame_index` or a deeper frame.
     pub(super) fn clear_exception_handlers_from_frame(&mut self, frame_index: usize) {
         while self

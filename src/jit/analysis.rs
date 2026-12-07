@@ -238,14 +238,7 @@ impl State {
 /// Instructions that native code leaves to the interpreter. Native code
 /// stops before them, and the interpreter runs them and carries on.
 pub fn exits_to_interpreter(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Await
-            | Opcode::Throw
-            | Opcode::Import
-            | Opcode::PushExceptionHandler(_)
-            | Opcode::PopExceptionHandler
-    )
+    matches!(op, Opcode::Await | Opcode::Throw | Opcode::Import)
 }
 
 /// Where control can go from `op` at `ip` (ignoring exceptions), in the
@@ -264,7 +257,7 @@ pub fn successors(op: Opcode, ip: usize) -> Successors {
         | Opcode::JumpUnlessLK(.., target)
         | Opcode::JumpIfLL(.., target)
         | Opcode::JumpIfLK(.., target)
-        | Opcode::IterNext(target)
+        | Opcode::IterNext(target, _)
         | Opcode::ForRangeNext(target, _)
         | Opcode::ForRangeStep(target, ..)
         | Opcode::ForRangeLoop(target, ..) => Successors::Two(next, target as usize),
@@ -566,7 +559,7 @@ fn transfer(
             let ty = binary_result(BinaryOp::Add, local(&state, slot)?, Ty::Int);
             store(&mut state, slot, ty)?;
         }
-        Opcode::List(n) | Opcode::Tuple(n) => {
+        Opcode::List(n) | Opcode::Tuple(n) | Opcode::BuildString(n) => {
             pop_n!(n as usize);
             state.stack.push(Ty::Any);
         }
@@ -639,10 +632,11 @@ fn transfer(
             pop!();
             state.stack.push(Ty::Any);
         }
-        Opcode::IterNext(exit) => {
+        Opcode::IterNext(exit, index) => {
             if state.stack.is_empty() {
                 return Err(format!("stack underflow at {ip}"));
             }
+            store(&mut state, index, Ty::Int)?;
             let mut done = state.clone();
             done.stack.pop();
             state.stack.push(Ty::Any);

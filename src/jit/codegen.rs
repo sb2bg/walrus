@@ -1828,7 +1828,12 @@ impl<'a> Gen<'a> {
             return self.b.ins().iconst(I32, 0);
         }
         match helper {
-            Helper::Collect | Helper::PopFrame | Helper::TailSelf | Helper::StructDefOf => {}
+            Helper::Collect
+            | Helper::PopFrame
+            | Helper::TailSelf
+            | Helper::StructDefOf
+            | Helper::PushHandler
+            | Helper::PopHandler => {}
             Helper::Call | Helper::CallMethod => self.calls_runtime = true,
             _ => {
                 self.calls_runtime = true;
@@ -2608,8 +2613,19 @@ impl<'a> Gen<'a> {
             Opcode::ForRangeLoop(body, counter, var) => {
                 return self.range_step(ip, counter, Some(var), body as usize, next);
             }
-            Opcode::IterNext(exit) => {
+            Opcode::IterNext(exit, index) => {
                 let iter = self.operand(ip, 0);
+                let done = self.target(ip, exit as usize);
+                let got = self.value_block();
+                let helper = self.b.create_block();
+                if self.heap.is_some() && Self::may_be_object(iter.ty) {
+                    self.sequence_next(ip, iter, index, got, done, helper);
+                } else {
+                    self.b.ins().jump(helper, &[]);
+                }
+
+                // An iterator, or anything else: through the runtime.
+                self.b.switch_to_block(helper);
                 let status = self.call_helper(Helper::IterNext, ip, 0, &[iter]);
                 let item = self.b.create_block();
                 let other = self.b.create_block();
@@ -2618,15 +2634,18 @@ impl<'a> Gen<'a> {
                 self.b.switch_to_block(other);
                 let failed = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, status, 1);
                 let exit_block = self.exit(ip);
-                let done = self.target(ip, exit as usize);
                 self.b.ins().brif(failed, exit_block, &[], done, &[]);
 
                 self.b.switch_to_block(item);
                 let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
+                let tag = self.b.ins().load(I64, TRUSTED, out, 0);
+                let payload = self.b.ins().load(I64, TRUSTED, out, 8);
+                self.b.ins().jump(got, &[tag, payload]);
+
+                self.b.switch_to_block(got);
                 let value = V {
-                    tag: self.b.ins().load(I64, TRUSTED, out, 0),
-                    payload: self.b.ins().load(I64, TRUSTED, out, 8),
                     ty: Ty::Any,
+                    ..self.block_value(got)
                 };
                 self.push(value);
                 let body = self.target(ip, next);
@@ -2748,6 +2767,9 @@ impl<'a> Gen<'a> {
             }
             Opcode::List(count) => self.build(ip, Helper::List, count, count as usize),
             Opcode::Tuple(count) => self.build(ip, Helper::Tuple, count, count as usize),
+            Opcode::BuildString(count) => {
+                self.build(ip, Helper::BuildString, count, count as usize);
+            }
             Opcode::Dict(count) => self.build(ip, Helper::Dict, count, 2 * count as usize),
             Opcode::Range => {
                 let start = self.operand(ip, 0);
@@ -2853,12 +2875,22 @@ impl<'a> Gen<'a> {
                 self.tail_call(ip, argc);
                 return false;
             }
+            Opcode::PushExceptionHandler(_) => {
+                // The handler records where the interpreter's stack ends at
+                // the `try`: anything that throws exits to the interpreter
+                // first, which writes the operands back there.
+                self.b
+                    .ins()
+                    .store(TRUSTED, self.f.base, self.ctx, offset::EXIT_BASE);
+                self.call_helper_checked(Helper::PushHandler, ip, self.f.depth as u32, &[]);
+            }
+            Opcode::PopExceptionHandler => {
+                self.call_helper_checked(Helper::PopHandler, ip, 0, &[]);
+            }
             // Handled by `exits_to_interpreter`.
-            Opcode::Await
-            | Opcode::Throw
-            | Opcode::Import
-            | Opcode::PushExceptionHandler(_)
-            | Opcode::PopExceptionHandler => unreachable!("exits to the interpreter"),
+            Opcode::Await | Opcode::Throw | Opcode::Import => {
+                unreachable!("exits to the interpreter")
+            }
         }
         true
     }
@@ -3600,6 +3632,59 @@ impl<'a> Gen<'a> {
                 self.b.ins().jump(merge, &[tag, payload]);
             }
         }
+    }
+
+    /// `IterNext` on a list or tuple, in place: go to `got` with the item at
+    /// the index in local `index`, advancing it, or to `done` past the end;
+    /// to `other` for anything else.
+    fn sequence_next(
+        &mut self,
+        ip: usize,
+        sequence: V,
+        index: u32,
+        got: Block,
+        done: Block,
+        other: Block,
+    ) {
+        let layout = self.heap.expect("heap layout");
+        let position = self.read_local(ip, index);
+        if position.ty != Ty::Int {
+            let is_int = self.has_tag(position, Value::TAG_INT);
+            self.continue_if(is_int, other);
+        }
+        let is_list = self.has_tag(sequence, Value::TAG_LIST);
+        let is_tuple = self.has_tag(sequence, Value::TAG_TUPLE);
+        let is_sequence = self.b.ins().bor(is_list, is_tuple);
+        self.continue_if(is_sequence, other);
+        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+        let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
+        let arena = self.b.ins().select(is_list, lists, tuples);
+        let items = self.arena_object(
+            arena,
+            layout.sequences,
+            layout.sequence_entry,
+            sequence.payload,
+            other,
+        );
+        let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
+        // The index starts at 0 and only grows, so it is never negative.
+        let in_bounds = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, position.payload, len);
+        self.continue_if(in_bounds, done);
+        let data = self.b.ins().load(I64, HEAP, items, layout.values.ptr);
+        let offset = self
+            .b
+            .ins()
+            .imul_imm(position.payload, i64::from(VALUE_SIZE));
+        let slot = self.b.ins().iadd(data, offset);
+        let tag = self.b.ins().load(I64, HEAP, slot, 0);
+        let payload = self.b.ins().load(I64, HEAP, slot, 8);
+        let advanced = self.b.ins().iadd_imm(position.payload, 1);
+        let advanced = self.int(advanced);
+        self.write_local(ip, index, advanced);
+        self.b.ins().jump(got, &[tag, payload]);
     }
 
     /// After a call through the runtime: on success go to `merge` with the

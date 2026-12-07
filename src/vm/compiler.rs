@@ -210,8 +210,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 self.instructions.push(Instruction::new(opcode, span));
             }
             NodeKind::FString(parts) => {
-                // Compile f-strings by emitting each part and concatenating them
+                // Compile f-strings by emitting each part and joining them
                 let mut part_count = 0;
+                let lone_expr = matches!(parts.as_slice(), [FStringPart::Expr(_)]);
 
                 for part in parts {
                     match part {
@@ -230,8 +231,11 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                         FStringPart::Expr(node) => {
                             // Expression is already parsed with proper span
                             self.emit(*node)?;
-                            // Convert expression result to string for interpolation
-                            self.instructions.push(Instruction::new(Opcode::Str, span));
+                            // A lone expression is converted here; several
+                            // parts are converted as they are joined.
+                            if lone_expr {
+                                self.instructions.push(Instruction::new(Opcode::Str, span));
+                            }
                             part_count += 1;
                         }
                     }
@@ -250,9 +254,11 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     return Ok(());
                 }
 
-                // Concatenate all parts using Add operations
-                for _ in 1..part_count {
-                    self.instructions.push(Instruction::new(Opcode::Add, span));
+                // Join the parts into one string (a lone part is one already,
+                // or has been made one by `Str`).
+                if part_count > 1 {
+                    self.instructions
+                        .push(Instruction::new(Opcode::BuildString(part_count), span));
                 }
             }
             NodeKind::List(nodes) => {
@@ -605,7 +611,22 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 } else {
                     // Generic iterator protocol path. IterNext branches on the
                     // iterator's internal Option<Value>, so yielding `void` is
-                    // distinct from exhaustion.
+                    // distinct from exhaustion. A list or tuple stays on the
+                    // stack as it is and is walked by an index in a local,
+                    // which starts at 0. (The name cannot be written in code.)
+                    let index_slot = self.instructions.push_local(format!("{name} index"));
+                    let zero = self.instructions.push_constant(Value::Int(0));
+                    let opcode = match zero {
+                        0 => Opcode::LoadConst0,
+                        1 => Opcode::LoadConst1,
+                        _ => Opcode::LoadConst(zero),
+                    };
+                    self.instructions.push(Instruction::new(opcode, span));
+                    // A fresh variable: the slot may hold a cell left by a
+                    // captured variable before.
+                    self.instructions
+                        .push(Instruction::new(Opcode::Define(index_slot), span));
+
                     self.emit(*iter)?;
 
                     self.instructions
@@ -613,7 +634,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
 
                     let jump = self.instructions.len();
                     self.instructions
-                        .push(Instruction::new(Opcode::IterNext(0), span));
+                        .push(Instruction::new(Opcode::IterNext(0, index_slot), span));
 
                     self.inc_depth();
 
@@ -639,7 +660,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     let exit_ip = self.instructions.len();
                     self.instructions.set(
                         jump,
-                        Instruction::new(Opcode::IterNext(exit_ip as u32), span),
+                        Instruction::new(Opcode::IterNext(exit_ip as u32, index_slot), span),
                     );
 
                     // Patch break jumps
@@ -650,6 +671,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                                 .set(break_addr, Instruction::new(Opcode::Jump(end as u32), span));
                         }
                     }
+
+                    // The index goes out of scope (its slot is left as it is).
+                    self.instructions.pop_locals(1);
                 }
             }
             NodeKind::FunctionDefinition(name, args, body) => {

@@ -17,7 +17,11 @@ pub enum Opcode {
     ReassignGlobal(u32),
     JumpIfFalse(u32),
     Jump(u32),
-    IterNext(u32),
+    /// The next item of the iterable on top of the stack, pushed, or to
+    /// the exit (exit, index slot) once there is none, popping the
+    /// iterable. A list or tuple is walked by the index in the local slot;
+    /// anything else is an iterator.
+    IterNext(u32, u32),
     /// Write a local: (slot). A local captured by a closure is written
     /// through its cell.
     StoreAt(u32),
@@ -99,7 +103,10 @@ pub enum Opcode {
     CallMethod(u32, u32),
 
     // Runtime helpers
-    Str,    // Convert top-of-stack value to string (used by f-strings)
+    Str, // Convert top-of-stack value to string (used by f-strings)
+    /// Join the string forms of the top `n` values into one string (an
+    /// f-string with more than one part).
+    BuildString(u32),
     Import, // (module_name) -> module value
 
     // Superinstructions, produced from common sequences by the peephole pass

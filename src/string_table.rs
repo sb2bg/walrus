@@ -20,11 +20,25 @@ struct StoredString {
 }
 
 /// The strings of a heap and an index from contents to keys.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct StringTable {
     strings: Arena<StringKey, StoredString>,
     /// Keys of `strings`, found by contents.
     index: HashTable<StringKey>,
+    /// The keys of the one-character ASCII strings last interned, by byte:
+    /// a shortcut past the index for the commonest strings made in loops.
+    /// An entry whose string was freed is stale, which `Arena::get` tells.
+    ascii: Box<[Option<StringKey>; 128]>,
+}
+
+impl Default for StringTable {
+    fn default() -> Self {
+        Self {
+            strings: Arena::default(),
+            index: HashTable::default(),
+            ascii: Box::new([None; 128]),
+        }
+    }
 }
 
 /// The result of interning: the key, and whether the string is new.
@@ -36,6 +50,9 @@ pub(crate) struct Interned {
 impl StringTable {
     /// Intern `text`.
     pub fn intern(&mut self, text: &str) -> Interned {
+        if let Some(interned) = self.intern_ascii_char(text) {
+            return interned;
+        }
         let hash = poly_hash(text.as_bytes());
         match self.find(text, hash) {
             Some(key) => Interned { key, is_new: false },
@@ -44,6 +61,57 @@ impl StringTable {
                 is_new: true,
             },
         }
+    }
+
+    /// Intern `range` of the stored string `key`, copying only a new one.
+    pub fn intern_substring(
+        &mut self,
+        key: StringKey,
+        range: std::ops::Range<usize>,
+    ) -> Option<Interned> {
+        let part = self.strings.get(key)?.text.get(range)?;
+        if let &[byte] = part.as_bytes()
+            && byte.is_ascii()
+        {
+            let copy = [byte];
+            let text = std::str::from_utf8(&copy).expect("an ASCII byte");
+            return self.intern_ascii_char(text);
+        }
+        let hash = poly_hash(part.as_bytes());
+        if let Some(key) = self.find(part, hash) {
+            return Some(Interned { key, is_new: false });
+        }
+        let text: Box<str> = part.into();
+        Some(Interned {
+            key: self.insert(text, hash),
+            is_new: true,
+        })
+    }
+
+    /// Intern `text` if it is a single ASCII character, through the cache.
+    #[inline]
+    fn intern_ascii_char(&mut self, text: &str) -> Option<Interned> {
+        let &[byte] = text.as_bytes() else {
+            return None;
+        };
+        if !byte.is_ascii() {
+            return None;
+        }
+        if let Some(key) = self.ascii[usize::from(byte)]
+            && self.strings.get(key).is_some()
+        {
+            return Some(Interned { key, is_new: false });
+        }
+        let hash = poly_hash(text.as_bytes());
+        let interned = match self.find(text, hash) {
+            Some(key) => Interned { key, is_new: false },
+            None => Interned {
+                key: self.insert(text.into(), hash),
+                is_new: true,
+            },
+        };
+        self.ascii[usize::from(byte)] = Some(interned.key);
+        Some(interned)
     }
 
     /// Intern the concatenation of two stored strings.

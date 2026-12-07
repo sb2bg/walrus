@@ -1,0 +1,107 @@
+// try/catch inside hot loops and in functions called from native code.
+fn risky : x {
+  if x % 7 == 0 { throw "seven"; }
+  if x % 11 == 0 { return [1, 2][x]; }
+  return x;
+}
+
+fn deep : x, n {
+  if n == 0 { return risky(x); }
+  return deep(x, n - 1);
+}
+
+fn guarded : x {
+  try {
+    return deep(x, 3);
+  } catch e {
+    return -1;
+  }
+}
+
+fn nested : x {
+  let r = 0;
+  try {
+    try {
+      r += risky(x);
+    } catch e {
+      r += 1000;
+      if x % 2 == 0 { throw "again"; }
+    }
+    r += 1;
+  } catch e {
+    r += 100000;
+  }
+  return r;
+}
+
+fn early : n {
+  let found = -1;
+  for i in 0..n {
+    try {
+      if i == 50 { found = i; break; }
+      if i == 60 { return i; }
+      risky(i);
+    } catch e {
+      found -= 1;
+    }
+  }
+  return found;
+}
+
+fn sum_items : items {
+  let s = 0;
+  for item in items {
+    for k in 0..3 {
+      try {
+        s += 10 / (item - k);
+      } catch e {
+        s += 1;
+      }
+    }
+  }
+  return s;
+}
+
+fn recurse : n {
+  if n == 0 { throw n; }
+  try {
+    return recurse(n - 1) + 1;
+  } catch e {
+    if e < 3 { throw e + 1; }
+    return 100;
+  }
+}
+
+let a = 0;
+let b = 0;
+let c = 0;
+for round in 0..300 {
+  a += guarded(round);
+  b += nested(round);
+  c += early(100);
+}
+println(a);
+println(b);
+println(c);
+println(sum_items([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+let r = 0;
+for i in 0..200 {
+  try { r += recurse(i % 6); } catch e { r += 1000 * e; }
+}
+println(r);
+
+// Uncaught after a native try finished: the handler must be gone.
+fn after_try {
+  let t = 0;
+  for i in 0..1000 {
+    try { t += i; } catch e { t = 0; }
+  }
+  return t;
+}
+println(after_try());
+try {
+  after_try();
+  throw "outer";
+} catch e {
+  println(e);
+}

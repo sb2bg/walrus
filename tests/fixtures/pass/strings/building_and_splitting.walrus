@@ -1,0 +1,74 @@
+// f-strings are built in one go; split, lines and chars intern slices of
+// the string; join writes each item's string form. Hot enough to compile.
+
+struct Point : x, y {}
+
+fn render : i, p {
+    return f"#{i}: {p.x},{p.y} {[i, "s"]} {(i,)} {void} {true} {1.5} {i % 3 == 0}{""}";
+}
+
+fn parts : text, sep {
+    let out = [];
+    for part in text.split(sep) { out.push(f"<{part}>"); }
+    return out.join("");
+}
+
+fn letters : text {
+    let out = [];
+    for c in text.chars() { out.push(c); }
+    return out;
+}
+
+fn codes : n {
+    let total = 0;
+    for i in 0..n {
+        total += core.ord(core.chr(65 + i % 26)) + core.len(core.str(i)) + core.type(i).len();
+    }
+    return total;
+}
+
+fn bad_chr : n {
+    let caught = 0;
+    for i in 0..n {
+        try {
+            core.chr(-1 - i);
+        } catch e {
+            caught += 1;
+        }
+    }
+    return caught;
+}
+
+let p = Point(1, 2);
+for i in 0..500 { render(i, p); }
+println(render(7, p));
+println(f"{1}");
+println(f"plain");
+println(f"");
+println(f"{"a"}{"b"}{"c"}");
+
+for i in 0..500 { parts("a,b,,c,", ","); }
+println(parts("a,b,,c,", ","));
+println(parts("", ","));
+println(parts("héllo wörld", "ö"));
+println(parts("abc", ""));
+println("one\ntwo\r\nthree\n".lines());
+println("".lines());
+
+for i in 0..500 { letters("añb€c😀"); }
+println(letters("añb€c😀"));
+println(letters(""));
+
+println(["x", 1, 2.5, void, [1, "y"], (2,), true].join("|"));
+println([].join(","));
+
+for i in 0..500 { codes(30); }
+println(codes(30));
+println(bad_chr(500));
+
+// Single-character strings survive collections and stay equal.
+let kept = letters("abc");
+for i in 0..20000 { let garbage = [f"g{i}"]; }
+core.gc();
+println(kept == letters("abc"));
+println([kept[0] == "a", "a" + "b" == "ab", "ab".chars() == ["a", "b"]]);

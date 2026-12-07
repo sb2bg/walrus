@@ -405,6 +405,14 @@ pub enum Helper {
     List,
     /// `*c =` a tuple of the `imm` values from `a`.
     Tuple,
+    /// `*c =` the string forms of the `imm` values from `a`, joined.
+    BuildString,
+    /// Install the handler of the `try` block whose `PushExceptionHandler`
+    /// is at `ip`, with `imm` operands below it; `JitContext::exit_base` is
+    /// the frame's operand base.
+    PushHandler,
+    /// Remove the frame's innermost handler, as `PopExceptionHandler` does.
+    PopHandler,
     /// `*c =` a dict of the `imm` key/value pairs from `a`.
     Dict,
     /// `*c = *b..*a`.

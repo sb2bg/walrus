@@ -189,6 +189,17 @@ impl ValueHolder {
         self.record_string(interned)
     }
 
+    /// Intern `range` (in bytes, on character boundaries) of the string
+    /// `key`.
+    pub fn intern_substring(
+        &mut self,
+        key: StringKey,
+        range: std::ops::Range<usize>,
+    ) -> WalrusResult<StringKey> {
+        let interned = Self::check(self.strings.intern_substring(key, range))?;
+        Ok(self.record_string(interned))
+    }
+
     /// Intern the concatenation of two strings.
     pub fn concat_strings(&mut self, left: StringKey, right: StringKey) -> WalrusResult<StringKey> {
         let interned = Self::check(self.strings.concat(left, right))?;
@@ -1056,6 +1067,34 @@ impl ValueHolder {
         let mut out = String::new();
         self.write_value(&mut out, value, &mut Vec::new())?;
         Ok(out)
+    }
+
+    /// Append the string form of `value` (as [`Self::stringify`] gives it)
+    /// to `out`, without copying a string first.
+    pub fn write_str(&self, out: &mut String, value: Value) -> WalrusResult<()> {
+        match value {
+            Value::String(key) => {
+                out.push_str(self.get_string(key)?);
+                Ok(())
+            }
+            _ => self.write_value(out, value, &mut Vec::new()),
+        }
+    }
+
+    /// The string forms of `parts` joined into one string, interned once.
+    pub fn build_string(&mut self, parts: &[Value]) -> WalrusResult<Value> {
+        let mut capacity = 0;
+        for &part in parts {
+            capacity += match part {
+                Value::String(key) => self.get_string(key)?.len(),
+                _ => 8,
+            };
+        }
+        let mut text = String::with_capacity(capacity);
+        for &part in parts {
+            self.write_str(&mut text, part)?;
+        }
+        Ok(Value::String(self.intern(&text)))
     }
 
     /// Append the string form of `value` to `out`. `open` holds the

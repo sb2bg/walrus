@@ -106,7 +106,9 @@ pub fn module_functions(module: &str) -> Option<Vec<NativeFunction>> {
 /// writing its own frames out first.
 #[cfg(feature = "jit")]
 pub fn is_leaf(function: NativeFunction) -> bool {
+    use NativeFunction::{CoreChr, CoreLen, CoreOrd, CoreStr, CoreType};
     native_spec(function).module == "std/math"
+        || matches!(function, CoreLen | CoreStr | CoreType | CoreChr | CoreOrd)
 }
 
 pub fn dispatch_native(

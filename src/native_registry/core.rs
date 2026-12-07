@@ -158,7 +158,7 @@ fn native_core_chr(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
 
 fn native_core_ord(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let text = match args[0] {
-        Value::String(_) => vm.get_heap().stringify(args[0])?,
+        Value::String(key) => vm.get_heap().get_string(key)?,
         other => {
             return Err(Box::new(WalrusError::TypeMismatch {
                 expected: "string".to_string(),

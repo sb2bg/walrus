@@ -1,0 +1,130 @@
+// `for x in` walks lists and tuples by index, in native code too, and
+// anything else through an iterator. Everything here runs hot enough to be
+// compiled.
+
+struct Countdown : n {
+    fn iter : self {
+        let items = [];
+        for i in 0..self.n { items.push(self.n - i); }
+        return core.iter(items);
+    }
+}
+
+fn sum_all : items {
+    let s = 0;
+    for x in items { s += x; }
+    return s;
+}
+
+fn nested : items {
+    let pairs = 0;
+    for a in items {
+        for b in items {
+            if a < b { pairs += 1; }
+        }
+    }
+    return pairs;
+}
+
+fn with_break_continue : items {
+    let seen = [];
+    for x in items {
+        if x % 2 == 0 { continue; }
+        if x > 7 { break; }
+        seen.push(x);
+    }
+    return seen;
+}
+
+// The list grows and shrinks while it is walked: the loop sees the list as
+// it is at each step.
+fn grows : n {
+    let items = [1];
+    let steps = 0;
+    for x in items {
+        steps += 1;
+        if items.len() < n { items.push(x + 1); }
+    }
+    return [steps, items.len()];
+}
+
+fn shrinks : n {
+    let items = [];
+    for i in 0..n { items.push(i); }
+    let seen = 0;
+    for x in items {
+        seen += 1;
+        items.pop();
+    }
+    return seen;
+}
+
+fn mixed : values {
+    let out = [];
+    for v in values {
+        let parts = [];
+        for item in v { parts.push(item); }
+        out.push(parts.len());
+    }
+    return out;
+}
+
+fn captures : items {
+    let getters = [];
+    for x in items { getters.push(: { return x; }); }
+    let total = 0;
+    for g in getters { total += g(); }
+    return total;
+}
+
+fn throws_inside : items {
+    let count = 0;
+    try {
+        for x in items {
+            count += 1;
+            if x == 3 { throw "three"; }
+        }
+    } catch e {
+        return [count, e];
+    }
+    return [count, void];
+}
+
+fn not_iterable : value {
+    try {
+        for x in value { return "iterated"; }
+        return "empty";
+    } catch e {
+        return "not iterable";
+    }
+}
+
+let xs = [];
+for i in 0..100 { xs.push(i); }
+let t = (1, 2, 3, 4, 5);
+
+let total = 0;
+for round in 0..300 {
+    total += sum_all(xs) + sum_all(t) + sum_all([]);
+}
+println(total);
+println(nested(xs));
+println(with_break_continue([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+for i in 0..200 { grows(50); }
+println(grows(50));
+for i in 0..200 { shrinks(10); }
+println(shrinks(10));
+let d = {"a": 1, "b": 2};
+for i in 0..300 { mixed([[1, 2], (3,), "four", d, 0..5, Countdown(3), core.iter([7, 8])]); }
+println(mixed([[1, 2], (3,), "four", d, 0..5, Countdown(3), core.iter([7, 8])]));
+for i in 0..300 { captures([1, 2, 3]); }
+println(captures([1, 2, 3]));
+for i in 0..300 { throws_inside([1, 2, 3, 4]); }
+println(throws_inside([1, 2, 3, 4]));
+for i in 0..300 { not_iterable(5); }
+println([not_iterable(5), not_iterable(void), not_iterable([]), not_iterable([1])]);
+
+// At the top level of the script, with a list of mixed values.
+let words = [];
+for w in ["a", 1, 2.5, void, true, [1], (2,)] { words.push(core.type(w)); }
+println(words);

@@ -419,7 +419,7 @@ pub fn dispatch_list_method(
                 if index > 0 {
                     joined.push_str(separator);
                 }
-                joined.push_str(&heap.stringify(item)?);
+                heap.write_str(&mut joined, item)?;
             }
             heap.push(HeapValue::String(&joined))
         }
@@ -517,6 +517,25 @@ fn pad(text: &str, width: i64, fill: &str, left: bool) -> WalrusResult<String> {
 
 /// Dispatch a method call on a string. `None` if strings have no built-in
 /// method of that name.
+/// The byte range of `part`, a slice of `text`, within `text`.
+fn subslice_range(text: &str, part: &str) -> std::ops::Range<usize> {
+    let start = part.as_ptr() as usize - text.as_ptr() as usize;
+    start..start + part.len()
+}
+
+/// A list of the parts of the string `key` at `ranges`.
+fn substrings(
+    heap: &mut ValueHolder,
+    key: StringKey,
+    ranges: Vec<std::ops::Range<usize>>,
+) -> WalrusResult<Value> {
+    let mut parts = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        parts.push(Value::String(heap.intern_substring(key, range)?));
+    }
+    Ok(heap.push(HeapValue::List(parts)))
+}
+
 pub fn dispatch_string_method(
     heap: &mut ValueHolder,
     key: StringKey,
@@ -552,25 +571,27 @@ pub fn dispatch_string_method(
         "split" => {
             arity(1)?;
             let delimiter = string_arg(heap, args, 0, span, source_ref)?;
-            let parts: Vec<String> = text.split(delimiter).map(str::to_string).collect();
-            let parts = parts
-                .iter()
-                .map(|part| heap.push(HeapValue::String(part)))
+            let ranges: Vec<_> = text
+                .split(delimiter)
+                .map(|part| subslice_range(text, part))
                 .collect();
-            heap.push(HeapValue::List(parts))
+            substrings(heap, key, ranges)?
         }
-        "lines" | "chars" => {
+        "lines" => {
             arity(0)?;
-            let parts: Vec<String> = if method == "lines" {
-                text.lines().map(str::to_string).collect()
-            } else {
-                text.chars().map(String::from).collect()
-            };
-            let parts = parts
-                .iter()
-                .map(|part| heap.push(HeapValue::String(part)))
+            let ranges: Vec<_> = text
+                .lines()
+                .map(|part| subslice_range(text, part))
                 .collect();
-            heap.push(HeapValue::List(parts))
+            substrings(heap, key, ranges)?
+        }
+        "chars" => {
+            arity(0)?;
+            let ranges: Vec<_> = text
+                .char_indices()
+                .map(|(start, c)| start..start + c.len_utf8())
+                .collect();
+            substrings(heap, key, ranges)?
         }
         "starts_with" | "ends_with" | "contains" => {
             arity(1)?;

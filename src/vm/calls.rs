@@ -744,12 +744,12 @@ impl<'a> VM<'a> {
                     })),
                 }
             }
-            Value::List(_)
-            | Value::Tuple(_)
-            | Value::Dict(_)
-            | Value::String(_)
-            | Value::Range(_)
-            | Value::Iter(_) => {
+            // `IterNext` walks a list or tuple itself.
+            Value::List(_) | Value::Tuple(_) => {
+                self.push(value);
+                Ok(false)
+            }
+            Value::Dict(_) | Value::String(_) | Value::Range(_) | Value::Iter(_) => {
                 let iter = self.heap.value_to_iter(value)?;
                 self.push(iter);
                 Ok(false)

@@ -222,7 +222,7 @@ fn jump_target(op: Opcode) -> Option<u32> {
     match op {
         Opcode::Jump(target)
         | Opcode::JumpIfFalse(target)
-        | Opcode::IterNext(target)
+        | Opcode::IterNext(target, _)
         | Opcode::PushExceptionHandler(target)
         | Opcode::ForRangeNext(target, _)
         | Opcode::ForRangeStep(target, _, _)
@@ -240,7 +240,7 @@ fn retarget(op: &mut Opcode, map: impl Fn(u32) -> u32) {
     match op {
         Opcode::Jump(target)
         | Opcode::JumpIfFalse(target)
-        | Opcode::IterNext(target)
+        | Opcode::IterNext(target, _)
         | Opcode::PushExceptionHandler(target)
         | Opcode::ForRangeNext(target, _)
         | Opcode::ForRangeStep(target, _, _)

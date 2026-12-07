@@ -653,15 +653,21 @@ impl<'a> VM<'a> {
                         enter_native!();
                     }
                 }
-                Opcode::IterNext(exit) => {
+                Opcode::IterNext(exit, index) => {
                     let iter = self.peek()?;
-                    let Value::Iter(key) = iter else {
-                        return Err(Box::new(WalrusError::NotIterable {
-                            type_name: iter.get_type().to_string(),
-                            context: self.error_context(),
-                        }));
+                    let item = match iter {
+                        Value::List(_) | Value::Tuple(_) => {
+                            self.sequence_next(fp + index as usize, iter)?
+                        }
+                        Value::Iter(key) => self.heap.iter_next(key)?,
+                        _ => {
+                            return Err(Box::new(WalrusError::NotIterable {
+                                type_name: iter.get_type().to_string(),
+                                context: self.error_context(),
+                            }));
+                        }
                     };
-                    match self.heap.iter_next(key)? {
+                    match item {
                         Some(item) => self.push(item),
                         None => {
                             self.pop()?;
@@ -717,25 +723,9 @@ impl<'a> VM<'a> {
                 // Exceptions and async
                 // ---------------------------------------------------------
                 Opcode::PushExceptionHandler(catch_ip) => {
-                    self.prune_exception_handlers();
-                    self.exception_handlers.push(ExceptionHandler {
-                        frame_index: self.call_stack.len() - 1,
-                        start_ip: self.ip,
-                        end_ip: catch_ip as usize,
-                        catch_ip: catch_ip as usize,
-                        stack_len: self.stack.len(),
-                    });
+                    self.push_exception_handler(catch_ip as usize, self.stack.len());
                 }
-                Opcode::PopExceptionHandler => {
-                    self.prune_exception_handlers();
-                    if self
-                        .exception_handlers
-                        .last()
-                        .is_some_and(|handler| handler.frame_index == self.call_stack.len() - 1)
-                    {
-                        self.exception_handlers.pop();
-                    }
-                }
+                Opcode::PopExceptionHandler => self.pop_exception_handler(),
                 Opcode::Throw => {
                     let value = self.pop()?;
                     self.throw_value(value)?;
@@ -962,6 +952,12 @@ impl<'a> VM<'a> {
                     text.push('\n');
                     crate::host::write_output(&text);
                 }
+                Opcode::BuildString(count) => {
+                    let start = self.stack_start_of(count as usize)?;
+                    let string = self.heap.build_string(&self.stack[start..])?;
+                    self.stack.truncate(start);
+                    self.push(string);
+                }
                 Opcode::Str => {
                     let value = self.pop()?;
                     let string = match value {
@@ -1007,6 +1003,27 @@ impl<'a> VM<'a> {
     /// is the next local). Returns the index for this iteration, or `None`
     /// when the loop is done.
     #[inline(always)]
+    /// The item of the list or tuple `sequence` at the index in stack slot
+    /// `slot`, advancing the index, or `None` past the end.
+    fn sequence_next(&mut self, slot: usize, sequence: Value) -> WalrusResult<Option<Value>> {
+        let Some(&Value::Int(index)) = self.stack.get(slot) else {
+            return Err(self.stack_underflow());
+        };
+        let items = match sequence {
+            Value::List(list) => self.heap.get_list(list)?,
+            Value::Tuple(tuple) => self.heap.get_tuple(tuple)?,
+            _ => return Ok(None),
+        };
+        let item = usize::try_from(index)
+            .ok()
+            .and_then(|index| items.get(index))
+            .copied();
+        if item.is_some() {
+            self.stack[slot] = Value::Int(index + 1);
+        }
+        Ok(item)
+    }
+
     fn range_step(&mut self, fp: usize, counter: u32) -> WalrusResult<Option<i64>> {
         let slot = fp + counter as usize;
         match (self.stack.get(slot), self.stack.get(slot + 1)) {

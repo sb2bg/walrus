@@ -1,0 +1,19 @@
+#7: 1,2 [7, s] (7) void true 1.5 false
+1
+plain
+
+abc
+<a><b><><c><>
+<>
+<héllo w><rld>
+<><a><b><c><>
+[one, two, three]
+[]
+[a, ñ, b, €, c, 😀]
+[]
+x|1|2.5|void|[1, y]|(2)|true
+
+2421
+500
+true
+[true, true, true]

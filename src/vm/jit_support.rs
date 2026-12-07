@@ -863,6 +863,9 @@ fn helper(helper: Helper) -> HelperFn {
         Helper::TailSelf => helper_tail_self,
         Helper::List => helper_list,
         Helper::Tuple => helper_tuple,
+        Helper::BuildString => helper_build_string,
+        Helper::PushHandler => helper_push_handler,
+        Helper::PopHandler => helper_pop_handler,
         Helper::Dict => helper_dict,
         Helper::Range => helper_range,
         Helper::GetIter => helper_get_iter,
@@ -1187,6 +1190,44 @@ unsafe extern "C" fn helper_collect(
         // stack cover exactly those, so they are the roots.
         vm.stack.set_len((*ctx).exit_base as usize + depth as usize);
         vm.collect_due_garbage();
+    }
+    OK
+}
+
+unsafe extern "C" fn helper_push_handler(
+    ctx: *mut JitContext,
+    ip: u32,
+    depth: u32,
+    _: *mut Value,
+    _: *mut Value,
+    _: *mut Value,
+) -> u32 {
+    unsafe {
+        let vm = vm(ctx, ip);
+        // The handler names the frame it belongs to.
+        vm.materialize(ctx);
+        let Opcode::PushExceptionHandler(catch_ip) = vm.frame().code().opcodes()[ip as usize]
+        else {
+            return FAILED;
+        };
+        let stack_len = (*ctx).exit_base as usize + depth as usize;
+        vm.push_exception_handler(catch_ip as usize, stack_len);
+    }
+    OK
+}
+
+unsafe extern "C" fn helper_pop_handler(
+    ctx: *mut JitContext,
+    ip: u32,
+    _: u32,
+    _: *mut Value,
+    _: *mut Value,
+    _: *mut Value,
+) -> u32 {
+    unsafe {
+        let vm = vm(ctx, ip);
+        vm.materialize(ctx);
+        vm.pop_exception_handler();
     }
     OK
 }
@@ -1552,6 +1593,20 @@ unsafe extern "C" fn helper_list(
     }
 }
 
+unsafe extern "C" fn helper_build_string(
+    ctx: *mut JitContext,
+    ip: u32,
+    count: u32,
+    items: *mut Value,
+    _: *mut Value,
+    out: *mut Value,
+) -> u32 {
+    unsafe {
+        let vm = vm(ctx, ip);
+        output(out, vm.heap.build_string(values(items, count)))
+    }
+}
+
 unsafe extern "C" fn helper_tuple(
     ctx: *mut JitContext,
     ip: u32,
@@ -1609,10 +1664,12 @@ unsafe extern "C" fn helper_get_iter(
     unsafe {
         let vm = vm(ctx, ip);
         let value = *value;
-        if matches!(value, Value::StructInst(_)) {
-            return FAILED;
+        match value {
+            Value::StructInst(_) => FAILED,
+            // `IterNext` walks a list or tuple itself.
+            Value::List(_) | Value::Tuple(_) => output(out, Ok(value)),
+            _ => output(out, vm.heap.value_to_iter(value)),
         }
-        output(out, vm.heap.value_to_iter(value))
     }
 }
 

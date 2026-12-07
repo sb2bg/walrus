@@ -360,10 +360,14 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   frame record, and exits, so the interpreter carries on inside the callee
   as if the call had been made.
 - **Exits.** Anything native code does not handle (`await`, `throw`,
-  imports, exception handlers, a helper that fails) writes the frame back
-  to the VM stack and hands the instruction to the interpreter, which runs
-  it (and raises the error, if there is one). The interpreter re-enters
-  native code at the next loop header.
+  imports, a helper that fails) writes the frame back to the VM stack and
+  hands the instruction to the interpreter, which runs it (and raises the
+  error, if there is one). The interpreter re-enters native code at the
+  next loop header. Entering and leaving a `try` block is a helper call
+  that gives the frame its `CallFrame` and installs or removes the
+  handler; since every throw and error is raised in the interpreter after
+  an exit, the handler finds the frame's stack written back, and the catch
+  block runs in the interpreter.
 - **Calls.** Each call site has a cache of the compiled function it last
   called: plain functions, struct methods keyed by the receiver's
   definition (an inline cache), and a module's functions, `lib.f(x)`,
