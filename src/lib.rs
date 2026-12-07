@@ -11,8 +11,10 @@ pub mod error;
 pub mod format;
 mod function;
 mod gc;
+mod host;
 mod iter;
 pub mod jit;
+pub mod lsp_hover;
 pub mod lsp_support;
 mod lsp_types;
 mod native_registry;
@@ -30,6 +32,13 @@ pub mod vm;
 /// Set what `sys.args()` returns: the script's path, then its arguments.
 pub fn set_script_args(args: Vec<String>) {
     stdlib::set_script_args(args);
+}
+
+/// Seed the random numbers of a WebAssembly build, which has no operating
+/// system to ask for entropy.
+#[cfg(target_arch = "wasm32")]
+pub fn set_random_seed(seed: u64) {
+    stdlib::set_random_seed(seed);
 }
 
 /// Errors are boxed: they are rare, and a small `Err` keeps every fallible

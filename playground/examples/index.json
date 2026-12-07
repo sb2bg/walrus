@@ -1,0 +1,13 @@
+[
+  { "file": "welcome.walrus", "title": "Welcome" },
+  { "file": "mandelbrot.walrus", "title": "Mandelbrot set" },
+  { "file": "sphere.walrus", "title": "Ray-traced sphere" },
+  { "file": "life.walrus", "title": "Game of Life" },
+  { "file": "maze.walrus", "title": "Maze generator and solver" },
+  { "file": "operators.walrus", "title": "Operator methods" },
+  { "file": "calculator.walrus", "title": "Calculator (parser)" },
+  { "file": "match.walrus", "title": "Pattern matching" },
+  { "file": "closures.walrus", "title": "Closures and list methods" },
+  { "file": "async.walrus", "title": "Async tasks and channels" },
+  { "file": "bits.walrus", "title": "Bits and Sierpinski" }
+]

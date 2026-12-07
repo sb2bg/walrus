@@ -1,0 +1,67 @@
+// Functions are values. Closures capture variables by reference, so they
+// can share and change state.
+
+fn make_counter {
+    let count = 0;
+    return {
+        "inc": : { count += 1; return count; },
+        "get": : { return count; },
+    };
+}
+
+let counter = make_counter();
+counter.inc();
+counter.inc();
+counter.inc();
+println(f"count = {counter.get()}");
+
+// Compose and curry
+fn compose : f, g {
+    return : x { return f(g(x)); };
+}
+
+fn adder : n {
+    return : x { return x + n; };
+}
+
+let double = : x { return x * 2; };
+let add_then_double = compose(double, adder(3));
+println(add_then_double(4)); // (4 + 3) * 2
+
+// Memoize any one-argument function
+fn memoize : f {
+    let cache = {};
+    return : n {
+        if not cache.contains(n) {
+            cache[n] = f(n);
+        }
+        return cache[n];
+    };
+}
+
+let calls = 0;
+let slow_square = : n { calls += 1; return n * n; };
+let fast_square = memoize(slow_square);
+for _ in 0..5 {
+    fast_square(12);
+}
+println(f"square(12) = {fast_square(12)}, computed {calls} time(s)");
+
+// Word frequencies with list and dict methods
+let text = "the walrus and the carpenter were walking close at hand
+they wept like anything to see such quantities of sand
+if this were only cleared away they said it would be grand";
+
+let counts = {};
+for word in text.split(" ").flat_map(: w { return w.lines(); }) {
+    counts[word] = counts.get(word, 0) + 1;
+}
+
+let top = counts.items().filter(: kv { return kv[1] > 1; });
+top.sort_by(: kv { return -kv[1]; });
+println("words used more than once:");
+top.each(: kv { println(f"  {kv[0].pad_right(6)} {"#".repeat(kv[1])}"); });
+
+let lengths = text.lines().map(: line { return line.split(" ").len(); });
+println(f"words per line: {lengths}, total {lengths.sum()}");
+println(f"longest word: {counts.keys().max_by(: w { return w.len(); })}");

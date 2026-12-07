@@ -1,0 +1,7 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# Programs recurse through the interpreter: give it a 16 MiB stack rather
+# than the default 1 MiB.
+rustflags = ["-C", "link-arg=-zstack-size=16777216"]

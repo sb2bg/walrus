@@ -1,7 +1,9 @@
 //! `std/time`: clocks and calendar dates (UTC).
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use crate::host::Instant;
 
 use rustc_hash::FxHashMap;
 
@@ -88,15 +90,13 @@ fn native_sleep(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Val
         }
     };
     if seconds.is_finite() && seconds > 0.0 {
-        std::thread::sleep(Duration::from_secs_f64(seconds));
+        crate::host::sleep(Duration::from_secs_f64(seconds));
     }
     Ok(Value::Void)
 }
 
 fn since_epoch() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
+    crate::host::since_epoch()
 }
 
 fn native_now(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {

@@ -14,6 +14,10 @@ compile to bytecode and run on a stack-based virtual machine with a precise
 garbage collector, cooperative async tasks, and an optional Cranelift JIT that
 compiles hot functions to native code.
 
+**[Try it in your browser in the Walrus Playground](https://sb2bg.github.io/walrus/)**,
+which runs the interpreter as WebAssembly, with highlighting, hover and
+diagnostics from the language server.
+
 ```walrus
 fn fib : n {
     if n <= 1 {

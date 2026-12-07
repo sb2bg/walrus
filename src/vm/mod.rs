@@ -92,6 +92,7 @@ struct CallFrame {
     awaiting_task: Option<TaskKey>,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<CallFrame>() == 48);
 
 /// See [`CallFrame::result_slot`].
@@ -197,7 +198,7 @@ pub struct VM<'a> {
     polled_waits: FxHashSet<TaskKey>,
     /// Worker threads send `()` here to wake the event loop.
     /// Wakes the event loop when the blocking I/O pool finishes a job.
-    io_waker: std::sync::Arc<mio::Waker>,
+    io_waker: std::sync::Arc<crate::stdlib::Waker>,
 
     source_ref: SourceRef<'a>,
 
@@ -953,11 +954,13 @@ impl<'a> VM<'a> {
                 // ---------------------------------------------------------
                 Opcode::Print => {
                     let value = self.pop()?;
-                    print!("{}", self.heap.stringify(value)?);
+                    crate::host::write_output(&self.heap.stringify(value)?);
                 }
                 Opcode::Println => {
                     let value = self.pop()?;
-                    println!("{}", self.heap.stringify(value)?);
+                    let mut text = self.heap.stringify(value)?;
+                    text.push('\n');
+                    crate::host::write_output(&text);
                 }
                 Opcode::Str => {
                     let value = self.pop()?;

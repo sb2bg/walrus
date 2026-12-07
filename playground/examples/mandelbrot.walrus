@@ -1,0 +1,34 @@
+// The Mandelbrot set, drawn in ASCII.
+
+let width = 72;
+let height = 28;
+let max_iter = 60;
+let shades = " .,-~:;=!*#$";
+
+fn escape_time : cr, ci {
+    let zr = 0.0;
+    let zi = 0.0;
+    let i = 0;
+    while i < max_iter and zr * zr + zi * zi < 4.0 {
+        let next = zr * zr - zi * zi + cr;
+        zi = 2.0 * zr * zi + ci;
+        zr = next;
+        i += 1;
+    }
+    return i;
+}
+
+for row in 0..height {
+    let line = "";
+    for col in 0..width {
+        let cr = -2.2 + col * 3.0 / width;
+        let ci = -1.2 + row * 2.4 / height;
+        let n = escape_time(cr, ci);
+        if n == max_iter {
+            line += "@";
+        } else {
+            line += shades[n % shades.len()];
+        }
+    }
+    println(line);
+}

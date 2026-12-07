@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "tests/**"
+      - "playground/examples/**"
       - ".github/workflows/build.yml"
       - ".github/workflows/test.yml"
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "tests/**"
+      - "playground/examples/**"
       - ".github/workflows/build.yml"
       - ".github/workflows/test.yml"
 
@@ -51,4 +53,4 @@ jobs:
           WALRUS_GC_THRESHOLD: "64"
           WALRUS_GC_VERIFY: "1"
       - name: Check that Walrus sources are formatted
-        run: cargo run --locked ${{ matrix.profile.cargo_args }} -- fmt --check examples benchmarks tests/fixtures/pass tests/fixtures/modules src/stdlib src/vm/methods.walrus
+        run: cargo run --locked ${{ matrix.profile.cargo_args }} -- fmt --check examples playground/examples benchmarks tests/fixtures/pass tests/fixtures/modules src/stdlib src/vm/methods.walrus

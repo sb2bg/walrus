@@ -1,0 +1,56 @@
+// Bitwise operators and number literals in hex, octal and binary.
+
+println(0xFF);
+println(0o17);
+println(0b10100101);
+
+// A byte as a row of bits
+fn bits : n, width {
+    let out = "";
+    for i in 0..width {
+        out = ("1" if (n >> i) & 1 == 1 else "0") + out;
+    }
+    return out;
+}
+
+let a = 0b1100;
+let b = 0b1010;
+println(f"a       {bits(a, 4)}");
+println(f"b       {bits(b, 4)}");
+println(f"a & b   {bits(a & b, 4)}");
+println(f"a | b   {bits(a | b, 4)}");
+println(f"a ^ b   {bits(a ^ b, 4)}");
+println(f"~a & 15 {bits(~a & 15, 4)}");
+
+// Population count by clearing the lowest set bit
+fn popcount : n {
+    let count = 0;
+    while n != 0 {
+        n &= n - 1;
+        count += 1;
+    }
+    return count;
+}
+println(f"popcount(0xDEADBEEF) = {popcount(0xDEADBEEF)}");
+
+// Sierpinski's triangle: row y, column x is filled when x & y == 0.
+println("");
+let size = 32;
+for y in 0..size {
+    let line = " ".repeat(size - y - 1);
+    for x in 0..y + 1 {
+        line += "▲ " if x & (y - x) == 0 else "  ";
+    }
+    println(line);
+}
+
+// xorshift: a tiny random number generator
+let state = 0x2545F491;
+fn xorshift {
+    state ^= (state << 13) & 0xFFFFFFFF;
+    state ^= state >> 17;
+    state ^= (state << 5) & 0xFFFFFFFF;
+    return state;
+}
+println("");
+println([0, 0, 0, 0, 0].map(: _ { return xorshift() % 100; }));

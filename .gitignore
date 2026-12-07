@@ -10,3 +10,5 @@ vscode/walrus/*.vsix
 /benchmarks/http_bench/__pycache__/
 /benchmarks/http_bench/results/
 /benchmarks/http_bench/echo_payload.json
+/playground/target/
+/playground/dist/

@@ -1,9 +1,9 @@
+use crate::host::Instant;
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Instant;
 
 use float_ord::FloatOrd;
 

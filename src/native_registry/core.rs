@@ -1,6 +1,3 @@
-use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rustc_hash::FxHashMap;
 
 use crate::WalrusResult;
@@ -182,10 +179,8 @@ fn native_core_ord(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
 
 fn native_core_input(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResult<Value> {
     let prompt = vm.get_heap().stringify(args[0])?;
-    print!("{prompt}");
-    std::io::stdout()
-        .flush()
-        .map_err(|source| Box::new(WalrusError::IOError { source }))?;
+    crate::host::write_output(&prompt);
+    crate::host::flush_output();
 
     let mut input = String::new();
     std::io::stdin()
@@ -283,9 +278,6 @@ fn native_core_gc_threshold(vm: &mut VM<'_>, args: &[Value], span: Span) -> Walr
 }
 
 fn native_core_timestamp(_vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let millis = crate::host::since_epoch().as_millis() as i64;
     Ok(Value::Int(millis))
 }

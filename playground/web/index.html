@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walrus Playground</title>
+<meta name="description" content="Write and run Walrus programs in your browser.">
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bubbles" aria-hidden="true">
+  <span style="--size:18px;--left:4%;--time:28s;--delay:-20s"></span>
+  <span style="--size:10px;--left:11%;--time:33s;--delay:-3s"></span>
+  <span style="--size:18px;--left:19%;--time:17s;--delay:-29s"></span>
+  <span style="--size:30px;--left:26%;--time:17s;--delay:-2s"></span>
+  <span style="--size:24px;--left:33%;--time:18s;--delay:-7s"></span>
+  <span style="--size:10px;--left:41%;--time:29s;--delay:-1s"></span>
+  <span style="--size:56px;--left:48%;--time:19s;--delay:-30s"></span>
+  <span style="--size:14px;--left:55%;--time:34s;--delay:-30s"></span>
+  <span style="--size:10px;--left:62%;--time:34s;--delay:-12s"></span>
+  <span style="--size:10px;--left:69%;--time:17s;--delay:-17s"></span>
+  <span style="--size:56px;--left:77%;--time:25s;--delay:-13s"></span>
+  <span style="--size:14px;--left:84%;--time:19s;--delay:-18s"></span>
+  <span style="--size:18px;--left:90%;--time:21s;--delay:-3s"></span>
+  <span style="--size:30px;--left:96%;--time:22s;--delay:-11s"></span>
+</div>
+<header>
+  <a class="brand" href="https://github.com/sb2bg/walrus" title="Walrus on GitHub">
+    <img src="logo.png" alt="" width="32" height="32">
+    <span>Walrus <em>Playground</em></span>
+  </a>
+  <div class="toolbar">
+    <label class="select">
+      <span class="visually-hidden">Example</span>
+      <select id="examples" aria-label="Examples"></select>
+    </label>
+    <button id="run" class="primary" title="Run (Ctrl+Enter)" disabled>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z"/></svg>
+      <span>Run</span>
+    </button>
+    <button id="stop" title="Stop the program" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>
+      <span>Stop</span>
+    </button>
+    <button id="format" title="Format (Shift+Alt+F)" disabled>Format</button>
+    <button id="share" title="Copy a link to this program">Share</button>
+  </div>
+</header>
+
+<main>
+  <section class="pane editor-pane" aria-label="Editor">
+    <div class="pane-title">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="chip">main.walrus</span>
+    </div>
+    <div class="editor" id="editor">
+      <div class="gutter" id="gutter" aria-hidden="true"></div>
+      <div class="code">
+        <pre class="highlight" id="highlight" aria-hidden="true"></pre>
+        <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off"
+                  autocorrect="off" wrap="off" aria-label="Walrus source code"></textarea>
+      </div>
+    </div>
+    <div class="status" id="status" role="status">
+      <span id="problems">Loading…</span>
+      <span id="cursor"></span>
+    </div>
+  </section>
+
+  <section class="pane output-pane" aria-label="Output">
+    <div class="pane-title">
+      <span class="chip">Output</span>
+      <span id="timing"></span>
+    </div>
+    <pre class="output" id="output" tabindex="0"></pre>
+  </section>
+</main>
+
+<div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

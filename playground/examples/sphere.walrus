@@ -1,0 +1,55 @@
+// A ray-traced sphere in ASCII: vectors are a struct with operator
+// methods, and each character is shaded by how directly it faces the light.
+
+struct Vec : x, y, z {
+    fn + : self, o { return Vec(self.x + o.x, self.y + o.y, self.z + o.z); }
+    fn - : self, o { return Vec(self.x - o.x, self.y - o.y, self.z - o.z); }
+    fn * : self, s { return Vec(self.x * s, self.y * s, self.z * s); }
+    fn dot : self, o { return self.x * o.x + self.y * o.y + self.z * o.z; }
+    fn unit : self { return self * (1 / self.dot(self) ** 0.5); }
+}
+
+let ramp = " .:-=+*#%@";
+let light = Vec(-1, 1, -1).unit();
+let center = Vec(0, 0, 3);
+let radius = 1.2;
+
+// Where a ray from the origin along `dir` first hits the sphere, or void
+fn hit : dir {
+    let b = dir.dot(center);
+    let c = center.dot(center) - radius * radius;
+    let disc = b * b - c;
+    if disc < 0 {
+        return void;
+    }
+    return dir * (b - disc ** 0.5);
+}
+
+let width = 64;
+let height = 30;
+for row in 0..height {
+    let line = "";
+    for col in 0..width {
+        // `/` on two ints divides exactly only if one is a float.
+        let x = (col - width / 2) / (width * 1.0);
+        let y = (height / 2 - row) / (height * 1.0);
+        let dir = Vec(x, y, 1).unit();
+        let point = hit(dir);
+        if point == void {
+            line += " " if (row + col) % 7 else "·";
+            continue;
+        }
+        let normal = (point - center).unit();
+        let diffuse = normal.dot(light);
+        // A highlight where the reflected light points at the eye
+        let reflected = normal * (2 * diffuse) - light;
+        let specular = (-reflected.dot(dir)) ** 20 if -reflected.dot(dir) > 0 else 0;
+        let brightness = 0.1 + 0.7 * (diffuse if diffuse > 0 else 0) + 0.5 * specular;
+        let index = 0;
+        while index < ramp.len() - 1 and (index + 1.0) / ramp.len() < brightness {
+            index += 1;
+        }
+        line += ramp[index];
+    }
+    println(line);
+}

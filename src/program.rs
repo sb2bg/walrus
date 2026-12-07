@@ -290,6 +290,26 @@ fn parse_with_prelude(
     Ok(inject_core_prelude(ast))
 }
 
+/// Run `source` as a whole program, named `filename` in its errors: for
+/// hosts that have the text rather than a file, such as the playground.
+pub fn run_source(filename: &str, source: &str) -> ProgramResult {
+    let source = OwnedSourceRef::new_in(SourceMap::new(), source.to_string(), filename.to_string());
+    let source_ref = SourceRef::from(&source);
+    let (ast, _) = parse_with_prelude(&ProgramParser::new(), &source_ref)?;
+    let mut heap = ValueHolder::new();
+    let code = compile(ast, source_ref.clone(), &mut heap, false)?;
+    VM::new(source_ref, code, heap).run()
+}
+
+/// Parse and compile `source` without running it: the errors found before a
+/// program runs, such as a name that is not defined.
+pub fn check_source(filename: &str, source: &str) -> WalrusResult<()> {
+    let source = OwnedSourceRef::new_in(SourceMap::new(), source.to_string(), filename.to_string());
+    let source_ref = SourceRef::from(&source);
+    let (ast, _) = parse_with_prelude(&ProgramParser::new(), &source_ref)?;
+    compile(ast, source_ref, &mut ValueHolder::new(), false).map(|_| ())
+}
+
 /// Compile a top-level program or module, ending it with `return void`.
 fn compile(
     ast: Node,

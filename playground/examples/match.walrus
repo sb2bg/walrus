@@ -1,0 +1,65 @@
+// `match` compares a value with each arm's patterns in turn: values,
+// ranges, several patterns separated by commas, and `_` for anything.
+// It works as a statement and as an expression.
+
+fn fizzbuzz : n {
+    return match 0 {
+        n % 15 => "FizzBuzz",
+        n % 3 => "Fizz",
+        n % 5 => "Buzz",
+        _ => core.str(n),
+    };
+}
+
+println([1, 2, 3, 4, 5, 6, 10, 15].map(fizzbuzz).join(" "));
+
+fn describe : temp {
+    return match temp {
+        ..0 => "freezing",
+        0..10 => "cold",
+        10..20 => "mild",
+        20..30 => "warm",
+        _ => "hot",
+    };
+}
+
+for t in [-5, 3, 14, 22, 35] {
+    println(f"{t}°C is {describe(t)}");
+}
+
+// As a statement, an arm can be a block or a simple statement.
+let vowels = 0;
+let others = 0;
+for c in "the quick brown walrus".chars() {
+    match c {
+        "a", "e", "i", "o", "u" => vowels += 1,
+        " " => continue,
+        _ => {
+            others += 1;
+        }
+    }
+}
+println(f"{vowels} vowels, {others} consonants");
+
+// A tiny stack machine
+fn run : program {
+    let stack = [];
+    for op in program.split(" ") {
+        match op {
+            "+" => stack.push(stack.pop() + stack.pop()),
+            "*" => stack.push(stack.pop() * stack.pop()),
+            "dup" => stack.push(stack.last()),
+            "swap" => {
+                let a = stack.pop();
+                let b = stack.pop();
+                stack.push(a);
+                stack.push(b);
+            }
+            _ => stack.push(op.to_int()),
+        }
+    }
+    return stack;
+}
+
+println(run("2 3 + dup *"));
+println(run("1 2 swap"));

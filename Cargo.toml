@@ -39,19 +39,15 @@ snailquote = "0.3.1"
 float-ord = "0.3.2"
 hashbrown = { version = "0.16", default-features = false }
 once_cell = "1.17.0"
-mimalloc = { version = "0.1.34", default-features = false }
 dhat = { version = "0.3.2", optional = true }
 smallvec = { version = "1.13", features = ["union"] }
 rustc-hash = "2"
-rand = "0.9"
-tokio = { version = "1.43.0", features = ["io-std", "macros", "rt-multi-thread", "sync"] }
-tower-lsp = "0.20.0"
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 hyper = { version = "1.6", default-features = false, features = ["http1", "server"] }
 httparse = "1.10"
-mio = { version = "1", features = ["os-poll", "net"] }
 url = "2.5"
 regex = "1"
 
@@ -64,6 +60,16 @@ cranelift-jit = { version = "0.112", optional = true, features = ["selinux-fix"]
 cranelift-module = { version = "0.112", optional = true }
 cranelift-native = { version = "0.112", optional = true }
 target-lexicon = { version = "0.12", optional = true }
+
+# Not built for WebAssembly (the playground): the allocator, the event loop
+# behind std/net and std/http, and the language server's runtime.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+mio = { version = "1", features = ["os-poll", "net"] }
+tokio = { version = "1.43.0", features = ["io-std", "macros", "rt-multi-thread", "sync"] }
+tower-lsp = "0.20.0"
+# Seeding from the OS; the playground seeds from the page instead.
+rand = { version = "0.9", features = ["os_rng"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

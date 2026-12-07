@@ -1,0 +1,31 @@
+// Welcome to the Walrus playground! 🦭
+//
+// Edit this code and press Run (or Ctrl+Enter). Hover over a name to see
+// what it is, and pick another example from the menu above.
+
+fn greet : name {
+    return f"Hello, {name}!";
+}
+
+println(greet("world"));
+
+// Lists, dicts and tuples
+let animals = ["walrus", "seal", "orca", "puffin"];
+let lengths = {};
+for animal in animals {
+    lengths[animal] = animal.len();
+}
+println(lengths);
+
+// Built-in methods take functions; `: x { ... }` is an anonymous function.
+let loud = animals.map(: a { return a.upper(); });
+println(loud.join(", "));
+
+let long_names = animals.filter(: a { return a.len() > 4; });
+println(f"{long_names.len()} names have more than 4 letters: {long_names}");
+
+// Ranges and conditional expressions
+for n in 1..6 {
+    let kind = "even" if n % 2 == 0 else "odd";
+    println(f"{n} is {kind}");
+}

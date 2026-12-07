@@ -1,0 +1,5 @@
+[env]
+# mimalloc (the global allocator) commits its arenas eagerly on Linux by
+# default, which adds about 5 MB to every run and a third to peak memory.
+# Commit them as they are used instead. mimalloc is the only C code built.
+CFLAGS = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0"

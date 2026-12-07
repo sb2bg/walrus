@@ -1,6 +1,8 @@
 //! The async scheduler: task creation, polling, suspension and channels.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::host::Instant;
 
 use rustc_hash::FxHashSet;
 

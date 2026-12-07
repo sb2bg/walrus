@@ -22,17 +22,14 @@ use tower_lsp::lsp_types::{
     SemanticTokensResult,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
+use walrus::lsp_hover::{
+    self, KEYWORDS, definition_at_offset, definition_signature, identifier_at_offset, keyword_docs,
+};
 use walrus::lsp_support::{
     Analysis, Definition, DiagnosticSeverity as WalrusDiagnosticSeverity, OperatorTarget,
     OperatorUse, ParseDiagnostic, SymbolKind as WalrusSymbolKind, analyze,
 };
 use walrus::span::Span;
-
-const KEYWORDS: &[&str] = &[
-    "let", "fn", "struct", "return", "if", "else", "match", "while", "for", "in", "break",
-    "continue", "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await",
-    "and", "or", "not", "print", "println",
-];
 
 struct BuiltinInfo {
     name: &'static str,
@@ -193,57 +190,28 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
-        if let Some(operator) = doc.analysis.operator_at_offset(offset) {
+        if let Some((identifier, span)) = identifier_at_offset(&doc.text, offset)
+            && let Some(builtin) = builtin_by_name(&identifier)
+        {
+            let markdown = format!("```walrus\n{}\n```\n\n{}", builtin.signature, builtin.docs);
             return Ok(Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: operator_hover_markdown(&doc.text, &doc.analysis, operator),
+                    value: markdown,
                 }),
-                range: Some(span_to_range(&doc.text, operator.span)),
+                range: Some(span_to_range(&doc.text, span)),
             }));
         }
 
-        if let Some((identifier, span)) = identifier_at_offset(&doc.text, offset) {
-            if let Some(keyword_docs) = keyword_docs(&identifier) {
-                let markdown = format!("```walrus\n{identifier}\n```\n\n{keyword_docs}");
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: markdown,
-                    }),
-                    range: Some(span_to_range(&doc.text, span)),
-                }));
-            }
-
-            if let Some(builtin) = builtin_by_name(&identifier) {
-                let markdown = format!("```walrus\n{}\n```\n\n{}", builtin.signature, builtin.docs);
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: markdown,
-                    }),
-                    range: Some(span_to_range(&doc.text, span)),
-                }));
-            }
-        }
-
-        let Some(definition) = definition_at_offset(&doc.analysis, offset) else {
-            return Ok(None);
-        };
-
-        let markdown = hover_markdown_for_definition(definition);
-        let range = doc
-            .analysis
-            .definition_at_offset(offset)
-            .map_or(definition.span, |def| def.span);
-
-        Ok(Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: markdown,
+        Ok(
+            lsp_hover::hover(&doc.text, &doc.analysis, offset).map(|(markdown, span)| Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: markdown,
+                }),
+                range: Some(span_to_range(&doc.text, span)),
             }),
-            range: Some(span_to_range(&doc.text, range)),
-        }))
+        )
     }
 
     async fn completion(
@@ -694,48 +662,6 @@ fn function_snippet(name: &str, params: &[impl AsRef<str>]) -> String {
     }
 }
 
-/// What hovering over an operator that calls (or may call) a struct's
-/// operator method shows.
-fn operator_hover_markdown(text: &str, analysis: &Analysis, operator: &OperatorUse) -> String {
-    let symbol = &operator.symbol;
-    let line = |span: Span| text[..span.0.min(text.len())].matches('\n').count() + 1;
-    match &operator.target {
-        OperatorTarget::Method {
-            struct_name,
-            definition,
-        } => {
-            // The method's own header, as its definition shows it.
-            let header = analysis
-                .definitions
-                .iter()
-                .find(|method| {
-                    method.name == *symbol
-                        && method.span.0 <= definition.0
-                        && definition.0 < method.span.1
-                })
-                .and_then(|method| method.detail.clone())
-                .unwrap_or_else(|| format!("fn {symbol} : self, other"));
-            format!(
-                "```walrus\n{header}\n```\n\n**Calls `{struct_name}`'s `{symbol}` method** \
-                 (line {}): its left operand is a `{struct_name}`.",
-                line(*definition)
-            )
-        }
-        OperatorTarget::Possible(candidates) => {
-            let structs = candidates
-                .iter()
-                .map(|(name, span)| format!("`{name}` (line {})", line(*span)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "**May call a struct's `{symbol}` method.** The type of its left operand is not \
-                 known here; if it is an instance of a struct that defines `{symbol}` \
-                 ({structs}), `{symbol}` calls that method."
-            )
-        }
-    }
-}
-
 /// The semantic tokens of a document: its operators that call or may call
 /// a struct's operator method, in order.
 fn semantic_tokens(text: &str, analysis: &Analysis) -> Vec<SemanticToken> {
@@ -770,56 +696,6 @@ fn semantic_tokens(text: &str, analysis: &Analysis) -> Vec<SemanticToken> {
     tokens
 }
 
-fn definition_at_offset(analysis: &Analysis, offset: usize) -> Option<&Definition> {
-    if let Some(definition) = analysis.definition_at_offset(offset) {
-        return Some(definition);
-    }
-
-    analysis
-        .reference_at_offset(offset)
-        .and_then(|reference| reference.resolved_definition)
-        .and_then(|definition_id| analysis.definition_by_id(definition_id))
-}
-
-fn hover_markdown_for_definition(definition: &Definition) -> String {
-    let mut sections = Vec::new();
-    sections.push(format!(
-        "```walrus\n{}\n```",
-        definition_signature(definition)
-    ));
-
-    if let Some(documentation) = &definition.documentation {
-        sections.push(documentation.clone());
-    }
-
-    sections.push(format!("Kind: `{}`", symbol_kind_label(definition.kind)));
-    sections.join("\n\n")
-}
-
-fn definition_signature(definition: &Definition) -> String {
-    if let Some(detail) = &definition.detail {
-        return detail.clone();
-    }
-
-    match definition.kind {
-        WalrusSymbolKind::Function | WalrusSymbolKind::Method => {
-            if definition.parameters.is_empty() {
-                format!("fn {}", definition.name)
-            } else {
-                format!(
-                    "fn {} : {}",
-                    definition.name,
-                    definition.parameters.join(", ")
-                )
-            }
-        }
-        WalrusSymbolKind::Struct => format!("struct {}", definition.name),
-        WalrusSymbolKind::Variable => format!("let {}", definition.name),
-        WalrusSymbolKind::Parameter => format!("parameter {}", definition.name),
-        WalrusSymbolKind::Module => definition.name.clone(),
-    }
-}
-
 fn documentation_from_text(text: &str) -> Documentation {
     Documentation::MarkupContent(MarkupContent {
         kind: MarkupKind::Markdown,
@@ -829,41 +705,6 @@ fn documentation_from_text(text: &str) -> Documentation {
 
 fn builtin_by_name(name: &str) -> Option<&'static BuiltinInfo> {
     BUILTINS.iter().find(|builtin| builtin.name == name)
-}
-
-fn keyword_docs(keyword: &str) -> Option<&'static str> {
-    match keyword {
-        "let" => Some("Declares a variable in the current scope."),
-        "fn" => Some("Declares a function."),
-        "async" => Some("Declares an asynchronous function that returns a task when called."),
-        "await" => Some("Waits for a task to complete and yields its result."),
-        "struct" => Some("Declares a struct type."),
-        "return" => Some("Returns a value from a function, or `void` with a bare `return;`."),
-        "if" => Some("Conditional branch."),
-        "else" => Some("Fallback branch for an `if` block."),
-        "match" => Some(
-            "Runs the first arm whose pattern matches a value: `1, 2 => { ... }`, a range `0..10 => value,`, or `_ => value,` for anything else. As an expression, gives the matching arm's value, or `void`.",
-        ),
-        "while" => Some("Loops while a condition is true."),
-        "for" => Some("Iterates over a range or iterable."),
-        "in" => Some("Used by `for` loops to denote the source iterable."),
-        "break" => Some("Exits the nearest loop."),
-        "continue" => Some("Skips to the next loop iteration."),
-        "import" => Some("Imports a module or package."),
-        "as" => Some("Renames an imported module binding."),
-        "try" => Some("Starts an exception handling block."),
-        "catch" => Some("Handles a thrown value from `try`."),
-        "throw" => Some("Raises an exception value."),
-        "and" => Some("Logical AND operator."),
-        "or" => Some("Logical OR operator."),
-        "not" => Some("Logical NOT operator."),
-        "true" => Some("Boolean true literal."),
-        "false" => Some("Boolean false literal."),
-        "void" => Some("Void literal value."),
-        "print" => Some("Prints a value without a newline."),
-        "println" => Some("Prints a value with a newline."),
-        _ => None,
-    }
 }
 
 fn is_valid_identifier(identifier: &str) -> bool {
@@ -898,17 +739,6 @@ fn symbol_kind(kind: WalrusSymbolKind) -> LspSymbolKind {
         WalrusSymbolKind::Variable => LspSymbolKind::VARIABLE,
         WalrusSymbolKind::Parameter => LspSymbolKind::VARIABLE,
         WalrusSymbolKind::Module => LspSymbolKind::MODULE,
-    }
-}
-
-fn symbol_kind_label(kind: WalrusSymbolKind) -> &'static str {
-    match kind {
-        WalrusSymbolKind::Function => "function",
-        WalrusSymbolKind::Method => "method",
-        WalrusSymbolKind::Struct => "struct",
-        WalrusSymbolKind::Variable => "variable",
-        WalrusSymbolKind::Parameter => "parameter",
-        WalrusSymbolKind::Module => "module",
     }
 }
 
@@ -990,40 +820,6 @@ fn line_starts(text: &str) -> Vec<usize> {
         }
     }
     starts
-}
-
-fn identifier_at_offset(text: &str, offset: usize) -> Option<(String, Span)> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let mut index = offset.min(bytes.len().saturating_sub(1));
-    if !is_ident_char(bytes[index]) {
-        if index == 0 || !is_ident_char(bytes[index - 1]) {
-            return None;
-        }
-        index -= 1;
-    }
-
-    let mut start = index;
-    while start > 0 && is_ident_char(bytes[start - 1]) {
-        start -= 1;
-    }
-
-    let mut end = index + 1;
-    while end < bytes.len() && is_ident_char(bytes[end]) {
-        end += 1;
-    }
-
-    if !is_ident_start(bytes[start]) {
-        return None;
-    }
-
-    Some((
-        String::from_utf8_lossy(&bytes[start..end]).to_string(),
-        Span::unknown(start, end),
-    ))
 }
 
 fn is_ident_char(byte: u8) -> bool {

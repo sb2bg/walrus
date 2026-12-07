@@ -705,6 +705,13 @@ impl WalrusDiagnostic {
         }
     }
 
+    /// The byte range of the source the error is mainly about, if any.
+    pub fn primary_span(&self) -> Option<(usize, usize)> {
+        self.labels
+            .first()
+            .map(|label| (label.span.0, label.span.1))
+    }
+
     pub fn write<W: Write>(&self, mut writer: W) -> io::Result<()> {
         let Some(source) = &self.source else {
             writeln!(writer, "Error: {}", self.message)?;

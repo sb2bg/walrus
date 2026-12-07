@@ -8,6 +8,7 @@ use rand::rngs::StdRng;
 mod http;
 mod io;
 mod math;
+#[cfg_attr(target_arch = "wasm32", path = "net_wasm.rs")]
 mod net;
 mod sys;
 
@@ -42,8 +43,27 @@ struct FileTable {
     next_handle: i64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn new_rng() -> StdRng {
     StdRng::from_os_rng()
+}
+
+/// The seed for a WebAssembly build's random numbers, which has no OS
+/// source of entropy: the host sets it (see [`set_random_seed`]).
+#[cfg(target_arch = "wasm32")]
+static RANDOM_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_arch = "wasm32")]
+fn new_rng() -> StdRng {
+    StdRng::seed_from_u64(RANDOM_SEED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Seed the random numbers of a WebAssembly build, and reseed the current
+/// thread's generator.
+#[cfg(target_arch = "wasm32")]
+pub fn set_random_seed(seed: u64) {
+    RANDOM_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+    RNG_STATE.with(|rng| *rng.borrow_mut() = new_rng());
 }
 
 impl FileTable {

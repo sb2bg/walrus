@@ -1,0 +1,66 @@
+// Structs with operator methods. Hover over a `+` or `*` below: the
+// playground shows which method it calls.
+
+struct Complex : re, im {
+    fn + : self, o {
+        return Complex(self.re + o.re, self.im + o.im);
+    }
+
+    fn - : self, o {
+        return Complex(self.re - o.re, self.im - o.im);
+    }
+
+    fn * : self, o {
+        return Complex(self.re * o.re - self.im * o.im, self.re * o.im + self.im * o.re);
+    }
+
+    fn abs : self {
+        return (self.re * self.re + self.im * self.im) ** 0.5;
+    }
+
+    fn show : self {
+        let sign = "+" if self.im >= 0 else "-";
+        let im = self.im if self.im >= 0 else -self.im;
+        return f"{self.re} {sign} {im}i";
+    }
+
+    // A static method: no `self`
+    fn i {
+        return Complex(0, 1);
+    }
+}
+
+let a = Complex(3, 4);
+let b = Complex(1, -2);
+let sum = a + b;
+let difference = a - b;
+let product = a * b;
+let i_squared = Complex.i() * Complex.i();
+
+println(f"a       = {a.show()}");
+println(f"b       = {b.show()}");
+println(f"a + b   = {sum.show()}");
+println(f"a - b   = {difference.show()}");
+println(f"a * b   = {product.show()}");
+println(f"|a|     = {a.abs()}");
+println(f"i * i   = {i_squared.show()}");
+
+// Compound assignment uses the same methods.
+let z = Complex(1, 1);
+for _ in 0..4 {
+    z *= Complex(1, 1);
+}
+println(f"(1+i)^5 = {z.show()}");
+
+// Operators work with anything that has the method, so a function written
+// for numbers works for complex numbers too.
+fn power : x, n {
+    let result = x;
+    for _ in 1..n {
+        result = result * x;
+    }
+    return result;
+}
+
+println(power(2, 10));
+println(power(Complex(0, 1), 3).show());

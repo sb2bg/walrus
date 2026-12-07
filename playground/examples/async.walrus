@@ -1,0 +1,44 @@
+// Async functions return tasks; `await` suspends until a task finishes.
+// Tasks run cooperatively and talk through channels.
+
+import "std/async" as asyncx;
+
+async fn worker : name, delay_ms, tx {
+    for i in 1..4 {
+        await asyncx.sleep(delay_ms);
+        asyncx.send(tx, f"{name} finished job {i}");
+    }
+    return f"{name} done";
+}
+
+let ends = asyncx.channel();
+let tx = ends[0];
+let rx = ends[1];
+
+let tasks = [
+    asyncx.spawn(worker, ["fast", 20, tx]),
+    asyncx.spawn(worker, ["slow", 45, tx]),
+];
+
+// The messages arrive interleaved, in the order the jobs finish.
+for _ in 0..6 {
+    println(await asyncx.recv(rx));
+}
+
+println(await asyncx.gather(tasks));
+
+// race: the first task to finish wins
+async fn after : ms, value {
+    await asyncx.sleep(ms);
+    return value;
+}
+
+let winner = await asyncx.race([after(60, "tortoise"), after(10, "hare")]);
+println(f"winner: {winner}");
+
+// timeout: give up on a task that takes too long
+try {
+    await asyncx.timeout(after(500, "too late"), 30);
+} catch e {
+    println(f"timed out: {e}");
+}

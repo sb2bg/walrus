@@ -1,0 +1,129 @@
+// A calculator: a tokenizer, a recursive-descent parser and an evaluator,
+// with errors reported through `throw` and `try`/`catch`.
+
+fn tokenize : src {
+    let tokens = [];
+    let i = 0;
+    while i < src.len() {
+        let c = src[i];
+        if c == " " {
+            i += 1;
+        } else if "0123456789.".contains(c) {
+            let start = i;
+            while i < src.len() and "0123456789.".contains(src[i]) {
+                i += 1;
+            }
+            tokens.push(src.slice(start, i).to_float());
+        } else if "+-*/^()".contains(c) {
+            tokens.push(c);
+            i += 1;
+        } else {
+            throw f"unexpected character '{c}' at {i}";
+        }
+    }
+    return tokens;
+}
+
+struct Parser : tokens {
+    fn init : self {
+        self.pos = 0;
+    }
+
+    fn peek : self {
+        return self.tokens[self.pos] if self.pos < self.tokens.len() else void;
+    }
+
+    fn next : self {
+        let token = self.peek();
+        self.pos += 1;
+        return token;
+    }
+
+    // expr := term (("+" | "-") term)*
+    fn expr : self {
+        let value = self.term();
+        while self.peek() == "+" or self.peek() == "-" {
+            let op = self.next();
+            let rhs = self.term();
+            value = value + rhs if op == "+" else value - rhs;
+        }
+        return value;
+    }
+
+    // term := power (("*" | "/") power)*
+    fn term : self {
+        let value = self.power();
+        while self.peek() == "*" or self.peek() == "/" {
+            let op = self.next();
+            let rhs = self.power();
+            if op == "/" and rhs == 0 {
+                throw "division by zero";
+            }
+            value = value * rhs if op == "*" else value / rhs;
+        }
+        return value;
+    }
+
+    // power := unary ("^" power)?
+    fn power : self {
+        let base = self.unary();
+        if self.peek() == "^" {
+            self.next();
+            return base ** self.power();
+        }
+        return base;
+    }
+
+    // unary := "-" unary | atom
+    fn unary : self {
+        if self.peek() == "-" {
+            self.next();
+            return -self.unary();
+        }
+        return self.atom();
+    }
+
+    // atom := number | "(" expr ")"
+    fn atom : self {
+        let token = self.next();
+        if token == "(" {
+            let value = self.expr();
+            if self.next() != ")" {
+                throw "missing ')'";
+            }
+            return value;
+        }
+        if core.type(token) != "float" {
+            throw f"expected a number, found {token}";
+        }
+        return token;
+    }
+}
+
+fn calculate : src {
+    let parser = Parser(tokenize(src));
+    let value = parser.expr();
+    if parser.peek() != void {
+        throw f"unexpected '{parser.peek()}'";
+    }
+    return value;
+}
+
+let inputs = [
+    "1 + 2 * 3",
+    "(1 + 2) * 3",
+    "2 ^ 3 ^ 2",
+    "-(4 - 6) * 2.5",
+    "10 / (5 - 5)",
+    "3 + * 4",
+    "7 % 2",
+    "(1 + 2",
+];
+
+for src in inputs {
+    try {
+        println(f"{src.pad_right(16)} = {calculate(src)}");
+    } catch e {
+        println(f"{src.pad_right(16)} ! {e}");
+    }
+}

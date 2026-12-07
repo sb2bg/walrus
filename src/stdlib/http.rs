@@ -1,3 +1,7 @@
+// Reading requests from sockets is unused where there are no sockets
+// (WebAssembly).
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::fmt::Write as FmtWrite;
 
 use hyper::http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};

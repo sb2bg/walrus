@@ -1,0 +1,76 @@
+// Carve a random maze with a depth-first search, then find the shortest
+// path through it with a breadth-first search. Run it again for a new maze.
+
+import "std/math";
+
+let w = 21;
+let h = 9;
+let rows = h * 2 + 1;
+let cols = w * 2 + 1;
+let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+// The maze is a grid of characters; cell (x, y) sits at (2x + 1, 2y + 1).
+let grid = [];
+for _ in 0..rows {
+    grid.push("#".repeat(cols).chars());
+}
+
+// Depth-first carving from the top-left cell
+let visited = {0: true};
+let stack = [(0, 0)];
+grid[1][1] = " ";
+while not stack.is_empty() {
+    let x = stack.last()[0];
+    let y = stack.last()[1];
+    let options = dirs.filter(: d {
+        let nx = x + d[0];
+        let ny = y + d[1];
+        return 0 <= nx and nx < w and 0 <= ny and ny < h and not visited.contains(ny * w + nx);
+    });
+    if options.is_empty() {
+        stack.pop();
+        continue;
+    }
+    let d = options[math.rand_int(0, options.len() - 1)];
+    let nx = x + d[0];
+    let ny = y + d[1];
+    visited[ny * w + nx] = true;
+    grid[y * 2 + 1 + d[1]][x * 2 + 1 + d[0]] = " ";
+    grid[ny * 2 + 1][nx * 2 + 1] = " ";
+    stack.push((nx, ny));
+}
+
+// Breadth-first search over grid squares, keyed by row * cols + col
+let start = 1 * cols + 1;
+let goal = (rows - 2) * cols + (cols - 2);
+let came_from = {start: -1};
+let queue = [start];
+let head = 0;
+while head < queue.len() {
+    let here = queue[head];
+    head += 1;
+    if here == goal {
+        break;
+    }
+    for d in dirs {
+        let next = here + d[1] * cols + d[0];
+        if grid[next / cols][next % cols] == " " and not came_from.contains(next) {
+            came_from[next] = here;
+            queue.push(next);
+        }
+    }
+}
+
+// Walk back along the path
+let steps = 0;
+let here = goal;
+while here != -1 {
+    grid[here / cols][here % cols] = "•";
+    here = came_from[here];
+    steps += 1;
+}
+
+for row in grid {
+    println(row.join("").replace("#", "█"));
+}
+println(f"path: {steps} steps; the search looked at {queue.len()} squares");

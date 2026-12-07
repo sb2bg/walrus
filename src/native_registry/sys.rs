@@ -69,5 +69,6 @@ fn native_cwd(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Val
 
 fn native_exit(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let code = vm.value_to_int(args[0], span)?;
-    std::process::exit(code as i32);
+    crate::host::flush_output();
+    crate::host::exit(code as i32);
 }
