@@ -1,13 +1,13 @@
 use crate::WalrusResult;
-use crate::arenas::HeapValue;
-use crate::error::WalrusError;
+use crate::arenas::{HeapValue, TaskKey};
 use crate::function::NativeFunction;
 use crate::span::Span;
 use crate::value::Value;
 use crate::vm::VM;
 
 use super::helpers::{
-    non_negative_millis, task_key_from_value, value_sequence, value_sequence_or_void,
+    non_negative_millis, task_key_from_value, type_mismatch_error, value_sequence,
+    value_sequence_or_void,
 };
 use super::{NativeSpec, define_native_spec};
 
@@ -142,109 +142,58 @@ fn native_async_timeout(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusRe
     Ok(vm.create_timeout_task(task_key, timeout_ms))
 }
 
+/// The tasks in a list or tuple of tasks.
+fn task_list(vm: &VM<'_>, value: Value, span: Span) -> WalrusResult<Vec<TaskKey>> {
+    value_sequence(vm, value, span)?
+        .into_iter()
+        .map(|item| task_key_from_value(vm, item, span))
+        .collect()
+}
+
 fn native_async_gather(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let items = value_sequence(vm, args[0], span)?;
-    let mut tasks = Vec::with_capacity(items.len());
-    for value in items {
-        match value {
-            Value::Task(task_key) => tasks.push(task_key),
-            other => {
-                return Err(WalrusError::TypeMismatch {
-                    expected: "task".to_string(),
-                    found: other.get_type().to_string(),
-                    context: vm.source_ref().error_context(span),
-                });
-            }
-        }
-    }
+    let tasks = task_list(vm, args[0], span)?;
     Ok(vm.create_gather_task(tasks))
 }
 
 fn native_async_race(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let items = value_sequence(vm, args[0], span)?;
-    let mut tasks = Vec::with_capacity(items.len());
-    for value in items {
-        match value {
-            Value::Task(task_key) => tasks.push(task_key),
-            other => {
-                return Err(WalrusError::TypeMismatch {
-                    expected: "task".to_string(),
-                    found: other.get_type().to_string(),
-                    context: vm.source_ref().error_context(span),
-                });
-            }
-        }
-    }
+    let tasks = task_list(vm, args[0], span)?;
     Ok(vm.create_race_task(tasks))
 }
 
 fn native_async_all_settled(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let items = value_sequence(vm, args[0], span)?;
-    let mut tasks = Vec::with_capacity(items.len());
-    for value in items {
-        match value {
-            Value::Task(task_key) => tasks.push(task_key),
-            other => {
-                return Err(WalrusError::TypeMismatch {
-                    expected: "task".to_string(),
-                    found: other.get_type().to_string(),
-                    context: vm.source_ref().error_context(span),
-                });
-            }
-        }
-    }
+    let tasks = task_list(vm, args[0], span)?;
     Ok(vm.create_all_settled_task(tasks))
 }
 
 fn native_async_channel(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
-    let (sender, receiver) = vm.create_user_channel();
-    let list = vm
+    let (sender, receiver) = vm.get_heap_mut().create_channel();
+    Ok(vm
         .get_heap_mut()
-        .push(HeapValue::List(vec![sender, receiver]));
-    Ok(list)
+        .push(HeapValue::List(vec![sender, receiver])))
 }
 
 fn native_async_send(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let sender_key = match args[0] {
-        Value::Dict(key) => key,
-        other => {
-            return Err(WalrusError::TypeMismatch {
-                expected: "channel sender".to_string(),
-                found: other.get_type().to_string(),
-                context: vm.source_ref().error_context(span),
-            });
-        }
+    let Value::Sender(channel) = args[0] else {
+        return Err(type_mismatch_error(vm, "channel sender", args[0], span));
     };
-    let value = args[1];
-    Ok(Value::Bool(vm.channel_send(sender_key, value)?))
+    Ok(Value::bool(
+        vm.get_heap_mut().channel_send(channel, args[1])?,
+    ))
 }
 
 fn native_async_recv(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let receiver_key = match args[0] {
-        Value::Dict(key) => key,
-        other => {
-            return Err(WalrusError::TypeMismatch {
-                expected: "channel receiver".to_string(),
-                found: other.get_type().to_string(),
-                context: vm.source_ref().error_context(span),
-            });
-        }
+    let Value::Receiver(channel) = args[0] else {
+        return Err(type_mismatch_error(vm, "channel receiver", args[0], span));
     };
-    Ok(vm.channel_recv(receiver_key)?)
+    vm.channel_recv(channel)
 }
 
 fn native_async_close(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let endpoint_key = match args[0] {
-        Value::Dict(key) => key,
-        other => {
-            return Err(WalrusError::TypeMismatch {
-                expected: "channel endpoint".to_string(),
-                found: other.get_type().to_string(),
-                context: vm.source_ref().error_context(span),
-            });
-        }
+    let (Value::Sender(channel) | Value::Receiver(channel)) = args[0] else {
+        return Err(type_mismatch_error(vm, "channel endpoint", args[0], span));
     };
-    Ok(Value::Bool(vm.channel_close(endpoint_key)?))
+    vm.get_heap_mut().channel_close(channel)?;
+    Ok(Value::bool(true))
 }
 
 fn native_async_status(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -255,15 +204,15 @@ fn native_async_status(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusRes
 
 fn native_async_cancel(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let task_key = task_key_from_value(vm, args[0], span)?;
-    Ok(Value::Bool(vm.cancel_task(task_key)?))
+    Ok(Value::bool(vm.cancel_task(task_key)?))
 }
 
 fn native_async_cancelled(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let task_key = task_key_from_value(vm, args[0], span)?;
-    Ok(Value::Bool(vm.task_is_cancelled(task_key)?))
+    Ok(Value::bool(vm.task_is_cancelled(task_key)?))
 }
 
-fn native_async_yield(vm: &mut VM<'_>, _args: &[Value], span: Span) -> WalrusResult<Value> {
-    vm.run_queued_tasks(span)?;
+fn native_async_yield(vm: &mut VM<'_>, _args: &[Value], _span: Span) -> WalrusResult<Value> {
+    vm.run_queued_tasks()?;
     Ok(Value::Void)
 }

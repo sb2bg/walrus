@@ -1,6 +1,10 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
+//! Running Walrus source: whole programs, imported modules and the REPL.
+//!
+//! A program owns one heap ([`ValueHolder`]). Compiling interns constants into
+//! it, the VM takes it over to run, and imported modules run on it in nested
+//! VMs (see [`run_module`]), so every value a program sees lives in one heap
+//! and is managed by one collector.
+
 use std::fs;
 use std::io::{BufRead, Write, stdout};
 use std::path::{Path, PathBuf};
@@ -9,7 +13,7 @@ use lalrpop_util::ParseError;
 use log::debug;
 
 use crate::WalrusResult;
-use crate::arenas::{DictKey, HeapValue, with_arena, with_arena_mut};
+use crate::arenas::{DictKey, HeapValue, ValueHolder};
 use crate::ast::{Node, NodeKind};
 use crate::error::{ErrorContext, WalrusError, parser_err_mapper, preprocess_fstrings_for_lexer};
 use crate::grammar::ProgramParser;
@@ -19,12 +23,7 @@ use crate::span::Span;
 use crate::value::Value;
 use crate::vm::VM;
 use crate::vm::compiler::BytecodeEmitter;
-
-// Thread-local set to track modules currently being loaded (for circular import detection)
-thread_local! {
-    static LOADING_MODULES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    static MODULE_CACHE: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
-}
+use crate::vm::instruction_set::InstructionSet;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Opts {
@@ -32,17 +31,59 @@ pub enum Opts {
     Disassemble,
 }
 
-/// Options for JIT profiling and runtime configuration
-#[derive(Debug, Clone, Copy, Default)]
+/// Runtime options for profiling, the JIT and the debugger.
+#[derive(Debug, Clone, Copy)]
 pub struct JitOpts {
-    /// Whether to show JIT profiling statistics after execution
+    /// Print profiling statistics after execution.
     pub show_stats: bool,
-    /// Whether to disable JIT profiling entirely
+    /// Disable profiling entirely.
     pub disable_profiling: bool,
-    /// Whether to enable JIT compilation (requires "jit" feature)
+    /// Compile hot code to native code (the default; without the `jit`
+    /// feature it has no effect).
     pub enable_jit: bool,
-    /// Whether to enable the interactive debugger
+    /// Run under the interactive debugger.
     pub enable_debugger: bool,
+}
+
+impl Default for JitOpts {
+    fn default() -> Self {
+        Self {
+            show_stats: false,
+            disable_profiling: false,
+            enable_jit: true,
+            enable_debugger: false,
+        }
+    }
+}
+
+impl JitOpts {
+    fn profiling_enabled(&self) -> bool {
+        !self.disable_profiling && self.show_stats
+    }
+
+    fn configure(&self, vm: &mut VM) {
+        vm.set_profiling(self.profiling_enabled());
+        if self.enable_debugger {
+            vm.enable_debugger();
+        }
+        #[cfg(feature = "jit")]
+        vm.set_jit_enabled(self.enable_jit);
+    }
+
+    fn report(&self, vm: &VM) {
+        if !self.show_stats {
+            return;
+        }
+        eprintln!("\n{}", vm.hotspot_stats());
+        let profile = vm.type_profile();
+        if !profile.is_empty() {
+            eprintln!("Type Profile: {} locations observed", profile.len());
+        }
+        #[cfg(feature = "jit")]
+        if let Some(jit_stats) = vm.jit_stats() {
+            eprintln!("{jit_stats}");
+        }
+    }
 }
 
 pub struct Program {
@@ -51,26 +92,6 @@ pub struct Program {
     parser: ProgramParser,
     opts: Opts,
     jit_opts: JitOpts,
-}
-
-enum ResolvedImport {
-    Std(String),
-    File(PathBuf),
-}
-
-struct PreludeInjection {
-    ast: Node,
-    inserted_core: bool,
-}
-
-struct ReplState {
-    module_key: DictKey,
-    global_names: Vec<String>,
-}
-
-enum ReplParseOutcome {
-    Complete(Node),
-    Incomplete,
 }
 
 pub type ProgramResult = WalrusResult<Value>;
@@ -85,36 +106,26 @@ impl Program {
         parser: Option<ProgramParser>,
         opts: Opts,
         jit_opts: JitOpts,
-    ) -> Result<Self, WalrusError> {
-        Self::new_with_source_map(file, parser, opts, jit_opts, SourceMap::new())
-    }
-
-    fn new_with_source_map(
-        file: Option<PathBuf>,
-        parser: Option<ProgramParser>,
-        opts: Opts,
-        jit_opts: JitOpts,
-        source_map: SourceMap,
-    ) -> Result<Self, WalrusError> {
-        let source_ref = match file {
-            Some(file) => Some(get_source(file, source_map.clone())?),
-            None => None,
-        };
+    ) -> WalrusResult<Self> {
+        let source_map = SourceMap::new();
+        let source_ref = file
+            .map(|file| read_source(file, source_map.clone()))
+            .transpose()?;
 
         Ok(Self {
             source_map,
             source_ref,
-            parser: parser.unwrap_or_else(ProgramParser::new),
+            parser: parser.unwrap_or_default(),
             opts,
             jit_opts,
         })
     }
 
     pub fn execute(&mut self) -> ProgramResult {
-        let source_ref = match &self.source_ref {
-            Some(source_ref) => SourceRef::from(source_ref),
-            None => return self.execute_repl(),
+        let Some(source_ref) = &self.source_ref else {
+            return self.execute_repl();
         };
+        let source_ref = SourceRef::from(source_ref);
 
         debug!(
             "Read {} bytes from '{}'",
@@ -122,215 +133,28 @@ impl Program {
             source_ref.filename()
         );
 
-        let parse_source = preprocess_fstrings_for_lexer(source_ref.source());
-        let ast = self
-            .parser
-            .parse(source_ref.file_id(), &parse_source)
-            .map_err(|err| parser_err_mapper(err, &source_ref))?;
-        let PreludeInjection { ast, .. } = inject_core_prelude(ast);
+        let (ast, _) = parse_with_prelude(&self.parser, &source_ref)?;
+        let mut heap = ValueHolder::new();
+        let code = compile(
+            ast,
+            source_ref.clone(),
+            &mut heap,
+            self.jit_opts.enable_debugger,
+        )?;
 
-        let result = match self.opts {
-            Opts::Compile => self.compile(ast, source_ref),
-            Opts::Disassemble => self.disassemble(ast, source_ref),
-        }?;
-
-        Ok(result)
-    }
-
-    pub fn execute_as_module(&mut self) -> ProgramResult {
-        let source_ref = match &self.source_ref {
-            Some(source_ref) => SourceRef::from(source_ref),
-            None => {
-                return Err(WalrusError::GenericError {
-                    message: "Cannot load a module without a backing file".to_string(),
-                });
+        match self.opts {
+            Opts::Disassemble => {
+                print!("{}", code.disassemble(&heap));
+                Ok(Value::Void)
             }
-        };
-
-        let parse_source = preprocess_fstrings_for_lexer(source_ref.source());
-        let ast = self
-            .parser
-            .parse(source_ref.file_id(), &parse_source)
-            .map_err(|err| parser_err_mapper(err, &source_ref))?;
-        let PreludeInjection { ast, inserted_core } = inject_core_prelude(ast);
-
-        self.compile_module(ast, source_ref, inserted_core)
-    }
-
-    fn compile(&self, ast: Node, source_ref: SourceRef) -> ProgramResult {
-        let span = *ast.span();
-        let mut emitter = BytecodeEmitter::new(source_ref.clone());
-        emitter.emit(ast)?;
-
-        // Add implicit return at the end of the program
-        emitter.emit_void(span);
-        emitter.emit_return(span);
-
-        // Build debug info if debugger is enabled
-        if self.jit_opts.enable_debugger {
-            emitter.build_debug_info();
-        }
-
-        let mut vm = VM::new(source_ref, emitter.instruction_set());
-
-        // Profiling is only useful when JIT is enabled (with jit feature) or stats are requested.
-        #[cfg(feature = "jit")]
-        let jit_requested = self.jit_opts.enable_jit;
-        #[cfg(not(feature = "jit"))]
-        let jit_requested = false;
-
-        let profiling_enabled =
-            !self.jit_opts.disable_profiling && (jit_requested || self.jit_opts.show_stats);
-        vm.set_profiling(profiling_enabled);
-
-        // Enable debugger if requested
-        if self.jit_opts.enable_debugger {
-            vm.enable_debugger();
-        }
-
-        // JIT is opt-in from the CLI.
-        #[cfg(feature = "jit")]
-        vm.set_jit_enabled(self.jit_opts.enable_jit);
-
-        let result = vm.run()?;
-
-        // Show JIT profiling stats if requested
-        if self.jit_opts.show_stats {
-            let stats = vm.hotspot_stats();
-            eprintln!("\n{}", stats);
-
-            // Show type profile summary
-            let profile = vm.type_profile();
-            if !profile.is_empty() {
-                eprintln!("Type Profile: {} locations observed", profile.len());
-            }
-
-            // Show JIT compilation stats
-            #[cfg(feature = "jit")]
-            if let Some(jit_stats) = vm.jit_stats() {
-                eprintln!("{}", jit_stats);
+            Opts::Compile => {
+                let mut vm = VM::new(source_ref, code, heap);
+                self.jit_opts.configure(&mut vm);
+                let result = vm.run()?;
+                self.jit_opts.report(&vm);
+                Ok(result)
             }
         }
-
-        Ok(result)
-    }
-
-    fn compile_repl(
-        &self,
-        ast: Node,
-        source_ref: SourceRef,
-        repl_state: &mut ReplState,
-    ) -> ProgramResult {
-        let (ast, echo_result) = prepare_repl_ast(ast);
-        let span = *ast.span();
-        let mut emitter =
-            BytecodeEmitter::new_with_globals(source_ref.clone(), &repl_state.global_names);
-        emitter.emit(ast)?;
-
-        if echo_result {
-            emitter.emit_return(span);
-        } else {
-            emitter.emit_void(span);
-            emitter.emit_return(span);
-        }
-
-        if self.jit_opts.enable_debugger {
-            emitter.build_debug_info();
-        }
-
-        let instruction_set = emitter.instruction_set();
-        let mut vm =
-            VM::new_with_module_binding(source_ref, instruction_set, repl_state.module_key)?;
-
-        #[cfg(feature = "jit")]
-        let jit_requested = self.jit_opts.enable_jit;
-        #[cfg(not(feature = "jit"))]
-        let jit_requested = false;
-
-        let profiling_enabled =
-            !self.jit_opts.disable_profiling && (jit_requested || self.jit_opts.show_stats);
-        vm.set_profiling(profiling_enabled);
-
-        if self.jit_opts.enable_debugger {
-            vm.enable_debugger();
-        }
-
-        #[cfg(feature = "jit")]
-        vm.set_jit_enabled(self.jit_opts.enable_jit);
-
-        let result = vm.run();
-        repl_state.refresh_global_names()?;
-        let result = result?;
-
-        if self.jit_opts.show_stats {
-            let stats = vm.hotspot_stats();
-            eprintln!("\n{}", stats);
-
-            let profile = vm.type_profile();
-            if !profile.is_empty() {
-                eprintln!("Type Profile: {} locations observed", profile.len());
-            }
-
-            #[cfg(feature = "jit")]
-            if let Some(jit_stats) = vm.jit_stats() {
-                eprintln!("{}", jit_stats);
-            }
-        }
-
-        Ok(result)
-    }
-
-    fn disassemble(&self, ast: Node, source_ref: SourceRef) -> ProgramResult {
-        let mut emitter = BytecodeEmitter::new(source_ref);
-        emitter.emit(ast)?;
-
-        println!("{}", emitter.instruction_set());
-
-        Ok(Value::Void)
-    }
-
-    fn disassemble_repl(
-        &self,
-        ast: Node,
-        source_ref: SourceRef,
-        repl_state: &ReplState,
-    ) -> ProgramResult {
-        let (ast, echo_result) = prepare_repl_ast(ast);
-        let span = *ast.span();
-        let mut emitter = BytecodeEmitter::new_with_globals(source_ref, &repl_state.global_names);
-        emitter.emit(ast)?;
-
-        if echo_result {
-            emitter.emit_return(span);
-        } else {
-            emitter.emit_void(span);
-            emitter.emit_return(span);
-        }
-
-        println!("{}", emitter.instruction_set());
-        Ok(Value::Void)
-    }
-
-    fn compile_module(
-        &self,
-        ast: Node,
-        source_ref: SourceRef,
-        strip_implicit_core_export: bool,
-    ) -> ProgramResult {
-        let span = *ast.span();
-        let mut emitter = BytecodeEmitter::new(source_ref.clone());
-        emitter.emit(ast)?;
-        emitter.emit_void(span);
-        emitter.emit_return(span);
-
-        let mut vm = VM::new(source_ref, emitter.instruction_set());
-
-        #[cfg(feature = "jit")]
-        vm.set_jit_enabled(self.jit_opts.enable_jit);
-
-        let _ = vm.run()?;
-        let module = vm.export_globals_as_module()?;
-        strip_implicit_core_export_from_module(module, strip_implicit_core_export)
     }
 
     fn execute_repl(&mut self) -> ProgramResult {
@@ -338,7 +162,7 @@ impl Program {
         let mut handle = stdin.lock();
         let mut input = String::new();
         let mut buffer = String::new();
-        let mut repl_state = ReplState::new()?;
+        let mut repl = ReplState::new();
 
         loop {
             prompt(!buffer.is_empty())?;
@@ -346,7 +170,7 @@ impl Program {
             input.clear();
             let read = handle
                 .read_line(&mut input)
-                .map_err(|source| WalrusError::IOError { source })?;
+                .map_err(|source| Box::new(WalrusError::IOError { source }))?;
 
             if read == 0 {
                 if !buffer.trim().is_empty() {
@@ -373,8 +197,12 @@ impl Program {
 
             buffer.push_str(&input);
 
-            let parse_outcome = match self.parse_repl_input(&buffer) {
-                Ok(outcome) => outcome,
+            let source_ref =
+                SourceRef::new_in(self.source_map.clone(), buffer.as_str(), REPL_FILENAME);
+            let ast = match parse_repl_input(&self.parser, &source_ref) {
+                Ok(Some(ast)) => ast,
+                // Incomplete input: keep reading lines into the buffer.
+                Ok(None) => continue,
                 Err(err) => {
                     eprintln!("{err}");
                     buffer.clear();
@@ -382,141 +210,197 @@ impl Program {
                 }
             };
 
-            let ReplParseOutcome::Complete(ast) = parse_outcome else {
-                continue;
-            };
-
-            let PreludeInjection { ast, .. } = inject_core_prelude(ast);
-            let source_ref =
-                SourceRef::new_in(self.source_map.clone(), buffer.as_str(), REPL_FILENAME);
-            let result = match self.opts {
-                Opts::Compile => self.compile_repl(ast, source_ref, &mut repl_state),
-                Opts::Disassemble => self.disassemble_repl(ast, source_ref, &repl_state),
-            };
-
-            match result {
-                Ok(value) if matches!(self.opts, Opts::Compile) && value != Value::Void => {
-                    println!("{}", value.stringify()?);
-                }
-                Ok(_) => {}
-                Err(err) => eprintln!("{err}"),
+            if let Err(err) = self.eval_repl_input(ast, source_ref, &mut repl) {
+                eprintln!("{err}");
             }
-
             buffer.clear();
         }
     }
 
-    fn parse_repl_input(&self, input: &str) -> Result<ReplParseOutcome, WalrusError> {
-        let parse_source = preprocess_fstrings_for_lexer(input);
-        let source_ref = SourceRef::new_in(self.source_map.clone(), input, REPL_FILENAME);
-        match self.parser.parse(source_ref.file_id(), &parse_source) {
-            Ok(ast) => Ok(ReplParseOutcome::Complete(ast)),
-            Err(err) if parser_err_is_incomplete(&err) => Ok(ReplParseOutcome::Incomplete),
-            Err(err) => Err(parser_err_mapper(err, &source_ref)),
+    /// Compile and run (or disassemble) one complete REPL input, printing the
+    /// value of a trailing expression.
+    fn eval_repl_input(
+        &self,
+        ast: Node,
+        source_ref: SourceRef,
+        repl: &mut ReplState,
+    ) -> WalrusResult<()> {
+        // The first input imports `core`; later ones see it as a global.
+        let ast = if repl.global_names.iter().any(|name| name == "core") {
+            ast
+        } else {
+            inject_core_prelude(ast).0
+        };
+        let (ast, echo_result) = prepare_repl_ast(ast);
+        let span = *ast.span();
+
+        let mut emitter = BytecodeEmitter::new_with_globals(
+            source_ref.clone(),
+            &mut repl.heap,
+            &repl.global_names,
+        );
+        emitter.emit(ast)?;
+        if !echo_result {
+            emitter.emit_void(span);
         }
+        emitter.emit_return(span);
+        if self.jit_opts.enable_debugger {
+            emitter.enable_debug_info();
+        }
+        let code = emitter.instruction_set();
+
+        if let Opts::Disassemble = self.opts {
+            print!("{}", code.disassemble(&repl.heap));
+            return Ok(());
+        }
+
+        let heap = std::mem::take(&mut repl.heap);
+        let mut vm = VM::new(source_ref, code, heap);
+        self.jit_opts.configure(&mut vm);
+        let result = vm
+            .bind_main_to_module(repl.module_key)
+            .and_then(|()| vm.run());
+        if result.is_ok() {
+            self.jit_opts.report(&vm);
+        }
+        // The module keeps each global in the slot of its index, so later
+        // inputs number them the same way.
+        repl.global_names = vm.global_names().to_vec();
+        repl.heap = vm.into_heap();
+
+        let value = result?;
+        if value != Value::Void {
+            println!("{}", repl.heap.stringify(value)?);
+        }
+        Ok(())
     }
 }
 
-pub fn load_module_for_vm(
-    module_name: &str,
-    importer_filename: &str,
+/// Parse a source file and add the implicit `import "std/core" as core`.
+/// Also returns whether the import was added (so a module can avoid
+/// exporting it).
+fn parse_with_prelude(
+    parser: &ProgramParser,
+    source_ref: &SourceRef,
+) -> WalrusResult<(Node, bool)> {
+    let parse_source = preprocess_fstrings_for_lexer(source_ref.source());
+    let ast = parser
+        .parse(source_ref.file_id(), &parse_source)
+        .map_err(|err| parser_err_mapper(err, source_ref))?;
+    Ok(inject_core_prelude(ast))
+}
+
+/// Compile a top-level program or module, ending it with `return void`.
+fn compile(
+    ast: Node,
+    source_ref: SourceRef,
+    heap: &mut ValueHolder,
+    debug_info: bool,
+) -> WalrusResult<InstructionSet> {
+    let span = *ast.span();
+    let mut emitter = BytecodeEmitter::new(source_ref, heap);
+    emitter.emit(ast)?;
+    emitter.emit_void(span);
+    emitter.emit_return(span);
+    if debug_info {
+        emitter.enable_debug_info();
+    }
+    Ok(emitter.instruction_set())
+}
+
+/// Run the module at `path` on `heap` and return its exports, giving the heap
+/// back on every path. `roots` are the values the importing VM keeps alive:
+/// they stay rooted while the module runs.
+pub(crate) fn run_module(
+    path: PathBuf,
     source_map: SourceMap,
-) -> ProgramResult {
-    load_module(
-        module_name,
-        importer_filename,
-        JitOpts::default(),
-        source_map,
-    )
+    heap: ValueHolder,
+    roots: Vec<Value>,
+) -> (ProgramResult, ValueHolder) {
+    match read_source(path, source_map) {
+        Ok(source) => run_module_source(&source, heap, roots),
+        Err(err) => (Err(err), heap),
+    }
 }
 
-pub fn cached_module_roots() -> Vec<Value> {
-    MODULE_CACHE.with(|cache| cache.borrow().values().copied().collect())
-}
-
-fn load_module(
-    module_name: &str,
-    importer_filename: &str,
-    jit_opts: JitOpts,
+/// [`run_module`] for a module whose source is built into the interpreter,
+/// named `name` in errors.
+pub(crate) fn run_embedded_module(
+    name: &str,
+    source: &str,
     source_map: SourceMap,
-) -> ProgramResult {
-    let resolved = resolve_import(module_name, importer_filename)?;
-    let cache_key = module_cache_name(&resolved);
+    heap: ValueHolder,
+    roots: Vec<Value>,
+) -> (ProgramResult, ValueHolder) {
+    let source = OwnedSourceRef::new_in(source_map, source.to_string(), name.to_string());
+    run_module_source(&source, heap, roots)
+}
 
-    if let Some(value) = MODULE_CACHE.with(|cache| cache.borrow().get(&cache_key).copied()) {
-        return Ok(value);
+fn run_module_source(
+    owned_source: &OwnedSourceRef,
+    mut heap: ValueHolder,
+    roots: Vec<Value>,
+) -> (ProgramResult, ValueHolder) {
+    let source_ref = SourceRef::from(owned_source);
+
+    thread_local! {
+        // Building a parser compiles its lexer; share one across imports.
+        static MODULE_PARSER: ProgramParser = ProgramParser::new();
     }
-
-    let is_loading = LOADING_MODULES.with(|modules| modules.borrow().contains(&cache_key));
-    if is_loading {
-        return Err(WalrusError::CircularImport {
-            module: module_name.to_string(),
-        });
-    }
-
-    LOADING_MODULES.with(|modules| {
-        modules.borrow_mut().insert(cache_key.clone());
+    let parsed = MODULE_PARSER.with(|parser| parse_with_prelude(parser, &source_ref));
+    let compiled = parsed.and_then(|(ast, inserted_core)| {
+        compile(ast, source_ref.clone(), &mut heap, false).map(|code| (code, inserted_core))
     });
-
-    let result = match resolved {
-        ResolvedImport::Std(module) => Err(WalrusError::GenericError {
-            message: format!("Module '{module}' is native stdlib and only available in VM mode"),
-        }),
-        ResolvedImport::File(path) => {
-            let mut program = Program::new_with_source_map(
-                Some(path),
-                None,
-                Opts::Compile,
-                jit_opts,
-                source_map,
-            )?;
-            program.execute_as_module()
-        }
+    let (code, inserted_core) = match compiled {
+        Ok(compiled) => compiled,
+        Err(err) => return (Err(err), heap),
     };
 
-    LOADING_MODULES.with(|modules| {
-        modules.borrow_mut().remove(&cache_key);
-    });
-
-    if let Ok(value) = result {
-        MODULE_CACHE.with(|cache| {
-            cache.borrow_mut().insert(cache_key, value);
+    let mut vm = VM::with_inherited_roots(source_ref, code, heap, roots);
+    let result = vm
+        .run()
+        .and_then(|_| vm.export_globals_as_module())
+        .and_then(|module| {
+            if inserted_core {
+                remove_implicit_core_export(vm.get_heap_mut(), module)?;
+            }
+            Ok(module)
         });
-        return Ok(value);
-    }
-
-    result
+    (result, vm.into_heap())
 }
 
-fn module_cache_name(resolved: &ResolvedImport) -> String {
-    match resolved {
-        ResolvedImport::Std(name) => format!("std:{name}"),
-        ResolvedImport::File(path) => path.to_string_lossy().to_string(),
+/// The module only imported `core` because of the prelude; don't re-export it.
+fn remove_implicit_core_export(heap: &mut ValueHolder, module: Value) -> WalrusResult<()> {
+    let Value::Module(module_key) = module else {
+        return Ok(());
+    };
+    if let Some(core_key) = heap.lookup_interned("core") {
+        heap.module_unexport(module_key, core_key)?;
     }
+    Ok(())
 }
 
-fn resolve_import(
+/// Resolve a non-stdlib import to the canonical path of its source file.
+/// `@name` imports a package; anything else is a path relative to the
+/// importing file (`.walrus` is added when there is no extension).
+pub(crate) fn resolve_module_path(
     module_name: &str,
     importer_filename: &str,
-) -> Result<ResolvedImport, WalrusError> {
-    if module_name.starts_with("std/") {
-        return Ok(ResolvedImport::Std(module_name.to_string()));
-    }
-
+) -> WalrusResult<PathBuf> {
     let base_dir = import_base_dir(importer_filename);
 
     let mut relative_path = if let Some(package_name) = module_name.strip_prefix('@') {
         if package_name.is_empty() {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: "Invalid package import: empty package name".to_string(),
-            });
+            }));
         }
 
         if let Some(main_file) = package::resolve_package_main(&base_dir, package_name)? {
-            return Ok(ResolvedImport::File(main_file));
+            return Ok(main_file);
         }
 
-        // Backward-compatible fallback when no Walrus.toml is found.
+        // Without a Walrus.toml, a package is a directory with a main.walrus.
         let mut package_path = PathBuf::from(package_name);
         package_path.push("main.walrus");
         package_path
@@ -534,198 +418,176 @@ fn resolve_import(
         base_dir.join(relative_path)
     };
 
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|_| WalrusError::FileNotFound {
+    candidate.canonicalize().map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
             filename: candidate.to_string_lossy().to_string(),
-        })?;
-
-    Ok(ResolvedImport::File(canonical))
+        })
+    })
 }
 
 fn import_base_dir(importer_filename: &str) -> PathBuf {
-    let importer = Path::new(importer_filename);
+    let cwd = || std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     if importer_filename.starts_with('<') {
-        return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        return cwd();
     }
 
-    if importer.is_absolute() {
-        return importer
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-    }
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    cwd.join(importer)
+    let importer = Path::new(importer_filename);
+    let importer = if importer.is_absolute() {
+        importer.to_path_buf()
+    } else {
+        cwd().join(importer)
+    };
+    importer
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
 }
 
-fn strip_implicit_core_export_from_module(
-    module: Value,
-    strip_implicit_core_export: bool,
-) -> ProgramResult {
-    if !strip_implicit_core_export {
-        return Ok(module);
-    }
+/// Prepend `import "std/core" as core` unless the program already has it.
+/// Returns the program and whether the import was added.
+fn inject_core_prelude(ast: Node) -> (Node, bool) {
+    let span = *ast.span();
 
-    let Value::Module(module_key) = module else {
-        return Ok(module);
+    let mut nodes = match ast.into_kind() {
+        NodeKind::Program(nodes)
+        | NodeKind::Statements(nodes)
+        | NodeKind::UnscopedStatements(nodes) => nodes,
+        other => return (Node::new(other, span), false),
     };
 
-    with_arena_mut(|arena| -> Result<(), WalrusError> {
-        let core_key = arena.push(HeapValue::String("core"));
-        let module_dict = arena.get_mut_module(module_key)?;
-        module_dict.remove(&core_key);
-        Ok(())
-    })?;
-
-    Ok(module)
-}
-
-fn inject_core_prelude(ast: Node) -> PreludeInjection {
-    fn has_core_import(nodes: &[Node]) -> bool {
-        nodes.iter().any(|node| {
-            matches!(
-                node.kind(),
-                NodeKind::ModuleImport(module, alias)
-                    if module == "std/core"
-                        && alias.as_deref().is_none_or(|name| name == "core")
-            )
-        })
-    }
-
-    fn with_prelude(mut nodes: Vec<Node>, span: Span) -> PreludeInjection {
-        if has_core_import(&nodes) {
-            return PreludeInjection {
-                ast: Node::new(NodeKind::Program(nodes), span),
-                inserted_core: false,
-            };
-        }
-
+    let has_core_import = nodes.iter().any(|node| {
+        matches!(
+            node.kind(),
+            NodeKind::ModuleImport(module, alias)
+                if module == "std/core" && alias.as_deref().is_none_or(|name| name == "core")
+        )
+    });
+    if !has_core_import {
         let prelude = Node::new(
             NodeKind::ModuleImport("std/core".to_string(), Some("core".to_string())),
             span,
         );
         nodes.insert(0, prelude);
-        PreludeInjection {
-            ast: Node::new(NodeKind::Program(nodes), span),
-            inserted_core: true,
-        }
     }
 
-    let span = *ast.span();
-
-    match ast.into_kind() {
-        NodeKind::Program(nodes) => with_prelude(nodes, span),
-        NodeKind::Statements(nodes) => with_prelude(nodes, span),
-        NodeKind::UnscopedStatements(nodes) => with_prelude(nodes, span),
-        other => PreludeInjection {
-            ast: Node::new(other, span),
-            inserted_core: false,
-        },
-    }
+    (Node::new(NodeKind::Program(nodes), span), !has_core_import)
 }
 
-fn get_source(file: PathBuf, source_map: SourceMap) -> Result<OwnedSourceRef, WalrusError> {
-    let filename = file.to_string_lossy();
-
-    let src = fs::read_to_string(&file).map_err(|_| WalrusError::FileNotFound {
-        filename: filename.to_string(),
+fn read_source(file: PathBuf, source_map: SourceMap) -> WalrusResult<OwnedSourceRef> {
+    let filename = file.to_string_lossy().to_string();
+    let src = fs::read_to_string(&file).map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
+            filename: filename.clone(),
+        })
     })?;
+    Ok(OwnedSourceRef::new_in(source_map, src, filename))
+}
 
-    Ok(OwnedSourceRef::new_in(
-        source_map,
-        src,
-        filename.to_string(),
-    ))
+/// State carried between REPL inputs: the heap, and a module holding the
+/// globals defined so far.
+struct ReplState {
+    heap: ValueHolder,
+    module_key: DictKey,
+    global_names: Vec<String>,
 }
 
 impl ReplState {
-    fn new() -> WalrusResult<Self> {
-        let module_key = create_repl_module()?;
-        Ok(Self {
+    fn new() -> Self {
+        let mut heap = ValueHolder::new();
+        let module = heap.push(HeapValue::Module(Vec::new(), Vec::new()));
+        let Value::Module(module_key) = module else {
+            unreachable!("module allocation returns a module");
+        };
+        // The module cache is a GC root: this keeps the globals alive.
+        heap.cache_module(REPL_FILENAME.to_string(), module);
+        Self {
+            heap,
             module_key,
             global_names: Vec::new(),
-        })
-    }
-
-    fn refresh_global_names(&mut self) -> WalrusResult<()> {
-        let mut discovered = with_arena(|arena| -> Result<Vec<String>, WalrusError> {
-            let module = arena.get_module(self.module_key)?;
-            let mut names = Vec::with_capacity(module.len());
-
-            for key in module.keys() {
-                let Value::String(name_key) = key else {
-                    continue;
-                };
-                names.push(arena.get_string(*name_key)?.to_string());
-            }
-
-            Ok(names)
-        })?;
-
-        discovered.sort_unstable();
-
-        for name in discovered {
-            if !self.global_names.contains(&name) {
-                self.global_names.push(name);
-            }
         }
-
-        Ok(())
     }
 }
 
-fn create_repl_module() -> WalrusResult<DictKey> {
-    let module = with_arena_mut(|arena| arena.push(HeapValue::Module(Default::default())));
-    let Value::Module(module_key) = module else {
-        unreachable!("module allocation should return a module key");
-    };
-    Ok(module_key)
+/// Parse REPL input; `Ok(None)` means it is incomplete so far. Input that
+/// only lacks its final `;` (`1 + 2`, `xs.len()`) counts as complete.
+fn parse_repl_input(parser: &ProgramParser, source_ref: &SourceRef) -> WalrusResult<Option<Node>> {
+    let parse_source = preprocess_fstrings_for_lexer(source_ref.source());
+    match parser.parse(source_ref.file_id(), &parse_source) {
+        Ok(ast) => Ok(Some(ast)),
+        Err(ParseError::UnrecognizedEof { .. }) => {
+            let terminated = format!("{};", parse_source.trim_end());
+            Ok(parser.parse(source_ref.file_id(), &terminated).ok())
+        }
+        Err(err) => Err(Box::new(parser_err_mapper(err, source_ref))),
+    }
 }
 
+/// Turn a trailing expression statement into the program's result so the
+/// REPL can print it. Returns whether it did.
 fn prepare_repl_ast(ast: Node) -> (Node, bool) {
     let span = *ast.span();
 
-    match ast.into_kind() {
+    let mut nodes = match ast.into_kind() {
         NodeKind::Program(nodes)
         | NodeKind::Statements(nodes)
-        | NodeKind::UnscopedStatements(nodes) => prepare_repl_body(nodes, span),
-        other => (Node::new(other, span), false),
-    }
-}
-
-fn prepare_repl_body(mut nodes: Vec<Node>, span: Span) -> (Node, bool) {
-    if let Some(last) = nodes.last() {
-        if let NodeKind::ExpressionStatement(expr) = last.kind() {
-            let expr = (**expr).clone();
-            *nodes.last_mut().expect("last node should exist") = expr;
-            return (Node::new(NodeKind::Program(nodes), span), true);
-        }
-    }
-
-    (Node::new(NodeKind::Program(nodes), span), false)
-}
-
-fn prompt(continuation: bool) -> Result<(), WalrusError> {
-    let prompt = if continuation {
-        REPL_CONTINUATION_PROMPT
-    } else {
-        REPL_PROMPT
+        | NodeKind::UnscopedStatements(nodes) => nodes,
+        other => return (Node::new(other, span), false),
     };
 
-    print!("{prompt}");
-    stdout()
-        .flush()
-        .map_err(|source| WalrusError::IOError { source })?;
-
-    Ok(())
+    let trailing_expr = match nodes.last().map(Node::kind) {
+        Some(NodeKind::ExpressionStatement(expr)) => Some((**expr).clone()),
+        _ => None,
+    };
+    let echo = trailing_expr.is_some();
+    if let Some(expr) = trailing_expr {
+        *nodes.last_mut().expect("checked above") = expr;
+    }
+    (Node::new(NodeKind::Program(nodes), span), echo)
 }
 
-fn parser_err_is_incomplete<T, E>(err: &ParseError<usize, T, E>) -> bool {
-    matches!(err, ParseError::UnrecognizedEOF { .. })
+fn prompt(continuation: bool) -> WalrusResult<()> {
+    print!(
+        "{}",
+        if continuation {
+            REPL_CONTINUATION_PROMPT
+        } else {
+            REPL_PROMPT
+        }
+    );
+    stdout()
+        .flush()
+        .map_err(|source| Box::new(WalrusError::IOError { source }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `source` as a program and return how many values it left on the
+    /// operand stack.
+    fn leftover_stack(source: &str) -> usize {
+        let source_ref = SourceRef::new(source, "<test>");
+        let (ast, _) = parse_with_prelude(&ProgramParser::new(), &source_ref).expect("parses");
+        let mut heap = ValueHolder::new();
+        let code = compile(ast, source_ref.clone(), &mut heap, false).expect("compiles");
+        let locals = code.frame_size();
+        let mut vm = VM::new(source_ref, code, heap);
+        vm.run().expect("runs");
+        // The main frame's locals stay on the stack after it returns.
+        vm.stack_len() - locals
+    }
+
+    #[test]
+    fn statements_leave_the_operand_stack_empty() {
+        let programs = [
+            "let xs = [0, 0]; for i in 0..100 { xs[i % 2] = i; }",
+            "let d = {}; let k = 0; while k < 50 { d[k] = k * 2; k += 1; }",
+            "struct P { fn new : { return P(); } } let p = P(); p.x = 1; p.x = p.x + 1;",
+            "fn f : n { let t = 0; for x in [1, 2, 3] { t += x * n; } return t; } f(2); f(3);",
+        ];
+        for source in programs {
+            assert_eq!(leftover_stack(source), 0, "{source}");
+        }
+    }
 }

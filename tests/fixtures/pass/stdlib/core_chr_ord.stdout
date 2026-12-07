@@ -1,0 +1,10 @@
+A😀é
+65
+233
+IBM
+chr: -1 is not a Unicode code point
+chr: 55296 is not a Unicode code point
+chr: 1114112 is not a Unicode code point
+ord: expected one character, got 0
+ord: expected one character, got 2
+Expected type 'string', but found type 'int'

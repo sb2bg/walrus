@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::WalrusResult;
 use crate::error::WalrusError;
 
 const MANIFEST_FILENAME: &str = "Walrus.toml";
@@ -77,69 +78,68 @@ struct LockPackage {
     path: String,
 }
 
-pub fn resolve_package_main(
-    base_dir: &Path,
-    package_name: &str,
-) -> Result<Option<PathBuf>, WalrusError> {
+pub fn resolve_package_main(base_dir: &Path, package_name: &str) -> WalrusResult<Option<PathBuf>> {
     let Some(project_root) = find_project_root(base_dir) else {
         return Ok(None);
     };
 
     let manifest = read_manifest(&project_root)?;
     let Some(dependency) = manifest.dependencies.get(package_name) else {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "Package '@{package_name}' is not declared in '{}'",
                 project_root.join(MANIFEST_FILENAME).display()
             ),
-        });
+        }));
     };
 
     let lock = read_lock(&project_root)?;
     let Some(locked) = lock.packages.get(package_name) else {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "Package '@{package_name}' is missing from '{}'. Run `walrus --sync-lock`.",
                 project_root.join(LOCK_FILENAME).display()
             ),
-        });
+        }));
     };
 
     if let Some(requested_version) = dependency.version()
         && requested_version != locked.version
     {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "Package '@{package_name}' is pinned to version '{}' in {}, but '{}' is requested in {}",
                 locked.version, LOCK_FILENAME, requested_version, MANIFEST_FILENAME
             ),
-        });
+        }));
     }
 
     let package_root = resolve_path(&project_root, &locked.path)?;
     let main_file = package_root.join("main.walrus");
     if !main_file.is_file() {
-        return Err(WalrusError::FileNotFound {
+        return Err(Box::new(WalrusError::FileNotFound {
             filename: main_file.to_string_lossy().to_string(),
-        });
+        }));
     }
 
-    let canonical = main_file
-        .canonicalize()
-        .map_err(|_| WalrusError::FileNotFound {
+    let canonical = main_file.canonicalize().map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
             filename: main_file.to_string_lossy().to_string(),
-        })?;
+        })
+    })?;
 
     Ok(Some(canonical))
 }
 
-pub fn sync_lock_from(start_dir: &Path) -> Result<PathBuf, WalrusError> {
-    let project_root = find_project_root(start_dir).ok_or_else(|| WalrusError::GenericError {
-        message: format!(
-            "Could not find {} in '{}' or any parent directory",
-            MANIFEST_FILENAME,
-            start_dir.display()
-        ),
+pub fn sync_lock_from(start_dir: &Path) -> WalrusResult<PathBuf> {
+    let project_root = find_project_root(start_dir).ok_or_else(|| {
+        Box::new(WalrusError::GenericError {
+            message: format!(
+                "Could not find {} in '{}' or any parent directory",
+                MANIFEST_FILENAME,
+                start_dir.display()
+            ),
+        })
     })?;
 
     let manifest = read_manifest(&project_root)?;
@@ -147,29 +147,29 @@ pub fn sync_lock_from(start_dir: &Path) -> Result<PathBuf, WalrusError> {
 
     for (name, dependency) in manifest.dependencies {
         let Some(path_spec) = dependency.path() else {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "Dependency '{name}' in {} must use a local `path` for now",
                     MANIFEST_FILENAME
                 ),
-            });
+            }));
         };
 
         let package_root = resolve_path(&project_root, path_spec)?;
         if !package_root.is_dir() {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "Dependency '{name}' path '{}' is not a directory",
                     package_root.display()
                 ),
-            });
+            }));
         }
 
         let main_file = package_root.join("main.walrus");
         if !main_file.is_file() {
-            return Err(WalrusError::FileNotFound {
+            return Err(Box::new(WalrusError::FileNotFound {
                 filename: main_file.to_string_lossy().to_string(),
-            });
+            }));
         }
 
         let dependency_manifest = read_manifest_optional(&package_root)?;
@@ -182,12 +182,12 @@ pub fn sync_lock_from(start_dir: &Path) -> Result<PathBuf, WalrusError> {
             .and_then(non_empty)
             && actual_name != name
         {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "Dependency key '{name}' does not match package name '{actual_name}' in '{}'",
                     package_root.join(MANIFEST_FILENAME).display()
                 ),
-            });
+            }));
         }
 
         let requested_version = dependency.version();
@@ -211,13 +211,15 @@ pub fn sync_lock_from(start_dir: &Path) -> Result<PathBuf, WalrusError> {
         packages,
     };
 
-    let mut lock_text = toml::to_string_pretty(&lock).map_err(|err| WalrusError::GenericError {
-        message: format!("Failed to serialize {}: {err}", LOCK_FILENAME),
+    let mut lock_text = toml::to_string_pretty(&lock).map_err(|err| {
+        Box::new(WalrusError::GenericError {
+            message: format!("Failed to serialize {}: {err}", LOCK_FILENAME),
+        })
     })?;
     lock_text.push('\n');
 
     let lock_path = project_root.join(LOCK_FILENAME);
-    fs::write(&lock_path, lock_text).map_err(|source| WalrusError::IOError { source })?;
+    fs::write(&lock_path, lock_text).map_err(|source| Box::new(WalrusError::IOError { source }))?;
     Ok(lock_path)
 }
 
@@ -225,27 +227,27 @@ fn select_locked_version(
     dependency_name: &str,
     requested_version: Option<&str>,
     detected_version: Option<&str>,
-) -> Result<String, WalrusError> {
+) -> WalrusResult<String> {
     match (requested_version, detected_version) {
         (Some(requested), Some(detected)) if requested != detected => {
-            Err(WalrusError::GenericError {
+            Err(Box::new(WalrusError::GenericError {
                 message: format!(
                     "Dependency '{dependency_name}' requests version '{requested}' but path package declares '{detected}'"
                 ),
-            })
+            }))
         }
         (Some(requested), _) => Ok(requested.to_string()),
         (None, Some(detected)) => Ok(detected.to_string()),
-        (None, None) => Err(WalrusError::GenericError {
+        (None, None) => Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "Dependency '{dependency_name}' must define a version in {} or in its own {}",
                 MANIFEST_FILENAME, MANIFEST_FILENAME
             ),
-        }),
+        })),
     }
 }
 
-fn resolve_path(project_root: &Path, raw_path: &str) -> Result<PathBuf, WalrusError> {
+fn resolve_path(project_root: &Path, raw_path: &str) -> WalrusResult<PathBuf> {
     let path = PathBuf::from(raw_path);
     let candidate = if path.is_absolute() {
         path
@@ -253,11 +255,11 @@ fn resolve_path(project_root: &Path, raw_path: &str) -> Result<PathBuf, WalrusEr
         project_root.join(path)
     };
 
-    candidate
-        .canonicalize()
-        .map_err(|_| WalrusError::FileNotFound {
+    candidate.canonicalize().map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
             filename: candidate.to_string_lossy().to_string(),
         })
+    })
 }
 
 fn encode_lock_path(project_root: &Path, package_root: &Path) -> String {
@@ -289,56 +291,66 @@ fn find_project_root(start_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn read_manifest(project_root: &Path) -> Result<ManifestFile, WalrusError> {
+fn read_manifest(project_root: &Path) -> WalrusResult<ManifestFile> {
     let manifest_path = project_root.join(MANIFEST_FILENAME);
-    let manifest_text =
-        fs::read_to_string(&manifest_path).map_err(|_| WalrusError::FileNotFound {
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
             filename: manifest_path.to_string_lossy().to_string(),
-        })?;
+        })
+    })?;
 
-    toml::from_str(&manifest_text).map_err(|err| WalrusError::GenericError {
-        message: format!("Failed to parse '{}': {err}", manifest_path.display()),
+    toml::from_str(&manifest_text).map_err(|err| {
+        Box::new(WalrusError::GenericError {
+            message: format!("Failed to parse '{}': {err}", manifest_path.display()),
+        })
     })
 }
 
-fn read_manifest_optional(directory: &Path) -> Result<Option<ManifestFile>, WalrusError> {
+fn read_manifest_optional(directory: &Path) -> WalrusResult<Option<ManifestFile>> {
     let manifest_path = directory.join(MANIFEST_FILENAME);
     if !manifest_path.is_file() {
         return Ok(None);
     }
 
-    let manifest_text =
-        fs::read_to_string(&manifest_path).map_err(|_| WalrusError::FileNotFound {
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|_| {
+        Box::new(WalrusError::FileNotFound {
             filename: manifest_path.to_string_lossy().to_string(),
-        })?;
+        })
+    })?;
 
-    let manifest = toml::from_str(&manifest_text).map_err(|err| WalrusError::GenericError {
-        message: format!("Failed to parse '{}': {err}", manifest_path.display()),
+    let manifest = toml::from_str(&manifest_text).map_err(|err| {
+        Box::new(WalrusError::GenericError {
+            message: format!("Failed to parse '{}': {err}", manifest_path.display()),
+        })
     })?;
     Ok(Some(manifest))
 }
 
-fn read_lock(project_root: &Path) -> Result<LockFile, WalrusError> {
+fn read_lock(project_root: &Path) -> WalrusResult<LockFile> {
     let lock_path = project_root.join(LOCK_FILENAME);
-    let lock_text = fs::read_to_string(&lock_path).map_err(|_| WalrusError::GenericError {
-        message: format!(
-            "Missing '{}'. Run `walrus --sync-lock` in '{}'.",
-            lock_path.display(),
-            project_root.display()
-        ),
+    let lock_text = fs::read_to_string(&lock_path).map_err(|_| {
+        Box::new(WalrusError::GenericError {
+            message: format!(
+                "Missing '{}'. Run `walrus --sync-lock` in '{}'.",
+                lock_path.display(),
+                project_root.display()
+            ),
+        })
     })?;
 
-    let lock = toml::from_str::<LockFile>(&lock_text).map_err(|err| WalrusError::GenericError {
-        message: format!("Failed to parse '{}': {err}", lock_path.display()),
+    let lock = toml::from_str::<LockFile>(&lock_text).map_err(|err| {
+        Box::new(WalrusError::GenericError {
+            message: format!("Failed to parse '{}': {err}", lock_path.display()),
+        })
     })?;
 
     if lock.version != LOCK_FILE_VERSION {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!(
                 "Unsupported {} format version '{}'. Expected '{}'.",
                 LOCK_FILENAME, lock.version, LOCK_FILE_VERSION
             ),
-        });
+        }));
     }
 
     Ok(lock)

@@ -5,10 +5,22 @@ on:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
   pull_request:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,12 +33,22 @@ jobs:
         profile:
           - name: default
             cargo_args: ""
-          - name: jit
-            cargo_args: "--features jit"
+          - name: no-jit
+            cargo_args: "--no-default-features"
     runs-on: ubuntu-latest
     name: test (${{ matrix.profile.name }})
 
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.profile.name }}
       - name: Run tests
-        run: cargo test --verbose --all-targets ${{ matrix.profile.cargo_args }}
+        run: cargo test --locked --all-targets ${{ matrix.profile.cargo_args }}
+      - name: Run the language suite with frequent, verified collections
+        run: cargo test --locked --test language_suite ${{ matrix.profile.cargo_args }}
+        env:
+          WALRUS_GC_THRESHOLD: "64"
+          WALRUS_GC_VERIFY: "1"
+      - name: Check that Walrus sources are formatted
+        run: cargo run --locked ${{ matrix.profile.cargo_args }} -- fmt --check examples benchmarks tests/fixtures/pass tests/fixtures/modules src/stdlib src/vm/methods.walrus

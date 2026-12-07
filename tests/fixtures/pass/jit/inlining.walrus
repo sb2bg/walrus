@@ -1,0 +1,118 @@
+// Small functions and methods are inlined into the hot code that calls
+// them; the inlined code falls back to the interpreter mid-callee when it
+// meets something it cannot do in place.
+
+fn add : a, b { return a + b; }
+fn clamp : x, low, high {
+    if x < low { return low; }
+    if x > high { return high; }
+    return x;
+}
+fn first : xs { return xs[0]; }
+fn nothing : x { x + 1; }
+
+struct Vec2 {
+    fn new : x, y { let v = Vec2(); v.x = x; v.y = y; return v; }
+    fn dot : self, other { return self.x * other.x + self.y * other.y; }
+    fn bump : self, d { self.x = self.x + d; return self; }
+    fn origin_distance : x, y { return x * x + y * y; }
+}
+
+struct Box {
+    fn new : x { let b = Box(); b.x = x; return b; }
+    fn width : self { return self.x; }
+}
+
+fn helper_a : x { return x * 2; }
+fn helper_b : x { return x * 3; }
+let swapped = helper_a;
+
+fn calls : n {
+    let s = 0;
+    for i in 0..n {
+        s = add(s, clamp(i, 10, 2000));
+        s = s + first([i, 1]) + Vec2.origin_distance(i % 3, 1);
+        if nothing(i) != void { s = -1; }
+    }
+    return s;
+}
+
+fn methods : n {
+    let v = Vec2.new(1, 2);
+    let w = Vec2.new(3, 4);
+    let s = 0;
+    for i in 0..n {
+        s = s + v.dot(w);
+        v.bump(1);
+    }
+    return s + v.x;
+}
+
+// The types the inlined code was made for change: floats, strings, lists.
+fn types : n {
+    let out = [];
+    for i in 0..n {
+        let r = add(i, 1);
+        if i > 1000 { r = add(1.5, i); }
+        if i > 2000 { r = add("a", "b"); }
+        if i > 2500 { r = add([1], [i]); }
+        if i % 997 == 0 { out.push(r); }
+    }
+    return out;
+}
+
+// Errors raised inside inlined code are caught by the caller.
+fn errors : n {
+    let messages = [];
+    for i in 0..n {
+        try {
+            if i % 500 == 7 { add(1, "x"); }
+            if i % 500 == 9 { first([]); }
+            if i % 500 == 11 { clamp("s", 1, 2); }
+        } catch err {
+            if messages.len() < 6 { messages.push(err); }
+        }
+    }
+    return messages;
+}
+
+// The global called is reassigned while the caller runs.
+fn reassigned : n {
+    let s = 0;
+    for i in 0..n {
+        s = s + swapped(i);
+        if i == n / 2 { swapped = helper_b; }
+    }
+    return s;
+}
+
+// The receiver's struct changes, so the call is not the inlined method.
+fn receivers : n {
+    let s = 0;
+    let v = Vec2.new(1, 1);
+    let b = Box.new(5);
+    for i in 0..n {
+        let r = v;
+        if i % 3 == 0 { r = b; }
+        if i % 3 == 0 { s = s + r.width(); } else { s = s + r.dot(v); }
+    }
+    return s;
+}
+
+// Recursion deep enough that native frames run out while inlined code
+// falls back.
+fn deep : d {
+    if d == 0 { return 1.5; }
+    let r = add(deep(d - 1), d % 2);
+    return r;
+}
+
+println(calls(5000));
+println(methods(5000));
+println(types(3000));
+for m in errors(3000) { println(m); }
+println(reassigned(4000));
+println(receivers(4000));
+let total = 0;
+for i in 0..200 { total = total + deep(300); }
+println(total);

@@ -1,0 +1,15 @@
+test adds ... ok
+test differs ... ok
+test falsy ... FAILED: assertion failed: should hold
+test near ... ok
+test throws ... ok
+test wrong ... FAILED: expected "b", got "a"
+
+test result: FAILED. 4 passed; 2 failed
+[4, 2]
+[falsy, wrong]
+test second ... ok
+test first ... FAILED: on purpose
+
+test result: FAILED. 1 passed; 1 failed
+[1, 1]

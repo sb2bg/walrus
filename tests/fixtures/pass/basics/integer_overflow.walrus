@@ -1,0 +1,34 @@
+// Integer arithmetic is checked: overflow raises a catchable error instead of
+// wrapping around.
+let max = 9223372036854775807;
+let min = -max - 1;
+
+fn attempt : label, op {
+    try {
+        println(f"{label} = {op()}");
+    } catch err {
+        println(f"{label}: {err}");
+    };
+}
+
+attempt("max + 1", : { return max + 1; });
+attempt("min - 1", : { return min - 1; });
+attempt("max * 2", : { return max * 2; });
+attempt("-min", : { return -min; });
+attempt("min / -1", : { return min / -1; });
+attempt("2 ** 63", : { return 2 ** 63; });
+attempt("constant fold", : { return 9223372036854775807 + 1; });
+
+// These are representable and must not raise.
+attempt("min % -1", : { return min % -1; });
+attempt("max - 1 + 1", : { return max - 1 + 1; });
+attempt("2 ** 62", : { return 2 ** 62; });
+attempt("-max", : { return -max; });
+
+// A range ending at the largest int must stop without overflowing.
+let first = max - 3;
+let total = 0;
+for i in first..max {
+    total = total + 1;
+}
+println(total);

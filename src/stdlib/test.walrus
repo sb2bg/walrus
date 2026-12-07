@@ -1,0 +1,89 @@
+// std/test: assertions, and a runner for a set of tests. Written in
+// Walrus and built into the interpreter.
+//
+//     import "std/test" as test;
+//     test.main({
+//         "adds": : { test.assert_eq(1 + 1, 2); },
+//     });
+
+import "std/sys" as sys;
+
+fn fail : message {
+    throw message;
+}
+
+fn assert : condition, message {
+    if not condition { throw f"assertion failed: {message}"; }
+}
+
+fn assert_eq : actual, expected {
+    if actual != expected {
+        throw f"expected {describe(expected)}, got {describe(actual)}";
+    }
+}
+
+fn assert_ne : actual, unexpected {
+    if actual == unexpected {
+        throw f"expected anything but {describe(unexpected)}";
+    }
+}
+
+fn assert_near : actual, expected, tolerance {
+    let diff = actual - expected;
+    if diff < 0 { diff = -diff; }
+    if diff > tolerance {
+        throw f"expected {expected} within {tolerance}, got {actual}";
+    }
+}
+
+// Call `f` with no arguments; it must throw. Returns what it threw.
+fn assert_throws : f {
+    let threw = false;
+    let error = void;
+    try { f(); } catch e { threw = true; error = e; }
+    if not threw { throw "expected an error, but none was thrown"; }
+    return error;
+}
+
+fn describe : value {
+    if core.type(value) == "string" { return f"\"{value}\""; }
+    return f"{value}";
+}
+
+// Run each test, a function taking no arguments: `tests` is a dict from
+// name to test (run in name order) or a list of (name, test) tuples.
+// Prints a line per test and a summary; returns {passed, failed, failures},
+// failures being a list of (name, error) tuples.
+fn run : tests {
+    let cases = tests;
+    if core.type(tests) == "dict" {
+        cases = tests.items().sorted();
+    }
+    let passed = 0;
+    let failures = [];
+    for case in cases {
+        let name = case[0];
+        let error = void;
+        let ok = true;
+        try { case[1](); } catch e { ok = false; error = e; }
+        if ok {
+            passed += 1;
+            println(f"test {name} ... ok");
+        } else {
+            failures.push((name, error));
+            println(f"test {name} ... FAILED: {error}");
+        }
+    }
+    let failed = failures.len();
+    let verdict = "ok";
+    if failed > 0 { verdict = "FAILED"; }
+    println(f"\ntest result: {verdict}. {passed} passed; {failed} failed");
+    return {"passed": passed, "failed": failed, "failures": failures};
+}
+
+// `run`, then exit with status 1 if any test failed.
+fn main : tests {
+    let result = run(tests);
+    if result["failed"] > 0 { sys.exit(1); }
+    return result;
+}

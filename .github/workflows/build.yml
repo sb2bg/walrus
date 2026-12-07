@@ -5,10 +5,22 @@ on:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
   pull_request:
     branches: ["master"]
     paths:
       - "**/*.rs"
+      - "**/*.lalrpop"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/test.yml"
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,14 +33,19 @@ jobs:
         profile:
           - name: default
             cargo_args: ""
-          - name: jit
-            cargo_args: "--features jit"
+          - name: no-jit
+            cargo_args: "--no-default-features"
     runs-on: ubuntu-latest
     name: build (${{ matrix.profile.name }})
 
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.profile.name }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Build
-        run: cargo build --verbose ${{ matrix.profile.cargo_args }}
+        run: cargo build --locked --verbose ${{ matrix.profile.cargo_args }}
+      - name: Clippy
+        run: cargo clippy --locked --all-targets ${{ matrix.profile.cargo_args }} -- -D warnings

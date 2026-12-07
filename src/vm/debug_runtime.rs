@@ -1,103 +1,94 @@
-use super::*;
+//! Stack traces, trace logging and the interactive debugger hook.
+
 use log::debug;
 
-impl<'a> VM<'a> {
-    /// Format the current call stack as a human-readable stack trace
-    /// Truncates the middle if there are too many frames (like Python does)
-    pub(super) fn format_stack_trace(&self) -> String {
-        if self.call_stack.len() <= 1 {
-            return String::new();
-        }
+use super::*;
 
+impl<'a> VM<'a> {
+    /// Where the current frame's locals are on the stack.
+    fn current_frame_locals(&self) -> std::ops::Range<usize> {
+        let frame = self.frame();
+        let start = frame.frame_pointer.min(self.stack.len());
+        let end = (frame.frame_pointer + frame.code().frame_size()).min(self.stack.len());
+        start..end
+    }
+
+    /// Format the call stack as a stack trace. Long stacks keep the outermost
+    /// and innermost frames and elide the middle.
+    pub(super) fn format_stack_trace(&self) -> String {
         const MAX_FRAMES_TOP: usize = 5;
         const MAX_FRAMES_BOTTOM: usize = 5;
 
-        let mut trace = String::from("\nStack trace (most recent call last):\n");
         let len = self.call_stack.len();
+        if len <= 1 {
+            return String::new();
+        }
+
+        let mut trace = String::from("\nStack trace (most recent call last):\n");
+        let write_frame = |trace: &mut String, index: usize| {
+            trace.push_str(&format!(
+                "  {index}: {}\n",
+                self.call_stack[index].function.name
+            ));
+        };
 
         if len <= MAX_FRAMES_TOP + MAX_FRAMES_BOTTOM {
-            for (i, frame) in self.call_stack.iter().enumerate() {
-                let name = if frame.function_name.is_empty() {
-                    "<fn>"
-                } else {
-                    frame.function_name.as_str()
-                };
-                trace.push_str(&format!("  {}: {}\n", i, name));
-            }
+            (0..len).for_each(|index| write_frame(&mut trace, index));
         } else {
-            for (i, frame) in self.call_stack.iter().take(MAX_FRAMES_TOP).enumerate() {
-                let name = if frame.function_name.is_empty() {
-                    "<fn>"
-                } else {
-                    frame.function_name.as_str()
-                };
-                trace.push_str(&format!("  {}: {}\n", i, name));
-            }
-
+            (0..MAX_FRAMES_TOP).for_each(|index| write_frame(&mut trace, index));
             let hidden = len - MAX_FRAMES_TOP - MAX_FRAMES_BOTTOM;
-            trace.push_str(&format!("  ... {} more frames ...\n", hidden));
-
-            for (i, frame) in self
-                .call_stack
-                .iter()
-                .skip(len - MAX_FRAMES_BOTTOM)
-                .enumerate()
-            {
-                let actual_index = len - MAX_FRAMES_BOTTOM + i;
-                let name = if frame.function_name.is_empty() {
-                    "<fn>"
-                } else {
-                    frame.function_name.as_str()
-                };
-                trace.push_str(&format!("  {}: {}\n", actual_index, name));
-            }
+            trace.push_str(&format!("  ... {hidden} more frames ...\n"));
+            (len - MAX_FRAMES_BOTTOM..len).for_each(|index| write_frame(&mut trace, index));
         }
 
         trace
     }
 
-    pub(super) fn stack_trace(&self) {
-        for (i, frame) in self.stack.iter().enumerate() {
-            debug!("| {} | {}: {}", self.function_name(), i, frame);
+    /// Log the operand stack (debug logging only).
+    pub(super) fn log_stack(&self) {
+        for (i, value) in self.stack.iter().enumerate() {
+            debug!("| {} | {}: {}", self.function_name(), i, value);
         }
     }
 
-    /// Run the debugger prompt and return the command
-    pub(super) fn run_debugger_prompt(
-        &mut self,
-        instructions: &InstructionSet,
-    ) -> WalrusResult<debugger::DebuggerCommand> {
+    /// Give the debugger a chance to stop before the next instruction.
+    /// Returns whether the user asked to quit.
+    pub(super) fn debugger_should_quit(&mut self, code: &InstructionSet) -> WalrusResult<bool> {
+        let call_depth = self.call_stack.len();
+        let Some(debugger) = &mut self.debugger else {
+            return Ok(false);
+        };
+        if !debugger.should_break(self.ip, call_depth) && !debugger.should_prompt {
+            return Ok(false);
+        }
+        debugger.trigger_prompt();
+
         let call_stack: Vec<debugger::DebugCallFrame> = self
             .call_stack
             .iter()
-            .map(|f| debugger::DebugCallFrame {
-                function_name: if f.function_name.is_empty() {
-                    "<fn>".to_string()
-                } else {
-                    f.function_name.clone()
-                },
-                return_ip: f.return_ip,
-                frame_pointer: f.frame_pointer,
+            .map(|frame| debugger::DebugCallFrame {
+                function_name: frame.function.name.to_string(),
+                return_ip: frame.return_ip as usize,
+                frame_pointer: frame.frame_pointer,
             })
             .collect();
 
-        let ctx = debugger::DebugContext {
+        let locals = self.current_frame_locals();
+        let context = debugger::DebugContext {
             ip: self.ip,
             stack: &self.stack,
-            locals: &self.locals,
+            locals: &self.stack[locals],
             globals: &self.globals,
             call_stack: &call_stack,
-            debug_info: instructions.debug_info.as_ref(),
-            instructions: &instructions.instructions,
+            debug_info: code.debug_info.as_ref(),
+            opcodes: code.opcodes(),
             source: self.source_ref.source(),
         };
 
-        let cmd = if let Some(ref mut dbg) = self.debugger {
-            debugger::debug_prompt(dbg, &ctx)
-        } else {
-            debugger::DebuggerCommand::Continue
+        let command = match &mut self.debugger {
+            Some(debugger) => debugger::debug_prompt(debugger, &context),
+            None => debugger::DebuggerCommand::Continue,
         };
-
-        Ok(cmd)
+        Ok(command == debugger::DebuggerCommand::Quit)
     }
 }

@@ -1,0 +1,12 @@
+max + 1: Integer overflow in '+'
+min - 1: Integer overflow in '-'
+max * 2: Integer overflow in '*'
+-min: Integer overflow in '-'
+min / -1: Integer overflow in '/'
+2 ** 63: Integer overflow in '**'
+constant fold: Integer overflow in '+'
+min % -1 = 0
+max - 1 + 1 = 9223372036854775807
+2 ** 62 = 4611686018427387904
+-max = -9223372036854775807
+3

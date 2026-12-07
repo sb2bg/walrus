@@ -1,0 +1,12 @@
+20509886
+37552501
+[1, 998, 1995.5, [1, 2991]]
+Invalid operation '+' on operands 'int' and 'string'
+Index 0 out of bounds for object with len 0
+Invalid operation '<' on operands 'string' and 'int'
+Invalid operation '+' on operands 'int' and 'string'
+Index 0 out of bounds for object with len 0
+Invalid operation '<' on operands 'string' and 'int'
+21993000
+12002
+30300

@@ -1,20 +1,26 @@
-//! JIT Compilation Infrastructure for Walrus
+//! Profiling and JIT compilation.
 //!
-//! This module provides the foundation for Just-In-Time compilation:
-//! - Type tracking and profiling
-//! - Hot-spot detection for loops and functions
-//! - Type specialization information for the JIT compiler
-//! - Cranelift-based native code generation (when `jit` feature is enabled)
-//!
-//! Phase 1: Type tracking and hot-spot detection
-//! Phase 2: Cranelift-based JIT compilation (current)
+//! - [`hotspot`] counts loop iterations and calls to find hot code.
+//! - [`types`] records the operand types seen at instructions.
+//! - With the `jit` feature, hot functions are compiled to native code with
+//!   Cranelift: [`analysis`] infers types, [`codegen`] generates the code
+//!   on the [`worker`] thread, and [`native`] defines how native code and
+//!   the interpreter hand control to each other.
 
 #[cfg(feature = "jit")]
-pub mod compiler;
+pub mod analysis;
+#[cfg(feature = "jit")]
+pub mod codegen;
 pub mod hotspot;
-pub mod types;
-
 #[cfg(feature = "jit")]
-pub use compiler::{CompiledFunction, CompiledPattern, JitCompiler, JitError, JitResult, JitStats};
-pub use hotspot::{HotSpotDetector, HotSpotKind, HotSpotStats};
+pub mod inline;
+#[cfg(feature = "jit")]
+pub mod native;
+pub mod types;
+#[cfg(feature = "jit")]
+pub mod worker;
+
+pub use hotspot::{CodeLocation, HotSpotDetector, HotSpotKind, HotSpotStats};
+#[cfg(feature = "jit")]
+pub use native::JitStats;
 pub use types::{TypeFeedback, TypeProfile, WalrusType};

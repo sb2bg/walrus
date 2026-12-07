@@ -1,6 +1,4 @@
 use std::fmt::Write as FmtWrite;
-use std::io::Read;
-use std::sync::{Arc, Mutex};
 
 use hyper::http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::http::{HeaderMap, Method, Response, StatusCode, Uri, Version};
@@ -47,7 +45,6 @@ pub enum HttpReadOutcome {
 }
 
 const HTTP_MAX_HEADER_BYTES: usize = 64 * 1024;
-const HTTP_READ_CHUNK_BYTES: usize = 4096;
 const HTTP_MAX_HEADER_COUNT: usize = 128;
 
 pub fn http_parse_request_line(line: &str) -> Result<HttpRequestLine, String> {
@@ -247,23 +244,26 @@ pub fn http_build_response(
             || value.contains('\r')
             || value.contains('\n')
         {
-            return Err(WalrusError::GenericError {
+            return Err(Box::new(WalrusError::GenericError {
                 message: "http.response: header names/values must not contain newlines".to_string(),
-            });
+            }));
         }
 
-        let parsed_name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| WalrusError::GenericError {
+        let parsed_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            Box::new(WalrusError::GenericError {
                 message: format!("http.response: invalid header name '{name}'"),
-            })?;
-        let parsed_value = HeaderValue::from_str(value).map_err(|_| WalrusError::GenericError {
-            message: format!("http.response: invalid header value for '{name}'"),
+            })
+        })?;
+        let parsed_value = HeaderValue::from_str(value).map_err(|_| {
+            Box::new(WalrusError::GenericError {
+                message: format!("http.response: invalid header value for '{name}'"),
+            })
         })?;
         header_map.append(parsed_name, parsed_value);
     }
 
     if !header_map.contains_key(CONTENT_LENGTH) {
-        let len = body.as_bytes().len().to_string();
+        let len = body.len().to_string();
         let len_value = HeaderValue::from_str(&len).expect("content-length is always valid");
         header_map.insert(CONTENT_LENGTH, len_value);
     }
@@ -284,110 +284,70 @@ pub fn http_build_response(
         builder = builder.header(name, value);
     }
 
-    let response = builder
-        .body(body.to_string())
-        .map_err(|err| WalrusError::GenericError {
+    let response = builder.body(body.to_string()).map_err(|err| {
+        Box::new(WalrusError::GenericError {
             message: format!("http.response: failed to build response: {err}"),
-        })?;
+        })
+    })?;
 
     Ok(serialize_http_response(&response))
 }
 
-pub fn http_read_request_from_shared_stream(
-    stream: &Arc<Mutex<super::SharedTcpStream>>,
+/// Take one HTTP request from the front of `buf`, the bytes read from a
+/// connection so far, if they hold all of it; `eof` says no more will come.
+/// `None` means the request is incomplete: read more and try again.
+pub fn http_take_request(
+    buf: &mut Vec<u8>,
     max_body_bytes: usize,
-) -> Result<HttpReadOutcome, String> {
-    let mut stream = stream
-        .lock()
-        .map_err(|_| "http.read_request: stream lock poisoned".to_string())?;
-    let stream = &mut *stream;
-    let (reader, read_buffer) = (&mut stream.stream, &mut stream.read_buffer);
-    http_read_request_from_reader(reader, read_buffer, max_body_bytes)
-}
-
-fn http_read_request_from_reader<R: Read>(
-    reader: &mut R,
-    read_buffer: &mut Vec<u8>,
-    max_body_bytes: usize,
-) -> Result<HttpReadOutcome, String> {
-    let mut buf = std::mem::take(read_buffer);
-    let mut temp = [0u8; HTTP_READ_CHUNK_BYTES];
-
-    let parsed_head = loop {
-        match parse_http_head(&buf) {
-            Ok(Some(head)) => break head,
-            Ok(None) => {
-                if buf.len() >= HTTP_MAX_HEADER_BYTES {
-                    return Ok(HttpReadOutcome::BadRequest(
-                        "request headers too large".to_string(),
-                    ));
-                }
-
-                let read = reader
-                    .read(&mut temp)
-                    .map_err(|err| format!("http.read_request: read failed: {err}"))?;
-
-                if read == 0 {
-                    if buf.is_empty() {
-                        return Ok(HttpReadOutcome::Eof);
-                    }
-                    return Ok(HttpReadOutcome::BadRequest(
-                        "unexpected EOF while reading request headers".to_string(),
-                    ));
-                }
-
-                buf.extend_from_slice(&temp[..read]);
-            }
-            Err(message) => return Ok(HttpReadOutcome::BadRequest(message)),
+    eof: bool,
+) -> Option<HttpReadOutcome> {
+    let bad = |buf: &mut Vec<u8>, message: String| {
+        // The connection is unusable after a bad request.
+        buf.clear();
+        Some(HttpReadOutcome::BadRequest(message))
+    };
+    let parsed_head = match parse_http_head(buf) {
+        Ok(Some(head)) => head,
+        Ok(None) if buf.len() >= HTTP_MAX_HEADER_BYTES => {
+            return bad(buf, "request headers too large".to_string());
         }
+        Ok(None) if eof && buf.is_empty() => return Some(HttpReadOutcome::Eof),
+        Ok(None) if eof => {
+            return bad(
+                buf,
+                "unexpected EOF while reading request headers".to_string(),
+            );
+        }
+        Ok(None) => return None,
+        Err(message) => return bad(buf, message),
     };
 
     if parsed_head.content_length > max_body_bytes {
-        return Ok(HttpReadOutcome::BadRequest(format!(
-            "request body too large: {} > {}",
-            parsed_head.content_length, max_body_bytes
-        )));
+        return bad(
+            buf,
+            format!(
+                "request body too large: {} > {}",
+                parsed_head.content_length, max_body_bytes
+            ),
+        );
     }
 
-    let remaining = if parsed_head.bytes_consumed < buf.len() {
-        &buf[parsed_head.bytes_consumed..]
-    } else {
-        &[]
-    };
-    let split_at = remaining.len().min(parsed_head.content_length);
-    let mut body_bytes = remaining[..split_at].to_vec();
-    if remaining.len() > parsed_head.content_length {
-        read_buffer.extend_from_slice(&remaining[parsed_head.content_length..]);
-    }
-
-    while body_bytes.len() < parsed_head.content_length {
-        let remaining = parsed_head.content_length - body_bytes.len();
-        let to_read = remaining.min(HTTP_READ_CHUNK_BYTES);
-
-        let read = reader
-            .read(&mut temp[..to_read])
-            .map_err(|err| format!("http.read_request: read failed: {err}"))?;
-
-        if read == 0 {
-            return Ok(HttpReadOutcome::BadRequest(
-                "unexpected EOF while reading request body".to_string(),
-            ));
+    let end = parsed_head.bytes_consumed + parsed_head.content_length;
+    if buf.len() < end {
+        if eof {
+            return bad(buf, "unexpected EOF while reading request body".to_string());
         }
-
-        body_bytes.extend_from_slice(&temp[..read]);
+        return None;
     }
+    let body_bytes = buf[parsed_head.bytes_consumed..end].to_vec();
+    buf.drain(..end);
 
-    let body = match String::from_utf8(body_bytes) {
-        Ok(body) => body,
-        Err(_) => {
-            return Ok(HttpReadOutcome::BadRequest(
-                "request body is not valid UTF-8".to_string(),
-            ));
-        }
+    let Ok(body) = String::from_utf8(body_bytes) else {
+        return bad(buf, "request body is not valid UTF-8".to_string());
     };
-
-    let content_length = i64::try_from(parsed_head.content_length)
-        .map_err(|_| "http.read_request: content-length exceeds supported size".to_string())?;
+    let Ok(content_length) = i64::try_from(parsed_head.content_length) else {
+        return bad(buf, "content-length exceeds supported size".to_string());
+    };
 
     let path = if parsed_head.uri.path().is_empty() {
         "/".to_string()
@@ -395,7 +355,7 @@ fn http_read_request_from_reader<R: Read>(
         parsed_head.uri.path().to_string()
     };
 
-    Ok(HttpReadOutcome::Request(HttpRequest {
+    Some(HttpReadOutcome::Request(HttpRequest {
         method: parsed_head.method.as_str().to_string(),
         target: parsed_head.target,
         path,
@@ -534,12 +494,16 @@ fn http_version_token(version: Version) -> &'static str {
 }
 
 fn status_code_from_i64(code: i64, context: &str) -> WalrusResult<StatusCode> {
-    let code_u16 = u16::try_from(code).map_err(|_| WalrusError::GenericError {
-        message: format!("{context}: invalid status code {code}"),
+    let code_u16 = u16::try_from(code).map_err(|_| {
+        Box::new(WalrusError::GenericError {
+            message: format!("{context}: invalid status code {code}"),
+        })
     })?;
 
-    StatusCode::from_u16(code_u16).map_err(|_| WalrusError::GenericError {
-        message: format!("{context}: invalid status code {code}"),
+    StatusCode::from_u16(code_u16).map_err(|_| {
+        Box::new(WalrusError::GenericError {
+            message: format!("{context}: invalid status code {code}"),
+        })
     })
 }
 

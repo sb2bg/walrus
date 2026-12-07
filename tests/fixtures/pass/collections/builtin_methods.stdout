@@ -1,0 +1,42 @@
+[10, 6, 16, 2]
+[5, 3, 8]
+17
+8
+[true, false]
+[5, 0]
+[17, 3.5, 0]
+[1, 8, void]
+[5, 1, false]
+[1, 3, 5, 8]
+[5, 3, 8, 1]
+[[3, 8], [8, 1], []]
+[2, -1, 2]
+5, 3, 8, 1
+[(0, 5), (1, 3), (2, 8), (3, 1)]
+[(5, a), (3, b)]
+[[1, 3, 5, 8, 9, 10], 4]
+[fig, pear, kiwi, banana]
+{3: [fig], 4: [pear, kiwi], 6: [banana]}
+[banana, banana]
+[FIG, PEAR, KIWI, BANANA]
+[a, b, c]
+[[1, 2], [1, 5], [2, 1]]
+[4, -1, 2]
+[ababab, 007, x  |]
+[43, 5]
+[[h, é, l, l, o], [a, b], world, Hello]
+[x |,  x|, true]
+[true, false, true]
+[(a, 1)]
+[1, void, 0]
+2
+2
+[3, 10, 1]
+[7, 26, 3, true]
+2
+70
+35
+18000000
+Cannot convert 'abc' to an int
+Cannot order string and int
+no method

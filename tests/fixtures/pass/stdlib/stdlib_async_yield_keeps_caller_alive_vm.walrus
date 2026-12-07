@@ -1,0 +1,23 @@
+import "std/async" as asyncx;
+
+// A task that collects garbage while its spawner is suspended in yield() must
+// not free the spawner's values.
+async fn worker : n {
+    let i = 0;
+    while i < 5000 {
+        let junk = [i, "w" + core.str(i)];
+        i = i + 1;
+    }
+    core.gc();
+    return n;
+}
+
+fn main : n {
+    let data = [1, 2, n];
+    let task = asyncx.spawn(worker, [n]);
+    asyncx.yield();
+    println(data);
+    println(await task);
+}
+
+main(7);

@@ -8,15 +8,15 @@ This directory contains a comprehensive benchmark suite comparing Python and Wal
 
 ```bash
 cd benchmarks
-./run_benchmarks.sh
+python3 run_benchmarks.py
 ```
 
 The harness does repeated high-resolution timings and reports median, mean, and best run.
 Useful options:
 
 ```bash
-./run_benchmarks.sh --iterations 7 --warmups 1
-./run_benchmarks.sh --filter iteration
+python3 run_benchmarks.py --iterations 7 --warmups 1
+python3 run_benchmarks.py --filter iteration
 ```
 
 ### Run individual benchmarks:

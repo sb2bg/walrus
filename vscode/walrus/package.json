@@ -35,6 +35,46 @@
         "path": "./syntaxes/walrus.tmLanguage.json"
       }
     ],
+    "semanticTokenModifiers": [
+      {
+        "id": "overloaded",
+        "description": "An operator that calls a struct's operator method (fn + : self, other), because its left operand is an instance of that struct."
+      },
+      {
+        "id": "possiblyOverloaded",
+        "description": "An operator that calls a struct's operator method if its left operand, whose type is not known, is an instance of a struct that defines one."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "walrus",
+        "scopes": {
+          "operator.overloaded": [
+            "keyword.operator.overloaded.walrus"
+          ],
+          "operator.possiblyOverloaded": [
+            "keyword.operator.possibly-overloaded.walrus"
+          ]
+        }
+      }
+    ],
+    "configurationDefaults": {
+      "[walrus]": {
+        "editor.semanticHighlighting.enabled": true
+      },
+      "editor.semanticTokenColorCustomizations": {
+        "rules": {
+          "operator.overloaded:walrus": {
+            "bold": true,
+            "underline": true
+          },
+          "operator.possiblyOverloaded:walrus": {
+            "italic": true,
+            "underline": true
+          }
+        }
+      }
+    },
     "configuration": {
       "title": "Walrus",
       "properties": {

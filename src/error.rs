@@ -81,6 +81,10 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
         String {
             escape: bool,
         },
+        /// `r"..."` (hashed: `r#"..."#`): no escapes.
+        RawString {
+            hashed: bool,
+        },
         LineComment,
         BlockComment {
             prev_star: bool,
@@ -126,6 +130,28 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
                     continue;
                 }
 
+                let starts_raw =
+                    ch == 'r' && prev_char.is_none_or(|prev| !is_ident_char(prev)) && {
+                        let mut ahead = chars.clone();
+                        match ahead.next() {
+                            Some('"') => true,
+                            Some('#') => ahead.next() == Some('"'),
+                            _ => false,
+                        }
+                    };
+                if starts_raw {
+                    out.push(ch);
+                    let hashed = chars.peek() == Some(&'#');
+                    if hashed {
+                        out.push(chars.next().unwrap_or('#'));
+                    }
+                    let quote = chars.next().unwrap_or('"');
+                    out.push(quote);
+                    prev_char = Some(quote);
+                    state = ScannerState::RawString { hashed };
+                    continue;
+                }
+
                 let starts_fstring = ch == 'f'
                     && matches!(chars.peek(), Some('"'))
                     && prev_char.is_none_or(|prev| !is_ident_char(prev));
@@ -161,6 +187,17 @@ pub fn preprocess_fstrings_for_lexer(source: &str) -> String {
 
                 prev_char = Some(ch);
                 state = ScannerState::String { escape };
+            }
+            ScannerState::RawString { hashed } => {
+                out.push(ch);
+                prev_char = Some(ch);
+                if ch == '"' && (!hashed || chars.peek() == Some(&'#')) {
+                    if hashed {
+                        out.push(chars.next().unwrap_or('#'));
+                        prev_char = Some('#');
+                    }
+                    state = ScannerState::Normal;
+                }
             }
             ScannerState::LineComment => {
                 out.push(ch);
@@ -328,14 +365,23 @@ pub fn escape_string<T>(
     }
 }
 
+/// A raw string literal's text: everything between `r` plus `hashes` `#`
+/// and the quotes, taken as written.
+pub fn raw_string(spanned: Spanned<String>, hashes: usize) -> NodeKind {
+    let literal = spanned.value();
+    NodeKind::String(literal[2 + hashes..literal.len() - 1 - hashes].to_string())
+}
+
 pub fn parse_fstring<T>(
     spanned: Spanned<String>,
 ) -> Result<NodeKind, ParseError<usize, T, RecoveredParseError>> {
     use crate::ast::FStringPart;
-    use lalrpop_util::lalrpop_mod;
 
-    lalrpop_mod!(#[allow(clippy::all, unused_imports)] pub grammar);
-    let parser = grammar::ExpressionParser::new();
+    thread_local! {
+        // Building the parser compiles its lexer, so reuse one per thread.
+        static EXPRESSION_PARSER: crate::grammar::ExpressionParser =
+            crate::grammar::ExpressionParser::new();
+    }
 
     let raw = spanned.value();
     let normalized_raw;
@@ -368,6 +414,9 @@ pub fn parse_fstring<T>(
             '"' => Ok('"'),
             '{' => Ok('{'),
             '}' => Ok('}'),
+            '\'' => Ok('\''),
+            '0' => Ok('\0'),
+            'e' => Ok('\x1b'),
             'u' => Err(ParseError::User {
                 error: RecoveredParseError::InvalidUnicodeEscapeSequence(span),
             }),
@@ -388,6 +437,27 @@ pub fn parse_fstring<T>(
                 content_offset + slash_pos,
                 content_offset + slash_pos + 1 + next_ch.len_utf8(),
             );
+            if next_ch == 'u' && char_indices.peek().is_some_and(|&(_, c)| c == '{') {
+                // \u{...}: a character by its code point in hex.
+                char_indices.next();
+                let mut digits = String::new();
+                let mut end = slash_pos + 3;
+                for (pos, c) in char_indices.by_ref() {
+                    end = pos + c.len_utf8();
+                    if c == '}' {
+                        break;
+                    }
+                    digits.push(c);
+                }
+                let span = base_span.in_same_file(content_offset + slash_pos, content_offset + end);
+                return u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| (c, next_ch))
+                    .ok_or(ParseError::User {
+                        error: RecoveredParseError::InvalidUnicodeEscapeSequence(span),
+                    });
+            }
             Ok((decode_fstring_escape(next_ch, escape_span)?, next_ch))
         } else {
             let escape_span =
@@ -519,7 +589,9 @@ pub fn parse_fstring<T>(
                 });
             }
 
-            match parser.parse(base_span.file_id(), &expr_str) {
+            let parsed =
+                EXPRESSION_PARSER.with(|parser| parser.parse(base_span.file_id(), &expr_str));
+            match parsed {
                 Ok(node) => {
                     // Adjust the span to reflect the actual position in the source file
                     let expr_span = node.span();
@@ -786,11 +858,13 @@ pub enum WalrusError {
         second_arg: String,
     },
 
-    #[error("Invalid operation '{op}' on operands '{left}' and '{right}'")]
+    #[error("Invalid operation '{op}' on operands '{left}' and '{right}'{hint}")]
     InvalidOperation {
         op: Opcode,
         left: String,
         right: String,
+        /// More on what went wrong, starting with its punctuation, or empty.
+        hint: String,
         left_span: Option<Span>,
         right_span: Option<Span>,
         context: ErrorContext,
@@ -815,6 +889,9 @@ pub enum WalrusError {
 
     #[error("Continue statement outside of loop")]
     ContinueOutsideLoop { context: ErrorContext },
+
+    #[error("A match used as a value needs an expression after each `=>`")]
+    StatementArmInMatchValue { block: bool, context: ErrorContext },
 
     #[error("Expected type '{expected}', but found type '{found}'")]
     TypeMismatch {
@@ -905,6 +982,15 @@ pub enum WalrusError {
     #[error("Division by zero")]
     DivisionByZero { context: ErrorContext },
 
+    #[error("Integer overflow in '{operation}'")]
+    IntegerOverflow {
+        operation: String,
+        context: ErrorContext,
+    },
+
+    #[error("Maximum call depth of {limit} exceeded")]
+    StackOverflow { limit: usize, context: ErrorContext },
+
     #[error("Cannot get length of non-indexable type '{type_name}'")]
     NoLength {
         type_name: String,
@@ -958,6 +1044,12 @@ pub enum WalrusError {
     InvalidMemberAccessTarget {
         object_type: String,
         member_type: String,
+        context: ErrorContext,
+    },
+
+    #[error("{message}")]
+    InvalidStruct {
+        message: String,
         context: ErrorContext,
     },
 
@@ -1040,6 +1132,7 @@ impl WalrusError {
                 op,
                 left,
                 right,
+                hint: _,
                 left_span,
                 right_span,
                 context,
@@ -1122,15 +1215,15 @@ impl WalrusError {
         }
     }
 
-    pub fn with_call_site(self, context: ErrorContext) -> Self {
+    pub fn with_call_site(self: Box<Self>, context: ErrorContext) -> Box<Self> {
         if self.source_context().is_some() {
             return self;
         }
 
-        WalrusError::RuntimeError {
+        Box::new(WalrusError::RuntimeError {
             message: self.to_string(),
             context,
-        }
+        })
     }
 
     fn diagnostic_labels(&self, context: &ErrorContext) -> Vec<DiagnosticLabel> {
@@ -1146,6 +1239,12 @@ impl WalrusError {
             WalrusError::ReturnOutsideFunction { .. } => "return is only valid inside a function",
             WalrusError::BreakOutsideLoop { .. } => "break is only valid inside a loop",
             WalrusError::ContinueOutsideLoop { .. } => "continue is only valid inside a loop",
+            WalrusError::StatementArmInMatchValue { block: true, .. } => {
+                "this arm is a block, which has no value; write the value itself"
+            }
+            WalrusError::StatementArmInMatchValue { block: false, .. } => {
+                "this arm is a statement, which has no value"
+            }
             WalrusError::TypeMismatch {
                 expected, found, ..
             } => {
@@ -1156,6 +1255,7 @@ impl WalrusError {
             }
             WalrusError::Exception { .. } => "exception thrown here",
             WalrusError::RuntimeError { .. } => "runtime error occurs here",
+            WalrusError::InvalidStruct { .. } => "in this struct definition",
             WalrusError::InvalidEscapeSequence { .. } => "invalid escape sequence",
             WalrusError::InvalidUnicodeEscapeSequence { .. } => "invalid unicode escape",
             WalrusError::FStringParseError { .. } => "invalid expression inside f-string",
@@ -1230,6 +1330,8 @@ impl WalrusError {
                 }];
             }
             WalrusError::DivisionByZero { .. } => "division by zero",
+            WalrusError::IntegerOverflow { .. } => "result does not fit in a 64-bit integer",
+            WalrusError::StackOverflow { .. } => "this call exceeded the maximum call depth",
             WalrusError::NoLength { type_name, .. } => {
                 return vec![DiagnosticLabel {
                     span: context.span(),
@@ -1338,6 +1440,7 @@ impl WalrusError {
             ReturnOutsideFunction,
             BreakOutsideLoop,
             ContinueOutsideLoop,
+            StatementArmInMatchValue,
             TypeMismatch,
             Exception,
             RuntimeError,
@@ -1352,6 +1455,8 @@ impl WalrusError {
             AccessReleasedMemory,
             NotIterable,
             DivisionByZero,
+            IntegerOverflow,
+            StackOverflow,
             NoLength,
             StackUnderflow,
             InvalidInstruction,
@@ -1362,6 +1467,7 @@ impl WalrusError {
             MethodNotFound,
             MemberNotFound,
             InvalidMemberAccessTarget,
+            InvalidStruct,
             StructMethodMustBeVmFunction,
             InvalidMethodReceiver,
             ModuleNotFound,
@@ -1380,7 +1486,7 @@ pub fn parser_err_mapper(
     let context = |span| source_ref.error_context(span);
 
     match err {
-        ParseError::UnrecognizedEOF {
+        ParseError::UnrecognizedEof {
             expected: _,
             location,
         } => WalrusError::UnexpectedEndOfInput {

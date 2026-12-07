@@ -184,7 +184,7 @@ pub struct DebugContext<'a> {
     pub globals: &'a [crate::value::Value],
     pub call_stack: &'a [DebugCallFrame],
     pub debug_info: Option<&'a crate::vm::instruction_set::DebugInfo>,
-    pub instructions: &'a [crate::vm::opcode::Instruction],
+    pub opcodes: &'a [crate::vm::opcode::Opcode],
     pub source: &'a str,
 }
 
@@ -322,10 +322,7 @@ pub enum DebuggerCommand {
 fn print_location(ctx: &DebugContext) {
     let line = ctx.debug_info.and_then(|di| di.line_table.get_line(ctx.ip));
 
-    if ctx.ip < ctx.instructions.len() {
-        let instr = &ctx.instructions[ctx.ip];
-        let opcode = instr.opcode();
-
+    if let Some(opcode) = ctx.opcodes.get(ctx.ip) {
         if let Some(line_num) = line {
             println!("-> Line {}, IP {}: {:?}", line_num, ctx.ip, opcode);
             // Show the source line

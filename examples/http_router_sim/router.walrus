@@ -231,7 +231,7 @@ struct App {
 
             // Spawn each connection handler as an async task
             // This lets us accept the next connection immediately
-            asyncx.spawn(self.handle_connection, [self, stream]);
+            asyncx.spawn(self.handle_connection, [stream]);
         }
     }
 
@@ -250,7 +250,7 @@ struct App {
         while served < max_requests {
             let stream = await net.tcp_accept(listener);
 
-            let task = asyncx.spawn(self.handle_connection, [self, stream]);
+            let task = asyncx.spawn(self.handle_connection, [stream]);
             tasks = tasks + [task];
             served = served + 1;
         }

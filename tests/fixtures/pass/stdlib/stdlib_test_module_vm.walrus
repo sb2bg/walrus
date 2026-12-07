@@ -1,0 +1,18 @@
+import "std/test";
+
+let result = test.run({
+    "adds": : { test.assert_eq(1 + 1, 2); },
+    "differs": : { test.assert_ne([1], [2]); },
+    "near": : { test.assert_near(0.1 + 0.2, 0.3, 0.000001); },
+    "throws": : { test.assert_eq(test.assert_throws(: { throw "boom"; }), "boom"); },
+    "wrong": : { test.assert_eq("a", "b"); },
+    "falsy": : { test.assert(false, "should hold"); },
+});
+println([result["passed"], result["failed"]]);
+println(result["failures"].map(: f { return f[0]; }));
+
+let ordered = test.run([
+    ("second", : { test.assert(true, "holds"); }),
+    ("first", : { test.fail("on purpose"); }),
+]);
+println([ordered["passed"], ordered["failed"]]);

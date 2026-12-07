@@ -6,27 +6,32 @@ use tower_lsp::jsonrpc::{Error as JsonRpcError, ErrorCode, Result};
 use tower_lsp::lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
     DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlight, DocumentHighlightKind,
-    DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
-    HoverProviderCapability, InitializeParams, InitializeResult, InsertTextFormat, Location,
-    MarkupContent, MarkupKind, MessageType, OneOf, ParameterInformation, ParameterLabel, Position,
-    PrepareRenameResponse, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation,
-    SymbolKind as LspSymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
-    WorkspaceEdit,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
+    DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, DocumentSymbol,
+    DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
+    InitializeParams, InitializeResult, InsertTextFormat, Location, MarkupContent, MarkupKind,
+    MessageType, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
+    Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities, SignatureHelp,
+    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolKind as LspSymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
+};
+use tower_lsp::lsp_types::{
+    SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens,
+    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams,
+    SemanticTokensResult,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 use walrus::lsp_support::{
-    Analysis, Definition, DiagnosticSeverity as WalrusDiagnosticSeverity, ParseDiagnostic,
-    SymbolKind as WalrusSymbolKind, analyze,
+    Analysis, Definition, DiagnosticSeverity as WalrusDiagnosticSeverity, OperatorTarget,
+    OperatorUse, ParseDiagnostic, SymbolKind as WalrusSymbolKind, analyze,
 };
 use walrus::span::Span;
 
 const KEYWORDS: &[&str] = &[
-    "let", "fn", "struct", "return", "if", "else", "while", "for", "in", "break", "continue",
-    "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await", "and",
-    "or", "not", "start", "end", "print", "println",
+    "let", "fn", "struct", "return", "if", "else", "match", "while", "for", "in", "break",
+    "continue", "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await",
+    "and", "or", "not", "print", "println",
 ];
 
 struct BuiltinInfo {
@@ -37,6 +42,23 @@ struct BuiltinInfo {
 }
 
 const BUILTINS: &[BuiltinInfo] = &[];
+
+/// The semantic tokens the server reports: operators that call a struct's
+/// operator method (`overloaded`), or may (`possiblyOverloaded`), so that
+/// editors can show them apart from arithmetic. The VS Code extension
+/// styles them.
+const OVERLOADED: u32 = 1 << 0;
+const POSSIBLY_OVERLOADED: u32 = 1 << 1;
+
+fn semantic_tokens_legend() -> SemanticTokensLegend {
+    SemanticTokensLegend {
+        token_types: vec![SemanticTokenType::OPERATOR],
+        token_modifiers: vec![
+            SemanticTokenModifier::new("overloaded"),
+            SemanticTokenModifier::new("possiblyOverloaded"),
+        ],
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DocumentState {
@@ -99,7 +121,17 @@ impl LanguageServer for Backend {
                     work_done_progress_options: Default::default(),
                 })),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
+                semantic_tokens_provider: Some(
+                    SemanticTokensOptions {
+                        legend: semantic_tokens_legend(),
+                        full: Some(SemanticTokensFullOptions::Bool(true)),
+                        range: Some(false),
+                        ..SemanticTokensOptions::default()
+                    }
+                    .into(),
+                ),
                 signature_help_provider: Some(SignatureHelpOptions {
                     trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
                     retrigger_characters: Some(vec![",".to_string()]),
@@ -160,6 +192,16 @@ impl LanguageServer for Backend {
         let Some(offset) = position_to_byte(&doc.text, position) else {
             return Ok(None);
         };
+
+        if let Some(operator) = doc.analysis.operator_at_offset(offset) {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: operator_hover_markdown(&doc.text, &doc.analysis, operator),
+                }),
+                range: Some(span_to_range(&doc.text, operator.span)),
+            }));
+        }
 
         if let Some((identifier, span)) = identifier_at_offset(&doc.text, offset) {
             if let Some(keyword_docs) = keyword_docs(&identifier) {
@@ -266,6 +308,18 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
+        if let Some(operator) = doc.analysis.operator_at_offset(offset) {
+            let location = |span| Location::new(uri.clone(), span_to_range(&doc.text, span));
+            return Ok(Some(match &operator.target {
+                OperatorTarget::Method { definition, .. } => {
+                    GotoDefinitionResponse::Scalar(location(*definition))
+                }
+                OperatorTarget::Possible(candidates) => GotoDefinitionResponse::Array(
+                    candidates.iter().map(|(_, span)| location(*span)).collect(),
+                ),
+            }));
+        }
+
         let Some(definition) = definition_at_offset(&doc.analysis, offset) else {
             return Ok(None);
         };
@@ -274,6 +328,20 @@ impl LanguageServer for Backend {
             uri.clone(),
             span_to_range(&doc.text, definition.span),
         ))))
+    }
+
+    async fn semantic_tokens_full(
+        &self,
+        params: SemanticTokensParams,
+    ) -> Result<Option<SemanticTokensResult>> {
+        let docs = self.docs.read().await;
+        let Some(doc) = docs.get(&params.text_document.uri) else {
+            return Ok(None);
+        };
+        Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
+            result_id: None,
+            data: semantic_tokens(&doc.text, &doc.analysis),
+        })))
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
@@ -555,6 +623,24 @@ impl LanguageServer for Backend {
         let symbols = build_document_symbols(&doc.analysis, &doc.text);
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
     }
+
+    /// `walrus fmt` on the open document. A document that does not parse
+    /// is left as it is (its diagnostics already say why).
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        let uri = &params.text_document.uri;
+        let docs = self.docs.read().await;
+        let Some(doc) = docs.get(uri) else {
+            return Ok(None);
+        };
+        let Ok(formatted) = walrus::format::format_checked(&doc.text, uri.path()) else {
+            return Ok(None);
+        };
+        if formatted == doc.text {
+            return Ok(Some(Vec::new()));
+        }
+        let whole = span_to_range(&doc.text, Span::unknown(0, doc.text.len()));
+        Ok(Some(vec![TextEdit::new(whole, formatted)]))
+    }
 }
 
 fn completion_for_definition(definition: &Definition) -> CompletionItem {
@@ -606,6 +692,82 @@ fn function_snippet(name: &str, params: &[impl AsRef<str>]) -> String {
             .join(", ");
         format!("{name}({placeholders})")
     }
+}
+
+/// What hovering over an operator that calls (or may call) a struct's
+/// operator method shows.
+fn operator_hover_markdown(text: &str, analysis: &Analysis, operator: &OperatorUse) -> String {
+    let symbol = &operator.symbol;
+    let line = |span: Span| text[..span.0.min(text.len())].matches('\n').count() + 1;
+    match &operator.target {
+        OperatorTarget::Method {
+            struct_name,
+            definition,
+        } => {
+            // The method's own header, as its definition shows it.
+            let header = analysis
+                .definitions
+                .iter()
+                .find(|method| {
+                    method.name == *symbol
+                        && method.span.0 <= definition.0
+                        && definition.0 < method.span.1
+                })
+                .and_then(|method| method.detail.clone())
+                .unwrap_or_else(|| format!("fn {symbol} : self, other"));
+            format!(
+                "```walrus\n{header}\n```\n\n**Calls `{struct_name}`'s `{symbol}` method** \
+                 (line {}): its left operand is a `{struct_name}`.",
+                line(*definition)
+            )
+        }
+        OperatorTarget::Possible(candidates) => {
+            let structs = candidates
+                .iter()
+                .map(|(name, span)| format!("`{name}` (line {})", line(*span)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "**May call a struct's `{symbol}` method.** The type of its left operand is not \
+                 known here; if it is an instance of a struct that defines `{symbol}` \
+                 ({structs}), `{symbol}` calls that method."
+            )
+        }
+    }
+}
+
+/// The semantic tokens of a document: its operators that call or may call
+/// a struct's operator method, in order.
+fn semantic_tokens(text: &str, analysis: &Analysis) -> Vec<SemanticToken> {
+    let mut operators: Vec<&OperatorUse> = analysis.operators.iter().collect();
+    operators.sort_by_key(|operator| operator.span.0);
+    let mut tokens = Vec::with_capacity(operators.len());
+    let (mut last_line, mut last_start) = (0, 0);
+    for operator in operators {
+        let range = span_to_range(text, operator.span);
+        if range.start.line != range.end.line {
+            continue;
+        }
+        let modifiers = match operator.target {
+            OperatorTarget::Method { .. } => OVERLOADED,
+            OperatorTarget::Possible(_) => POSSIBLY_OVERLOADED,
+        };
+        let delta_line = range.start.line - last_line;
+        let delta_start = if delta_line == 0 {
+            range.start.character - last_start
+        } else {
+            range.start.character
+        };
+        tokens.push(SemanticToken {
+            delta_line,
+            delta_start,
+            length: range.end.character - range.start.character,
+            token_type: 0,
+            token_modifiers_bitset: modifiers,
+        });
+        (last_line, last_start) = (range.start.line, range.start.character);
+    }
+    tokens
 }
 
 fn definition_at_offset(analysis: &Analysis, offset: usize) -> Option<&Definition> {
@@ -676,9 +838,12 @@ fn keyword_docs(keyword: &str) -> Option<&'static str> {
         "async" => Some("Declares an asynchronous function that returns a task when called."),
         "await" => Some("Waits for a task to complete and yields its result."),
         "struct" => Some("Declares a struct type."),
-        "return" => Some("Returns a value from a function."),
+        "return" => Some("Returns a value from a function, or `void` with a bare `return;`."),
         "if" => Some("Conditional branch."),
         "else" => Some("Fallback branch for an `if` block."),
+        "match" => Some(
+            "Runs the first arm whose pattern matches a value: `1, 2 => { ... }`, a range `0..10 => value,`, or `_ => value,` for anything else. As an expression, gives the matching arm's value, or `void`.",
+        ),
         "while" => Some("Loops while a condition is true."),
         "for" => Some("Iterates over a range or iterable."),
         "in" => Some("Used by `for` loops to denote the source iterable."),
@@ -695,8 +860,6 @@ fn keyword_docs(keyword: &str) -> Option<&'static str> {
         "true" => Some("Boolean true literal."),
         "false" => Some("Boolean false literal."),
         "void" => Some("Void literal value."),
-        "start" => Some("Starts a test-style block."),
-        "end" => Some("Ends a test-style block."),
         "print" => Some("Prints a value without a newline."),
         "println" => Some("Prints a value with a newline."),
         _ => None,

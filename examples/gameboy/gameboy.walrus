@@ -1,0 +1,1353 @@
+// A Game Boy emulator: the CPU, memory map and cartridge banking, timer,
+// interrupts, the picture processor (background, window and sprites) and
+// the joypad, drawn in the terminal with colored half blocks.
+//
+//     walrus examples/gameboy/gameboy.walrus game.gb [options]
+//
+// Options:
+//     --small, --large   draw at half size (80x36 cells) or full size
+//                        (160x72); by default, whichever fits
+//     --frames N         stop after N frames
+//     --headless         emulate without drawing or reading keys
+//     --serial           print what the game sends to the serial port
+//                        (test ROMs report their results there)
+//     --screenshot FILE  write the last frame as a PPM image
+//     --fast             run as fast as possible instead of at 60 fps
+//     --press F:KEY,...  press keys at given frames, as in 120:enter,300:x
+//
+// Keys: arrows, X = A, Z = B, Enter = Start, Space or Backspace = Select,
+// Q or Esc to quit. There is no sound.
+
+import "std/io";
+import "std/math";
+import "std/sys";
+import "std/term";
+import "std/time";
+
+// ---------------------------------------------------------------------------
+// Cartridge
+// ---------------------------------------------------------------------------
+
+let rom = [];
+let rom_banks = 2;
+// 0: no banking, 1: MBC1, 3: MBC3, 5: MBC5.
+let mbc = 0;
+let has_battery = false;
+let rom_bank = 1;
+let bank_low = 1;
+let bank_high = 0;
+let mbc1_mode = 0;
+// Where 0x4000-0x7FFF and 0xA000-0xBFFF read from, minus their start.
+let rom_offset = 0;
+let eram = [0] * 0x2000;
+let ram_banks = 1;
+let ram_bank = 0;
+let ram_offset = -0xA000;
+let ram_enabled = false;
+
+fn load_cartridge : path {
+    rom = io.read_bytes(path);
+    if rom.len() < 0x8000 {
+        rom.extend([0xFF] * (0x8000 - rom.len()));
+    }
+    rom_banks = rom.len() / 0x4000;
+    let kind = rom[0x147];
+    if kind >= 0x01 and kind <= 0x03 {
+        mbc = 1;
+    } else if kind >= 0x0F and kind <= 0x13 {
+        mbc = 3;
+    } else if kind >= 0x19 and kind <= 0x1E {
+        mbc = 5;
+    } else if kind != 0 and kind != 0x08 and kind != 0x09 {
+        throw f"unsupported cartridge type {kind}";
+    }
+    has_battery = [0x03, 0x09, 0x0F, 0x10, 0x13, 0x1B, 0x1E].contains(kind);
+    let ram_sizes = [0, 1, 1, 4, 16, 8];
+    let size = rom[0x149];
+    ram_banks = ram_sizes[size] if size < 6 else 1;
+    if ram_banks == 0 {
+        ram_banks = 1;
+    }
+    eram = [0] * (ram_banks * 0x2000);
+    update_banks();
+}
+
+fn cartridge_title {
+    let text = "";
+    for i in 0x134..0x144 {
+        let byte = rom[i];
+        if byte == 0 {
+            break;
+        }
+        text = text + char(byte);
+    }
+    return text.trim();
+}
+
+fn update_banks {
+    if mbc == 1 {
+        rom_bank = bank_low | (bank_high << 5);
+        ram_bank = bank_high if mbc1_mode == 1 else 0;
+    }
+    rom_bank = rom_bank % rom_banks;
+    ram_bank = ram_bank % ram_banks;
+    rom_offset = rom_bank * 0x4000 - 0x4000;
+    ram_offset = ram_bank * 0x2000 - 0xA000;
+}
+
+fn write_mbc : addr, value {
+    if addr < 0x2000 {
+        ram_enabled = (value & 0x0F) == 0x0A;
+        return;
+    }
+    if mbc == 1 {
+        if addr < 0x4000 {
+            bank_low = value & 0x1F;
+            if bank_low == 0 {
+                bank_low = 1;
+            }
+        } else if addr < 0x6000 {
+            bank_high = value & 3;
+        } else {
+            mbc1_mode = value & 1;
+        }
+    } else if mbc == 3 {
+        if addr < 0x4000 {
+            rom_bank = value & 0x7F;
+            if rom_bank == 0 {
+                rom_bank = 1;
+            }
+        } else if addr < 0x6000 {
+            // RAM banks 0-3; 8-12 select the clock, which is not emulated.
+            ram_bank = value & 3;
+        }
+    } else if mbc == 5 {
+        if addr < 0x3000 {
+            rom_bank = (rom_bank & 0x100) | value;
+        } else if addr < 0x4000 {
+            rom_bank = (rom_bank & 0xFF) | ((value & 1) << 8);
+        } else if addr < 0x6000 {
+            ram_bank = value & 0x0F;
+        }
+    }
+    update_banks();
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+
+let vram = [0] * 0x2000;
+let wram = [0] * 0x2000;
+let oam = [0] * 0xA0;
+let hram = [0] * 0x80;
+// The I/O registers, 0xFF00-0xFF7F, as written.
+let io_regs = [0] * 0x80;
+let interrupt_enable = 0;
+let interrupt_flags = 0;
+
+fn read : addr {
+    if addr < 0x4000 {
+        return rom[addr];
+    }
+    if addr < 0x8000 {
+        return rom[rom_offset + addr];
+    }
+    if addr < 0xA000 {
+        return vram[addr - 0x8000];
+    }
+    if addr < 0xC000 {
+        return eram[ram_offset + addr] if ram_enabled else 0xFF;
+    }
+    if addr < 0xE000 {
+        return wram[addr - 0xC000];
+    }
+    if addr < 0xFE00 {
+        return wram[addr - 0xE000];
+    }
+    if addr < 0xFEA0 {
+        return oam[addr - 0xFE00];
+    }
+    if addr < 0xFF00 {
+        return 0xFF;
+    }
+    if addr < 0xFF80 {
+        return read_io(addr - 0xFF00);
+    }
+    if addr < 0xFFFF {
+        return hram[addr - 0xFF80];
+    }
+    return interrupt_enable;
+}
+
+fn write : addr, value {
+    if addr < 0x8000 {
+        write_mbc(addr, value);
+    } else if addr < 0xA000 {
+        vram[addr - 0x8000] = value;
+    } else if addr < 0xC000 {
+        if ram_enabled {
+            eram[ram_offset + addr] = value;
+        }
+    } else if addr < 0xE000 {
+        wram[addr - 0xC000] = value;
+    } else if addr < 0xFE00 {
+        wram[addr - 0xE000] = value;
+    } else if addr < 0xFEA0 {
+        oam[addr - 0xFE00] = value;
+    } else if addr < 0xFF00 {
+        // Unusable.
+    } else if addr < 0xFF80 {
+        write_io(addr - 0xFF00, value);
+    } else if addr < 0xFFFF {
+        hram[addr - 0xFF80] = value;
+    } else {
+        interrupt_enable = value;
+    }
+}
+
+fn read_io : reg {
+    if reg == 0x00 {
+        return read_joypad();
+    }
+    if reg == 0x04 {
+        return div_counter >> 8;
+    }
+    if reg == 0x0F {
+        return interrupt_flags | 0xE0;
+    }
+    if reg == 0x41 {
+        let coincidence = 4 if ly == io_regs[0x45] else 0;
+        return 0x80 | (io_regs[0x41] & 0x78) | coincidence | ppu_mode;
+    }
+    if reg == 0x44 {
+        return ly;
+    }
+    return io_regs[reg];
+}
+
+fn write_io : reg, value {
+    if reg == 0x02 {
+        // A transfer with the internal clock finishes at once, with no
+        // other Game Boy on the line.
+        if value & 0x81 == 0x81 {
+            serial_out(io_regs[0x01]);
+            io_regs[0x01] = 0xFF;
+            interrupt_flags |= 0x08;
+        }
+        io_regs[0x02] = value & 0x7F;
+    } else if reg == 0x04 {
+        div_counter = 0;
+    } else if reg == 0x0F {
+        interrupt_flags = value & 0x1F;
+    } else if reg == 0x40 {
+        let was_on = io_regs[0x40] & 0x80 != 0;
+        io_regs[0x40] = value;
+        if was_on and value & 0x80 == 0 {
+            ly = 0;
+            ppu_dot = 0;
+            ppu_mode = 0;
+        } else if not was_on and value & 0x80 != 0 {
+            ppu_mode = 2;
+            check_lyc();
+        }
+    } else if reg == 0x41 {
+        io_regs[0x41] = value & 0x78;
+    } else if reg == 0x44 {
+        // Read only.
+    } else if reg == 0x46 {
+        // OAM DMA, all at once.
+        let source = value << 8;
+        for i in 0..0xA0 {
+            oam[i] = read(source + i);
+        }
+    } else {
+        io_regs[reg] = value;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU
+// ---------------------------------------------------------------------------
+
+// The registers in the order instructions number them: B, C, D, E, H, L,
+// (HL) (memory, never stored here) and A.
+let r = [0x00, 0x13, 0x00, 0xD8, 0x01, 0x4D, 0, 0x01];
+// Flags: Z (0x80), N (0x40), H (0x20) and C (0x10).
+let f = 0xB0;
+let sp = 0xFFFE;
+let pc = 0x0100;
+let ime = false;
+let ei_pending = false;
+let halted = false;
+// The HALT bug: the byte after HALT is read twice.
+let halt_bug = false;
+
+fn zero : value {
+    return 0x80 if value == 0 else 0;
+}
+
+fn signed : byte {
+    return byte - 256 if byte > 127 else byte;
+}
+
+fn next_byte {
+    let value = read(pc);
+    pc = (pc + 1) & 0xFFFF;
+    return value;
+}
+
+fn next_word {
+    let low = next_byte();
+    return (next_byte() << 8) | low;
+}
+
+fn get_r : i {
+    if i == 6 {
+        return read((r[4] << 8) | r[5]);
+    }
+    return r[i];
+}
+
+fn set_r : i, value {
+    if i == 6 {
+        write((r[4] << 8) | r[5], value);
+    } else {
+        r[i] = value;
+    }
+}
+
+// The register pairs BC, DE, HL and SP.
+fn get_rp : p {
+    if p == 3 {
+        return sp;
+    }
+    return (r[p * 2] << 8) | r[p * 2 + 1];
+}
+
+fn set_rp : p, value {
+    if p == 3 {
+        sp = value;
+    } else {
+        r[p * 2] = value >> 8;
+        r[p * 2 + 1] = value & 0xFF;
+    }
+}
+
+fn push : value {
+    sp = (sp - 1) & 0xFFFF;
+    write(sp, value >> 8);
+    sp = (sp - 1) & 0xFFFF;
+    write(sp, value & 0xFF);
+}
+
+fn pop {
+    let low = read(sp);
+    sp = (sp + 1) & 0xFFFF;
+    let high = read(sp);
+    sp = (sp + 1) & 0xFFFF;
+    return (high << 8) | low;
+}
+
+// The conditions NZ, Z, NC and C.
+fn condition : y {
+    if y == 0 {
+        return f & 0x80 == 0;
+    }
+    if y == 1 {
+        return f & 0x80 != 0;
+    }
+    if y == 2 {
+        return f & 0x10 == 0;
+    }
+    return f & 0x10 != 0;
+}
+
+// ADD, ADC, SUB, SBC, AND, XOR, OR and CP of A with a value.
+fn alu : y, value {
+    let a = r[7];
+    if y <= 1 {
+        let carry = (f >> 4) & 1 if y == 1 else 0;
+        let sum = a + value + carry;
+        let half = 0x20 if (a & 0xF) + (value & 0xF) + carry > 0xF else 0;
+        f = zero(sum & 0xFF) | half | (0x10 if sum > 0xFF else 0);
+        r[7] = sum & 0xFF;
+    } else if y == 2 or y == 3 or y == 7 {
+        let carry = (f >> 4) & 1 if y == 3 else 0;
+        let diff = a - value - carry;
+        let half = 0x20 if (a & 0xF) - (value & 0xF) - carry < 0 else 0;
+        f = zero(diff & 0xFF) | 0x40 | half | (0x10 if diff < 0 else 0);
+        if y != 7 {
+            r[7] = diff & 0xFF;
+        }
+    } else if y == 4 {
+        a = a & value;
+        r[7] = a;
+        f = zero(a) | 0x20;
+    } else if y == 5 {
+        a = a ^ value;
+        r[7] = a;
+        f = zero(a);
+    } else {
+        a = a | value;
+        r[7] = a;
+        f = zero(a);
+    }
+}
+
+fn daa {
+    let a = r[7];
+    let carry = f & 0x10;
+    if f & 0x40 == 0 {
+        if carry != 0 or a > 0x99 {
+            a += 0x60;
+            carry = 0x10;
+        }
+        if f & 0x20 != 0 or (a & 0x0F) > 0x09 {
+            a += 0x06;
+        }
+    } else {
+        if carry != 0 {
+            a -= 0x60;
+        }
+        if f & 0x20 != 0 {
+            a -= 0x06;
+        }
+    }
+    a &= 0xFF;
+    r[7] = a;
+    f = zero(a) | (f & 0x40) | carry;
+}
+
+// Run one instruction, or start an interrupt; the clock cycles it took.
+fn step {
+    let pending = interrupt_enable & interrupt_flags & 0x1F;
+    if pending != 0 {
+        halted = false;
+        if ime {
+            ime = false;
+            let bit = 0;
+            while (pending >> bit) & 1 == 0 {
+                bit += 1;
+            }
+            interrupt_flags &= ~(1 << bit);
+            push(pc);
+            pc = 0x40 + bit * 8;
+            return 20;
+        }
+    }
+    if halted {
+        return 4;
+    }
+    // EI takes effect after the instruction that follows it.
+    let enable = ei_pending;
+    ei_pending = false;
+    let op = read(pc);
+    if halt_bug {
+        halt_bug = false;
+    } else {
+        pc = (pc + 1) & 0xFFFF;
+    }
+    let cycles = execute(op);
+    if enable {
+        ime = true;
+    }
+    return cycles;
+}
+
+// Instructions are decoded from the bits of the opcode, xx yyy zzz.
+fn execute : op {
+    let x = op >> 6;
+    let y = (op >> 3) & 7;
+    let z = op & 7;
+    if x == 1 {
+        if op == 0x76 {
+            // HALT. With IME off and an interrupt already waiting, it
+            // does not halt, and the next byte is read twice.
+            if ime or interrupt_enable & interrupt_flags & 0x1F == 0 {
+                halted = true;
+            } else {
+                halt_bug = true;
+            }
+            return 4;
+        }
+        set_r(y, get_r(z));
+        return 8 if y == 6 or z == 6 else 4;
+    }
+    if x == 2 {
+        alu(y, get_r(z));
+        return 8 if z == 6 else 4;
+    }
+    if x == 0 {
+        return execute_block0(y, z);
+    }
+    return execute_block3(y, z);
+}
+
+fn execute_block0 : y, z {
+    if z == 0 {
+        if y == 0 {
+            return 4;
+        }
+        if y == 1 {
+            let addr = next_word();
+            write(addr, sp & 0xFF);
+            write((addr + 1) & 0xFFFF, sp >> 8);
+            return 20;
+        }
+        if y == 2 {
+            // STOP: skips a byte; nothing here needs it to stop.
+            pc = (pc + 1) & 0xFFFF;
+            return 4;
+        }
+        let offset = signed(next_byte());
+        if y == 3 or condition(y - 4) {
+            pc = (pc + offset) & 0xFFFF;
+            return 12;
+        }
+        return 8;
+    }
+    let p = y >> 1;
+    let q = y & 1;
+    if z == 1 {
+        if q == 0 {
+            set_rp(p, next_word());
+            return 12;
+        }
+        let hl = (r[4] << 8) | r[5];
+        let value = get_rp(p);
+        let sum = hl + value;
+        let half = 0x20 if (hl & 0xFFF) + (value & 0xFFF) > 0xFFF else 0;
+        f = (f & 0x80) | half | (0x10 if sum > 0xFFFF else 0);
+        r[4] = (sum >> 8) & 0xFF;
+        r[5] = sum & 0xFF;
+        return 8;
+    }
+    if z == 2 {
+        let addr = 0;
+        if p == 0 {
+            addr = (r[0] << 8) | r[1];
+        } else if p == 1 {
+            addr = (r[2] << 8) | r[3];
+        } else {
+            // (HL+) and (HL-).
+            addr = (r[4] << 8) | r[5];
+            let next = (addr + 1 if p == 2 else addr - 1) & 0xFFFF;
+            r[4] = next >> 8;
+            r[5] = next & 0xFF;
+        }
+        if q == 0 {
+            write(addr, r[7]);
+        } else {
+            r[7] = read(addr);
+        }
+        return 8;
+    }
+    if z == 3 {
+        let value = get_rp(p);
+        set_rp(p, (value + 1 if q == 0 else value - 1) & 0xFFFF);
+        return 8;
+    }
+    if z == 4 {
+        let value = (get_r(y) + 1) & 0xFF;
+        set_r(y, value);
+        f = (f & 0x10) | zero(value) | (0x20 if value & 0x0F == 0 else 0);
+        return 12 if y == 6 else 4;
+    }
+    if z == 5 {
+        let value = (get_r(y) - 1) & 0xFF;
+        set_r(y, value);
+        f = (f & 0x10) | 0x40 | zero(value) | (0x20 if value & 0x0F == 0x0F else 0);
+        return 12 if y == 6 else 4;
+    }
+    if z == 6 {
+        set_r(y, next_byte());
+        return 12 if y == 6 else 8;
+    }
+    // Rotates of A, DAA, CPL, SCF and CCF.
+    let a = r[7];
+    if y == 0 {
+        let carry = a >> 7;
+        r[7] = ((a << 1) | carry) & 0xFF;
+        f = carry << 4;
+    } else if y == 1 {
+        let carry = a & 1;
+        r[7] = (a >> 1) | (carry << 7);
+        f = carry << 4;
+    } else if y == 2 {
+        r[7] = ((a << 1) | ((f >> 4) & 1)) & 0xFF;
+        f = (a >> 7) << 4;
+    } else if y == 3 {
+        r[7] = (a >> 1) | (((f >> 4) & 1) << 7);
+        f = (a & 1) << 4;
+    } else if y == 4 {
+        daa();
+    } else if y == 5 {
+        r[7] = a ^ 0xFF;
+        f = f | 0x60;
+    } else if y == 6 {
+        f = (f & 0x80) | 0x10;
+    } else {
+        f = (f & 0x80) | ((f & 0x10) ^ 0x10);
+    }
+    return 4;
+}
+
+fn execute_block3 : y, z {
+    let p = y >> 1;
+    let q = y & 1;
+    if z == 0 {
+        if y < 4 {
+            if condition(y) {
+                pc = pop();
+                return 20;
+            }
+            return 8;
+        }
+        if y == 4 {
+            write(0xFF00 + next_byte(), r[7]);
+            return 12;
+        }
+        if y == 6 {
+            r[7] = read(0xFF00 + next_byte());
+            return 12;
+        }
+        // ADD SP, d and LD HL, SP + d.
+        let byte = next_byte();
+        let result = (sp + signed(byte)) & 0xFFFF;
+        let half = 0x20 if (sp & 0xF) + (byte & 0xF) > 0xF else 0;
+        f = half | (0x10 if (sp & 0xFF) + byte > 0xFF else 0);
+        if y == 5 {
+            sp = result;
+            return 16;
+        }
+        r[4] = result >> 8;
+        r[5] = result & 0xFF;
+        return 12;
+    }
+    if z == 1 {
+        if q == 0 {
+            let value = pop();
+            if p == 3 {
+                r[7] = value >> 8;
+                f = value & 0xF0;
+            } else {
+                set_rp(p, value);
+            }
+            return 12;
+        }
+        if p == 0 {
+            pc = pop();
+            return 16;
+        }
+        if p == 1 {
+            pc = pop();
+            ime = true;
+            return 16;
+        }
+        if p == 2 {
+            pc = (r[4] << 8) | r[5];
+            return 4;
+        }
+        sp = (r[4] << 8) | r[5];
+        return 8;
+    }
+    if z == 2 {
+        if y < 4 {
+            let addr = next_word();
+            if condition(y) {
+                pc = addr;
+                return 16;
+            }
+            return 12;
+        }
+        if y == 4 {
+            write(0xFF00 + r[1], r[7]);
+            return 8;
+        }
+        if y == 5 {
+            write(next_word(), r[7]);
+            return 16;
+        }
+        if y == 6 {
+            r[7] = read(0xFF00 + r[1]);
+            return 8;
+        }
+        r[7] = read(next_word());
+        return 16;
+    }
+    if z == 3 {
+        if y == 0 {
+            pc = next_word();
+            return 16;
+        }
+        if y == 1 {
+            return execute_cb(next_byte());
+        }
+        if y == 6 {
+            ime = false;
+            ei_pending = false;
+            return 4;
+        }
+        if y == 7 {
+            ei_pending = true;
+            return 4;
+        }
+        return 4;
+    }
+    if z == 4 {
+        if y < 4 {
+            let addr = next_word();
+            if condition(y) {
+                push(pc);
+                pc = addr;
+                return 24;
+            }
+            return 12;
+        }
+        return 4;
+    }
+    if z == 5 {
+        if q == 0 {
+            push(((r[7] << 8) | f) if p == 3 else get_rp(p));
+            return 16;
+        }
+        if p == 0 {
+            let addr = next_word();
+            push(pc);
+            pc = addr;
+            return 24;
+        }
+        return 4;
+    }
+    if z == 6 {
+        alu(y, next_byte());
+        return 8;
+    }
+    // RST.
+    push(pc);
+    pc = y * 8;
+    return 16;
+}
+
+// The CB-prefixed instructions: rotates and shifts, BIT, RES and SET.
+fn execute_cb : op {
+    let x = op >> 6;
+    let y = (op >> 3) & 7;
+    let z = op & 7;
+    let value = get_r(z);
+    if x == 1 {
+        f = (f & 0x10) | 0x20 | zero((value >> y) & 1);
+        return 12 if z == 6 else 8;
+    }
+    let result = 0;
+    if x == 2 {
+        result = value & ~(1 << y);
+    } else if x == 3 {
+        result = value | (1 << y);
+    } else {
+        let carry = 0;
+        if y == 0 {
+            carry = value >> 7;
+            result = ((value << 1) | carry) & 0xFF;
+        } else if y == 1 {
+            carry = value & 1;
+            result = (value >> 1) | (carry << 7);
+        } else if y == 2 {
+            carry = value >> 7;
+            result = ((value << 1) | ((f >> 4) & 1)) & 0xFF;
+        } else if y == 3 {
+            carry = value & 1;
+            result = (value >> 1) | (((f >> 4) & 1) << 7);
+        } else if y == 4 {
+            carry = value >> 7;
+            result = (value << 1) & 0xFF;
+        } else if y == 5 {
+            carry = value & 1;
+            result = (value >> 1) | (value & 0x80);
+        } else if y == 6 {
+            result = ((value & 0x0F) << 4) | (value >> 4);
+        } else {
+            carry = value & 1;
+            result = value >> 1;
+        }
+        f = zero(result) | (carry << 4);
+    }
+    set_r(z, result);
+    return 16 if z == 6 else 8;
+}
+
+// ---------------------------------------------------------------------------
+// Timer
+// ---------------------------------------------------------------------------
+
+let div_counter = 0;
+let timer_counter = 0;
+// Clock cycles per TIMA step, by the low bits of TAC.
+let TIMER_PERIODS = [1024, 16, 64, 256];
+
+fn timer_step : cycles {
+    div_counter = (div_counter + cycles) & 0xFFFF;
+    let control = io_regs[0x07];
+    if control & 4 == 0 {
+        return;
+    }
+    timer_counter += cycles;
+    let period = TIMER_PERIODS[control & 3];
+    while timer_counter >= period {
+        timer_counter -= period;
+        let counter = io_regs[0x05] + 1;
+        if counter > 0xFF {
+            counter = io_regs[0x06];
+            interrupt_flags |= 0x04;
+        }
+        io_regs[0x05] = counter;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Picture processor
+// ---------------------------------------------------------------------------
+
+// The screen: one shade (0 lightest to 3 darkest) per pixel.
+let frame = [0] * (160 * 144);
+// The background's color numbers on the current line, before the palette,
+// for sprites drawn behind it.
+let line_colors = [0] * 160;
+// The X of the sprite that owns each pixel of the line, for priority.
+let line_owner = [0] * 160;
+let ly = 0;
+let ppu_dot = 0;
+let ppu_mode = 2;
+let window_line = 0;
+let frame_ready = false;
+
+fn check_lyc {
+    if ly == io_regs[0x45] and io_regs[0x41] & 0x40 != 0 {
+        interrupt_flags |= 0x02;
+    }
+}
+
+// Each line takes 456 cycles: 80 searching sprites (mode 2), 172 drawing
+// (mode 3) and the rest idle (mode 0). Lines 144-153 are vertical blank.
+fn ppu_step : cycles {
+    if io_regs[0x40] & 0x80 == 0 {
+        return;
+    }
+    ppu_dot += cycles;
+    if ly < 144 {
+        if ppu_mode == 2 and ppu_dot >= 80 {
+            ppu_mode = 3;
+        }
+        if ppu_mode == 3 and ppu_dot >= 252 {
+            ppu_mode = 0;
+            render_line();
+            if io_regs[0x41] & 0x08 != 0 {
+                interrupt_flags |= 0x02;
+            }
+        }
+        if ppu_dot >= 456 {
+            ppu_dot -= 456;
+            ly += 1;
+            if ly == 144 {
+                ppu_mode = 1;
+                interrupt_flags |= 0x01;
+                if io_regs[0x41] & 0x10 != 0 {
+                    interrupt_flags |= 0x02;
+                }
+                frame_ready = true;
+            } else {
+                ppu_mode = 2;
+                if io_regs[0x41] & 0x20 != 0 {
+                    interrupt_flags |= 0x02;
+                }
+            }
+            check_lyc();
+        }
+    } else if ppu_dot >= 456 {
+        ppu_dot -= 456;
+        ly += 1;
+        if ly == 154 {
+            ly = 0;
+            window_line = 0;
+            ppu_mode = 2;
+            if io_regs[0x41] & 0x20 != 0 {
+                interrupt_flags |= 0x02;
+            }
+        }
+        check_lyc();
+    }
+}
+
+// The address in video RAM of row `row` of tile `tile`, by the addressing
+// mode LCDC selects: tiles 0-255 from 0x8000, or -128-127 around 0x9000.
+fn tile_row : tile, row, unsigned_tiles {
+    if unsigned_tiles {
+        return tile * 16 + row * 2;
+    }
+    return 0x1000 + signed(tile) * 16 + row * 2;
+}
+
+fn render_line {
+    let control = io_regs[0x40];
+    let base = ly * 160;
+    let palette = io_regs[0x47];
+    if control & 0x01 == 0 {
+        // Background and window off: blank.
+        for x in 0..160 {
+            line_colors[x] = 0;
+            frame[base + x] = 0;
+        }
+    } else {
+        let unsigned_tiles = control & 0x10 != 0;
+        // The background, scrolled.
+        let y = (io_regs[0x42] + ly) & 0xFF;
+        let map = (0x1C00 if control & 0x08 != 0 else 0x1800) + (y >> 3) * 32;
+        let px = io_regs[0x43];
+        let x = 0;
+        while x < 160 {
+            let addr = tile_row(vram[map + (px >> 3)], y & 7, unsigned_tiles);
+            let low = vram[addr];
+            let high = vram[addr + 1];
+            let bit = 7 - (px & 7);
+            while bit >= 0 and x < 160 {
+                let color = (((high >> bit) & 1) << 1) | ((low >> bit) & 1);
+                line_colors[x] = color;
+                frame[base + x] = (palette >> (color * 2)) & 3;
+                x += 1;
+                bit -= 1;
+            }
+            px = ((px | 7) + 1) & 0xFF;
+        }
+        // The window, over it from (WX - 7, WY).
+        let wx = io_regs[0x4B] - 7;
+        if control & 0x20 != 0 and ly >= io_regs[0x4A] and wx < 160 {
+            let wmap = (0x1C00 if control & 0x40 != 0 else 0x1800) + (window_line >> 3) * 32;
+            let row = window_line & 7;
+            let start = wx if wx > 0 else 0;
+            for x in start..160 {
+                let wpx = x - wx;
+                let addr = tile_row(vram[wmap + (wpx >> 3)], row, unsigned_tiles);
+                let bit = 7 - (wpx & 7);
+                let color = (((vram[addr + 1] >> bit) & 1) << 1) | ((vram[addr] >> bit) & 1);
+                line_colors[x] = color;
+                frame[base + x] = (palette >> (color * 2)) & 3;
+            }
+            window_line += 1;
+        }
+    }
+    if control & 0x02 != 0 {
+        render_sprites(base, control);
+    }
+}
+
+// Up to ten sprites a line. Where they overlap, the one further left wins,
+// then the one earlier in OAM.
+fn render_sprites : base, control {
+    let height = 16 if control & 0x04 != 0 else 8;
+    let count = 0;
+    let cleared = false;
+    for i in 0..40 {
+        let entry = i * 4;
+        let top = oam[entry] - 16;
+        if ly < top or ly >= top + height {
+            continue;
+        }
+        count += 1;
+        if count > 10 {
+            break;
+        }
+        if not cleared {
+            for x in 0..160 {
+                line_owner[x] = 256;
+            }
+            cleared = true;
+        }
+        let left = oam[entry + 1] - 8;
+        let tile = oam[entry + 2];
+        let attributes = oam[entry + 3];
+        let row = ly - top;
+        if attributes & 0x40 != 0 {
+            row = height - 1 - row;
+        }
+        if height == 16 {
+            tile &= 0xFE;
+        }
+        let addr = tile * 16 + row * 2;
+        let low = vram[addr];
+        let high = vram[addr + 1];
+        let palette = io_regs[0x49] if attributes & 0x10 != 0 else io_regs[0x48];
+        let behind = attributes & 0x80 != 0;
+        let flipped = attributes & 0x20 != 0;
+        for col in 0..8 {
+            let x = left + col;
+            if x < 0 or x >= 160 or line_owner[x] <= left {
+                continue;
+            }
+            let bit = col if flipped else 7 - col;
+            let color = (((high >> bit) & 1) << 1) | ((low >> bit) & 1);
+            if color == 0 {
+                continue;
+            }
+            line_owner[x] = left;
+            if not behind or line_colors[x] == 0 {
+                frame[base + x] = (palette >> (color * 2)) & 3;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Joypad and serial port
+// ---------------------------------------------------------------------------
+
+// Pressed buttons as bits: Right, Left, Up, Down; and A, B, Select, Start.
+let pad_directions = 0;
+let pad_buttons = 0;
+
+fn read_joypad {
+    let select = io_regs[0x00] & 0x30;
+    let state = 0x0F;
+    if select & 0x10 == 0 {
+        state &= ~pad_directions;
+    }
+    if select & 0x20 == 0 {
+        state &= ~pad_buttons;
+    }
+    return 0xC0 | select | (state & 0x0F);
+}
+
+fn char : byte {
+    return core.chr(byte) if (byte >= 32 and byte < 127) or byte == 10 else "?";
+}
+
+let serial_text = [];
+
+fn serial_out : byte {
+    serial_text.push(char(byte));
+}
+
+// ---------------------------------------------------------------------------
+// Running
+// ---------------------------------------------------------------------------
+
+let CYCLES_PER_FRAME = 70224;
+
+// Run until the picture processor finishes a frame (or a frame's worth of
+// cycles passes with the screen off).
+fn run_frame {
+    frame_ready = false;
+    let spent = 0;
+    while not frame_ready and spent < CYCLES_PER_FRAME {
+        let cycles = step();
+        timer_step(cycles);
+        ppu_step(cycles);
+        spent += cycles;
+    }
+}
+
+fn reset_io {
+    let initial = [
+        [0x00, 0xCF], [0x05, 0x00], [0x06, 0x00], [0x07, 0xF8], [0x40, 0x91],
+        [0x41, 0x00], [0x42, 0x00], [0x43, 0x00], [0x45, 0x00], [0x47, 0xFC],
+        [0x48, 0xFF], [0x49, 0xFF], [0x4A, 0x00], [0x4B, 0x00],
+    ];
+    for pair in initial {
+        io_regs[pair[0]] = pair[1];
+    }
+    interrupt_flags = 0x01;
+}
+
+// ---------------------------------------------------------------------------
+// The terminal
+// ---------------------------------------------------------------------------
+
+// The classic green shades, lightest first.
+let SHADES = [[155, 188, 15], [139, 172, 15], [48, 98, 48], [15, 56, 15]];
+let FOREGROUND = SHADES.map(: c { return f"\e[38;2;{c[0]};{c[1]};{c[2]}m"; });
+let BACKGROUND = SHADES.map(: c { return f"\e[48;2;{c[0]};{c[1]};{c[2]}m"; });
+// What each cell showed last, to redraw only what changed.
+let shown = [];
+// Half size (80x36 cells, every other pixel) or full size (160x72).
+let small = false;
+// "auto" picks the size that fits the terminal.
+let size_option = "auto";
+let terminal_size = [0, 0];
+// Where the picture's top left cell is, to center it.
+let origin_row = 1;
+let origin_col = 1;
+let status = "";
+
+// Fit the picture to the terminal again if its size changed.
+fn fit_screen {
+    let size = term.size();
+    if size[0] == terminal_size[0] and size[1] == terminal_size[1] {
+        return;
+    }
+    terminal_size = size;
+    small = size_option == "small" or (size_option == "auto" and (size[0] < 160 or size[1] < 73));
+    let columns = 80 if small else 160;
+    let rows = 36 if small else 72;
+    origin_col = 1 + (size[0] - columns) / 2 if size[0] > columns else 1;
+    origin_row = 1 + (size[1] - rows - 1) / 2 if size[1] > rows + 1 else 1;
+    shown = [-1] * (columns * rows);
+    term.write("\e[0m\e[2J");
+    show_status(status);
+}
+
+// A line of text under the picture.
+fn show_status : text {
+    status = text;
+    let rows = 36 if small else 72;
+    term.write(f"\e[0m\e[{origin_row + rows};{origin_col}H\e[2K{text}");
+}
+
+// Each cell is a half block: its foreground the upper pixel, its
+// background the lower one.
+fn draw {
+    let step = 2 if small else 1;
+    let columns = 160 / step;
+    let rows = 72 / step;
+    let out = [];
+    let fg = -1;
+    let bg = -1;
+    for row in 0..rows {
+        let top = row * 2 * step * 160;
+        let bottom = top + step * 160;
+        let placed = false;
+        for col in 0..columns {
+            let upper = frame[top + col * step];
+            let lower = frame[bottom + col * step];
+            let key = upper * 4 + lower;
+            let cell = row * columns + col;
+            if shown[cell] == key {
+                placed = false;
+                continue;
+            }
+            shown[cell] = key;
+            if not placed {
+                out.push(f"\e[{origin_row + row};{origin_col + col}H");
+                placed = true;
+            }
+            if upper != fg {
+                out.push(FOREGROUND[upper]);
+                fg = upper;
+            }
+            if lower != bg {
+                out.push(BACKGROUND[lower]);
+                bg = lower;
+            }
+            out.push("▀");
+        }
+    }
+    if out.len() > 0 {
+        out.push("\e[0m");
+        term.write(out.join(""));
+    }
+}
+
+// Keys to buttons: [is a direction, bit].
+let KEYS = {
+    "right": [true, 1], "left": [true, 2], "up": [true, 4], "down": [true, 8],
+    "x": [false, 1], "X": [false, 1], "z": [false, 2], "Z": [false, 2],
+    "space": [false, 4], "backspace": [false, 4], "enter": [false, 8],
+};
+// Frames each held key stays down, for terminals that do not report
+// releases; holding a key repeats it.
+let HOLD_FRAMES = 10;
+let held = {};
+let releases_reported = false;
+let quit = false;
+
+fn read_keys : keys {
+    for key in keys {
+        let released = key.starts_with("release:");
+        let name = key.slice(8) if released else key;
+        if released {
+            releases_reported = true;
+        }
+        if name == "q" or name == "esc" or name == "ctrl-c" {
+            quit = true;
+        }
+        if KEYS.contains(name) {
+            if released {
+                held.remove(name);
+            } else {
+                held[name] = HOLD_FRAMES;
+            }
+        }
+    }
+    let directions = 0;
+    let buttons = 0;
+    for name in held.keys() {
+        let button = KEYS[name];
+        if button[0] {
+            directions |= button[1];
+        } else {
+            buttons |= button[1];
+        }
+        if not releases_reported {
+            held[name] = held[name] - 1;
+            if held[name] <= 0 {
+                held.remove(name);
+            }
+        }
+    }
+    // A newly pressed button raises the joypad interrupt.
+    if (directions & ~pad_directions) != 0 or (buttons & ~pad_buttons) != 0 {
+        interrupt_flags |= 0x10;
+    }
+    pad_directions = directions;
+    pad_buttons = buttons;
+}
+
+fn write_ppm : path {
+    let lines = [f"P3\n160 144\n255"];
+    for y in 0..144 {
+        let row = [];
+        for x in 0..160 {
+            let c = SHADES[frame[y * 160 + x]];
+            row.push(f"{c[0]} {c[1]} {c[2]}");
+        }
+        lines.push(row.join(" "));
+    }
+    io.write_file(path, lines.join("\n") + "\n");
+}
+
+fn save_path : rom_path {
+    let dot = rom_path.find(".gb");
+    return (rom_path.slice(0, dot) if dot >= 0 else rom_path) + ".sav";
+}
+
+fn main {
+    let args = sys.args();
+    if args.len() < 2 {
+        println("usage: walrus gameboy.walrus game.gb [--small | --large] [--frames N] [--headless] [--serial] [--screenshot FILE] [--fast] [--press F:KEY,...]");
+        return;
+    }
+    let rom_path = args[1];
+    let headless = false;
+    let serial = false;
+    let fast = false;
+    let max_frames = -1;
+    let screenshot = void;
+    // Scripted key presses and releases, by frame.
+    let presses = {};
+    let i = 2;
+    while i < args.len() {
+        let option = args[i];
+        if option == "--small" {
+            size_option = "small";
+        } else if option == "--large" {
+            size_option = "large";
+        } else if option == "--headless" {
+            headless = true;
+        } else if option == "--serial" {
+            serial = true;
+        } else if option == "--fast" {
+            fast = true;
+        } else if option == "--frames" {
+            i += 1;
+            max_frames = args[i].to_int();
+        } else if option == "--press" {
+            i += 1;
+            for press in args[i].split(",") {
+                let parts = press.split(":");
+                let at = parts[0].to_int();
+                for event in [[at, parts[1]], [at + 5, "release:" + parts[1]]] {
+                    if not presses.contains(event[0]) {
+                        presses[event[0]] = [];
+                    }
+                    presses[event[0]].push(event[1]);
+                }
+            }
+        } else if option == "--screenshot" {
+            i += 1;
+            screenshot = args[i];
+        } else {
+            throw f"unknown option {option}";
+        }
+        i += 1;
+    }
+
+    load_cartridge(rom_path);
+    reset_io();
+    let save = save_path(rom_path);
+    if has_battery and io.file_exists(save) {
+        let saved = io.read_bytes(save);
+        for j in 0..saved.len() {
+            if j < eram.len() {
+                eram[j] = saved[j];
+            }
+        }
+    }
+
+    if not headless {
+        term.raw(true);
+        // The alternate screen, cleared, with the cursor hidden.
+        term.write("\e[?1049h\e[?25l");
+        show_status(f"{cartridge_title()}    arrows, X = A, Z = B, Enter = Start, Space = Select, Q quits");
+    }
+    let frames = 0;
+    let began = time.monotonic();
+    let next_frame = began;
+    let second_began = began;
+    let second_frames = 0;
+    while not quit and (max_frames < 0 or frames < max_frames) {
+        let keys = [] if headless else term.keys();
+        if presses.contains(frames) {
+            keys.extend(presses[frames]);
+        }
+        read_keys(keys);
+        run_frame();
+        frames += 1;
+        if serial {
+            let text = serial_text.join("");
+            if text.contains("Passed") or text.contains("Failed") {
+                break;
+            }
+        }
+        if not headless {
+            if frames % 30 == 1 {
+                fit_screen();
+            }
+            draw();
+            second_frames += 1;
+            let now = time.monotonic();
+            if now - second_began >= 1 {
+                let rate = math.round(second_frames / (now - second_began));
+                show_status(f"{cartridge_title()}  {rate} fps    arrows, X = A, Z = B, Enter = Start, Space = Select, Q quits");
+                second_began = now;
+                second_frames = 0;
+            }
+            if not fast {
+                next_frame += 1.0 / 59.73;
+                let wait = next_frame - time.monotonic();
+                if wait > 0 {
+                    time.sleep(wait);
+                } else if wait < -0.25 {
+                    // Too far behind to catch up: start again from now.
+                    next_frame = time.monotonic();
+                }
+            }
+        }
+    }
+    let seconds = time.monotonic() - began;
+    if not headless {
+        term.write("\e[?25h\e[?1049l");
+        term.raw(false);
+    }
+    if has_battery {
+        io.write_bytes(save, eram);
+    }
+    if screenshot != void {
+        write_ppm(screenshot);
+    }
+    if serial {
+        println(serial_text.join(""));
+    }
+    let fps = frames / seconds;
+    println(f"{cartridge_title()}: {frames} frames in {seconds} s, {fps} fps ({fps / 59.73}x full speed)");
+}
+
+main();

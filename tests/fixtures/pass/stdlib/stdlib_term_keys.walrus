@@ -1,0 +1,23 @@
+// Keys read from standard input, here a file rather than a terminal:
+// legacy escape sequences and the kitty keyboard protocol.
+import "std/term";
+import "std/time";
+
+println(term.raw(true));
+// The input may arrive a little at a time: read until its last key.
+let keys = [];
+let began = time.monotonic();
+while (keys.len() == 0 or keys[keys.len() - 1] != "x") and time.monotonic() - began < 5 {
+    for key in term.keys() {
+        keys.push(key);
+    }
+    time.sleep(0.001);
+}
+println(keys);
+println(term.keys());
+println(term.size());
+term.write("no newline");
+term.write("\n");
+time.sleep(0.001);
+time.sleep(0);
+println(term.raw(false));

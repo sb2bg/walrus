@@ -1,0 +1,118 @@
+// Struct construction and tail calls in hot native code: instances made
+// with and without `init`, fields added in place (in the same and in
+// different orders), instances with many fields, and tail calls of other
+// functions, also when those first run in the interpreter.
+
+struct Point {
+    fn new : x, y {
+        let p = Point();
+        p.x = x;
+        p.y = y;
+        return p;
+    }
+}
+
+struct Counter {
+    fn init : self, start {
+        self.count = start;
+        self.step = 1;
+    }
+}
+
+struct Bag {}
+
+fn sum_points : n {
+    let total = 0;
+    for i in 0..n {
+        let p = Point.new(i, i * 2);
+        total = total + p.x + p.y;
+    }
+    return total;
+}
+
+fn counters : n {
+    let total = 0;
+    for i in 0..n {
+        let c = Counter(i);
+        total = total + c.count + c.step;
+    }
+    return total;
+}
+
+// Fields in two orders alternate between two shapes.
+fn mixed_orders : n {
+    let total = 0;
+    for i in 0..n {
+        let b = Bag();
+        if i % 2 == 0 {
+            b.a = 1;
+            b.b = 10;
+        } else {
+            b.b = 20;
+            b.a = 2;
+        }
+        b.a = b.a + 100;
+        total = total + b.a + b.b;
+    }
+    return total;
+}
+
+// More fields than an instance shares shapes for.
+fn wide : n {
+    let total = 0;
+    for i in 0..n {
+        let b = Bag();
+        for k in 0..80 {
+            b[f"f{k}"] = k;
+        }
+        total = total + b.f0 + b.f79;
+    }
+    return total;
+}
+
+fn classify : x {
+    if x == void {
+        return describe_void();
+    }
+    if x > 10 {
+        return big(x);
+    }
+    return x;
+}
+
+fn describe_void : { return -1; }
+fn big : x { return x * 100; }
+
+fn tail_calls : n {
+    let total = 0;
+    for i in 0..n {
+        let v = void;
+        if i % 3 != 0 {
+            v = i % 20;
+        }
+        total = total + classify(v);
+    }
+    return total;
+}
+
+fn is_even : n {
+    if n == 0 {
+        return true;
+    }
+    return is_odd(n - 1);
+}
+
+fn is_odd : n {
+    if n == 0 {
+        return false;
+    }
+    return is_even(n - 1);
+}
+
+println(sum_points(5000));
+println(counters(5000));
+println(mixed_orders(5000));
+println(wide(300));
+println(tail_calls(5000));
+println(is_even(200000));
+println(is_odd(7777));

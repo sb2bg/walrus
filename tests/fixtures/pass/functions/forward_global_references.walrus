@@ -1,0 +1,20 @@
+// Functions and struct methods may use top-level variables defined further
+// down: those exist by the time the functions run.
+
+fn area : r { return PI * r * r; }
+
+struct Config {
+    fn describe : { return f"{NAME} v{VERSION}"; }
+}
+
+fn bump : { COUNT += 1; return COUNT; }
+
+let PI = 3.0;
+let NAME = "walrus";
+let VERSION = 2;
+let COUNT = 0;
+
+println(area(2));
+println(Config.describe());
+bump();
+println(bump());

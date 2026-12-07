@@ -1,0 +1,8 @@
+// The importer's heap values must survive collections that happen while an
+// imported module runs.
+let data = [1, 2, 3];
+let name = "hello" + core.str(99);
+import "../../modules/allocating.walrus" as allocating;
+println(data);
+println(name);
+println(allocating.latest);

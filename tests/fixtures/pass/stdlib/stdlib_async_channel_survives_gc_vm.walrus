@@ -1,0 +1,18 @@
+import "std/async" as asyncx;
+
+// Values buffered in a channel are reachable through it and must survive GC.
+let ch = asyncx.channel();
+let tx = ch[0];
+let rx = ch[1];
+asyncx.send(tx, [1, 2, 3]);
+asyncx.send(tx, "hello" + core.str(42));
+
+let i = 0;
+while i < 20000 {
+    let junk = [i, i + 1, "x" + core.str(i)];
+    i = i + 1;
+}
+core.gc();
+
+println(await asyncx.recv(rx));
+println(await asyncx.recv(rx));

@@ -3,7 +3,7 @@
 
 fn dict_benchmark : n {
     let dict = {};
-    
+
     // Insert n items using while loop
     let i = 0;
     while i < n {
@@ -11,7 +11,7 @@ fn dict_benchmark : n {
         dict[key] = i * 2;
         i = i + 1;
     }
-    
+
     // Look up all items
     let total = 0;
     let j = 0;
@@ -20,7 +20,7 @@ fn dict_benchmark : n {
         total = total + dict[key];
         j = j + 1;
     }
-    
+
     return total;
 }
 

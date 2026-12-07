@@ -1,0 +1,7 @@
+// f-strings take the same escapes as plain strings.
+let n = 3;
+println(f"\u{48}i \u{1F600} {n}\u{21}");
+println(f"\e[1m{n}\e[0m" == "\e[1m3\e[0m");
+println(f"\u{1b}" == "\e");
+println(f"it\'s {n}");
+println(f"{"\u{41}" + "b"}");

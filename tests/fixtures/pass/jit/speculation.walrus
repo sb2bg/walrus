@@ -1,0 +1,76 @@
+// Native code assumes the types that values read from fields, lists and
+// globals had while the interpreter profiled the code. When a value turns
+// out to have another type, the interpreter takes over for it, and code
+// whose guesses keep failing is compiled again without them.
+
+struct Box {}
+
+fn total_x : boxes, n {
+    let sum = 0.0;
+    for i in 0..n {
+        let b = boxes[i % 4];
+        sum = sum + b.x * 2;
+    }
+    return sum;
+}
+
+fn make : x {
+    let b = Box();
+    b.x = x;
+    return b;
+}
+
+let floats = [make(1.5), make(2.5), make(3.5), make(4.5)];
+println(total_x(floats, 200000));
+
+// The same code, now reading integers (and once, a string).
+let ints = [make(1), make(2), make(3), make(4)];
+println(total_x(ints, 200000));
+println(total_x([make(1.0), make(2), make(3.5), make(4)], 200000));
+let strings = [make("a"), make(1), make(2), make(3)];
+try {
+    total_x(strings, 8);
+} catch e {
+    println("caught a type error");
+}
+println(total_x(floats, 200000));
+
+// List elements.
+fn sum_list : items, n {
+    let s = 0;
+    for i in 0..n {
+        s = s + items[i % 3];
+    }
+    return s;
+}
+println(sum_list([1, 2, 3], 200000));
+println(sum_list([1.5, 2.5, 3.5], 200000));
+println(sum_list([1, 2.5, 4], 30));
+
+// A global that changes type.
+let SCALE = 2;
+fn scaled : n {
+    let s = 0;
+    for i in 0..n {
+        s = s + i * SCALE;
+    }
+    return s;
+}
+println(scaled(3000));
+SCALE = 0.5;
+println(scaled(3000));
+SCALE = 3;
+println(scaled(3000));
+
+// Booleans.
+fn count_flags : boxes, n {
+    let c = 0;
+    for i in 0..n {
+        if boxes[i % 2].x {
+            c = c + 1;
+        }
+    }
+    return c;
+}
+println(count_flags([make(true), make(false)], 200000));
+println(count_flags([make(1), make(void)], 200000));

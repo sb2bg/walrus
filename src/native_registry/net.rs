@@ -2,6 +2,7 @@ use crate::WalrusResult;
 use crate::error::WalrusError;
 use crate::function::NativeFunction;
 use crate::span::Span;
+use crate::stdlib::SocketOp;
 use crate::value::Value;
 use crate::vm::VM;
 
@@ -137,16 +138,8 @@ fn native_net_tcp_bind(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusRes
 }
 
 fn native_net_tcp_accept(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let listener_handle = vm.value_to_int(args[0], span)?;
-    let listener = crate::stdlib::shared_tcp_listener(listener_handle).ok_or_else(|| {
-        WalrusError::GenericError {
-            message: format!("net.tcp_accept: invalid listener handle {listener_handle}"),
-        }
-    })?;
-    Ok(vm.spawn_io(move || match listener.accept() {
-        Ok((stream, _addr)) => Ok(crate::value::IoResult::Stream(stream)),
-        Err(err) => Err(format!("net.tcp_accept: accept failed: {err}")),
-    }))
+    let listener = vm.value_to_int(args[0], span)?;
+    vm.socket_io(listener, SocketOp::Accept)
 }
 
 fn native_net_tcp_connect(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
@@ -195,9 +188,9 @@ fn timeout_arg(vm: &VM<'_>, value: Value, span: Span, name: &str) -> WalrusResul
     }
     let timeout = vm.value_to_int(value, span)?;
     if timeout < 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("{name} must be >= 0 or void"),
-        });
+        }));
     }
     Ok(Some(timeout as u64))
 }
@@ -227,13 +220,13 @@ fn native_net_tcp_set_write_timeout(
 fn native_net_tcp_set_nodelay(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let stream = vm.value_to_int(args[0], span)?;
     let enabled = match args[1] {
-        Value::Bool(enabled) => enabled,
+        Value::Bool(enabled) => enabled.get(),
         other => {
-            return Err(WalrusError::TypeMismatch {
+            return Err(Box::new(WalrusError::TypeMismatch {
                 expected: "bool".to_string(),
                 found: other.get_type().to_string(),
                 context: vm.source_ref().error_context(span),
-            });
+            }));
         }
     };
     crate::stdlib::tcp_set_nodelay(stream, enabled, span)?;
@@ -248,99 +241,31 @@ fn native_net_tcp_shutdown(vm: &mut VM<'_>, args: &[Value], span: Span) -> Walru
 }
 
 fn native_net_tcp_read(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let stream_handle = vm.value_to_int(args[0], span)?;
+    let stream = vm.value_to_int(args[0], span)?;
     let max_bytes = vm.value_to_int(args[1], span)?;
     if max_bytes <= 0 {
-        return Err(WalrusError::GenericError {
+        return Err(Box::new(WalrusError::GenericError {
             message: format!("net.tcp_read: max_bytes must be > 0, got {max_bytes}"),
-        });
+        }));
     }
-    let stream = crate::stdlib::shared_tcp_stream(stream_handle).ok_or_else(|| {
-        WalrusError::GenericError {
-            message: format!("net.tcp_read: invalid stream handle {stream_handle}"),
-        }
-    })?;
-    Ok(vm.spawn_io(move || {
-        use std::io::Read;
-        let mut stream = stream
-            .lock()
-            .map_err(|_| "net.tcp_read: stream lock poisoned".to_string())?;
-        let mut buf = vec![0u8; max_bytes as usize];
-        match stream.read(&mut buf) {
-            Ok(0) => Ok(crate::value::IoResult::Void),
-            Ok(n) => {
-                buf.truncate(n);
-                Ok(crate::value::IoResult::Bytes(buf))
-            }
-            Err(err) => Err(format!("net.tcp_read: read failed: {err}")),
-        }
-    }))
+    vm.socket_io(stream, SocketOp::Read(max_bytes as usize))
 }
 
 fn native_net_tcp_read_line(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let stream_handle = vm.value_to_int(args[0], span)?;
-    let stream = crate::stdlib::shared_tcp_stream(stream_handle).ok_or_else(|| {
-        WalrusError::GenericError {
-            message: format!("net.tcp_read_line: invalid stream handle {stream_handle}"),
-        }
-    })?;
-    Ok(vm.spawn_io(move || {
-        use std::io::Read;
-        let mut stream = stream
-            .lock()
-            .map_err(|_| "net.tcp_read_line: stream lock poisoned".to_string())?;
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 1];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => {
-                    if bytes.is_empty() {
-                        return Ok(crate::value::IoResult::Void);
-                    }
-                    break;
-                }
-                Ok(_) => {
-                    if buf[0] == b'\n' {
-                        break;
-                    }
-                    bytes.push(buf[0]);
-                }
-                Err(err) => {
-                    return Err(format!("net.tcp_read_line: read failed: {err}"));
-                }
-            }
-        }
-        if bytes.last().copied() == Some(b'\r') {
-            bytes.pop();
-        }
-        Ok(crate::value::IoResult::Bytes(bytes))
-    }))
+    let stream = vm.value_to_int(args[0], span)?;
+    vm.socket_io(stream, SocketOp::ReadLine)
 }
 
 fn native_net_tcp_write(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
-    let stream_handle = vm.value_to_int(args[0], span)?;
+    let stream = vm.value_to_int(args[0], span)?;
     let content = vm.value_to_string(args[1], span)?;
-    let stream = crate::stdlib::shared_tcp_stream(stream_handle).ok_or_else(|| {
-        WalrusError::GenericError {
-            message: format!("net.tcp_write: invalid stream handle {stream_handle}"),
-        }
-    })?;
-    Ok(vm.spawn_io(move || {
-        use std::io::Write;
-        let mut stream = stream
-            .lock()
-            .map_err(|_| "net.tcp_write: stream lock poisoned".to_string())?;
-        let len = content.len();
-        match stream.write_all(content.as_bytes()) {
-            Ok(()) => Ok(crate::value::IoResult::ByteCount(len)),
-            Err(err) => Err(format!("net.tcp_write: write failed: {err}")),
-        }
-    }))
+    vm.socket_io(stream, SocketOp::Write(content.into_bytes()))
 }
 
 fn native_net_tcp_close(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     let stream = vm.value_to_int(args[0], span)?;
-    crate::stdlib::tcp_close(stream, span)?;
+    let failed = crate::stdlib::tcp_close(stream, span)?;
+    vm.finish_socket_ops(failed)?;
     Ok(Value::Void)
 }
 
@@ -350,6 +275,7 @@ fn native_net_tcp_close_listener(
     span: Span,
 ) -> WalrusResult<Value> {
     let listener = vm.value_to_int(args[0], span)?;
-    crate::stdlib::tcp_close_listener(listener, span)?;
+    let failed = crate::stdlib::tcp_close_listener(listener, span)?;
+    vm.finish_socket_ops(failed)?;
     Ok(Value::Void)
 }

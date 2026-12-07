@@ -1,0 +1,53 @@
+import "../../modules/hot_calls.walrus" as lib;
+import "std/math";
+
+// Hot calls to a module's functions, which run on the module's globals.
+let total = 0;
+for i in 0..2000 {
+    total += lib.bump(i);
+}
+println(total);
+println(lib.calls);
+println(lib.table);
+
+// A member the module rebinds: the call sites see the new function.
+let ops = 0;
+for i in 0..2000 {
+    if i == 1000 {
+        lib.swap();
+    }
+    ops += lib.op(i);
+}
+println(ops);
+
+// Recursion inside a module, closures and methods from it.
+println(lib.fib(20));
+let add5 = lib.adder(5);
+let sum = 0;
+for i in 0..1000 {
+    sum += add5(i) + lib.adder(i)(1);
+}
+println(sum);
+let p = lib.Point(1, 2);
+let points = 0;
+for i in 0..1000 {
+    points += p.sum();
+}
+println(points);
+
+// A native module member at a hot site.
+let roots = 0.0;
+for i in 0..1000 {
+    roots += math.sqrt(i * i);
+}
+println(roots);
+
+// An error inside a module function at a hot call site.
+let seen = 0;
+try {
+    for i in 0..2000 {
+        seen += lib.fail_at(i, 1500);
+    }
+} catch e {
+    println(f"caught after {seen}");
+}

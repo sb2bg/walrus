@@ -1,0 +1,9 @@
+// Allocates enough garbage, and collects explicitly, so that importing this
+// module runs the collector while the importer is paused.
+let i = 0;
+let latest = [];
+while i < 5000 {
+    latest = [i, "s" + core.str(i)];
+    i = i + 1;
+}
+core.gc();

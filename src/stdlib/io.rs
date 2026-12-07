@@ -24,9 +24,9 @@ pub fn file_open(path: &str, mode: &str, _span: Span) -> WalrusResult<Value> {
             .truncate(false)
             .open(path),
         _ => {
-            return Err(WalrusError::InvalidFileMode {
+            return Err(Box::new(WalrusError::InvalidFileMode {
                 mode: mode.to_string(),
-            });
+            }));
         }
     };
 
@@ -35,10 +35,10 @@ pub fn file_open(path: &str, mode: &str, _span: Span) -> WalrusResult<Value> {
             let handle = FILE_TABLE.with(|table| table.borrow_mut().insert(f));
             Ok(Value::Int(handle))
         }
-        Err(e) => Err(WalrusError::FileOpenFailed {
+        Err(e) => Err(Box::new(WalrusError::FileOpenFailed {
             path: path.to_string(),
             reason: e.to_string(),
-        }),
+        })),
     }
 }
 
@@ -50,13 +50,13 @@ pub fn file_read(handle: i64, _span: Span) -> WalrusResult<String> {
             let mut contents = String::new();
             match entry.file.read_to_string(&mut contents) {
                 Ok(_) => Ok(contents),
-                Err(e) => Err(WalrusError::FileReadFailed {
+                Err(e) => Err(Box::new(WalrusError::FileReadFailed {
                     handle,
                     reason: e.to_string(),
-                }),
+                })),
             }
         } else {
-            Err(WalrusError::InvalidFileHandle { handle })
+            Err(Box::new(WalrusError::InvalidFileHandle { handle }))
         }
     })
 }
@@ -85,10 +85,10 @@ pub fn file_read_line(handle: i64, _span: Span) -> WalrusResult<Option<String>> 
                         bytes.push(buf[0]);
                     }
                     Err(e) => {
-                        return Err(WalrusError::FileReadLineFailed {
+                        return Err(Box::new(WalrusError::FileReadLineFailed {
                             handle,
                             reason: e.to_string(),
-                        });
+                        }));
                     }
                 }
             }
@@ -99,13 +99,13 @@ pub fn file_read_line(handle: i64, _span: Span) -> WalrusResult<Option<String>> 
 
             match String::from_utf8(bytes) {
                 Ok(line) => Ok(Some(line)),
-                Err(e) => Err(WalrusError::FileReadLineFailed {
+                Err(e) => Err(Box::new(WalrusError::FileReadLineFailed {
                     handle,
                     reason: e.to_string(),
-                }),
+                })),
             }
         } else {
-            Err(WalrusError::InvalidFileHandle { handle })
+            Err(Box::new(WalrusError::InvalidFileHandle { handle }))
         }
     })
 }
@@ -117,13 +117,13 @@ pub fn file_write(handle: i64, content: &str, _span: Span) -> WalrusResult<i64> 
         if let Some(entry) = table.get_mut(handle) {
             match entry.file.write_all(content.as_bytes()) {
                 Ok(_) => Ok(content.len() as i64),
-                Err(e) => Err(WalrusError::FileWriteFailed {
+                Err(e) => Err(Box::new(WalrusError::FileWriteFailed {
                     handle,
                     reason: e.to_string(),
-                }),
+                })),
             }
         } else {
-            Err(WalrusError::InvalidFileHandle { handle })
+            Err(Box::new(WalrusError::InvalidFileHandle { handle }))
         }
     })
 }
@@ -135,7 +135,7 @@ pub fn file_close(handle: i64, _span: Span) -> WalrusResult<()> {
         if table.remove(handle).is_some() {
             Ok(())
         } else {
-            Err(WalrusError::InvalidFileHandle { handle })
+            Err(Box::new(WalrusError::InvalidFileHandle { handle }))
         }
     })
 }
@@ -149,10 +149,10 @@ pub fn file_exists(path: &str) -> bool {
 pub fn read_file(path: &str, _span: Span) -> WalrusResult<String> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(content),
-        Err(e) => Err(WalrusError::ReadFileFailed {
+        Err(e) => Err(Box::new(WalrusError::ReadFileFailed {
             path: path.to_string(),
             reason: e.to_string(),
-        }),
+        })),
     }
 }
 
@@ -160,9 +160,9 @@ pub fn read_file(path: &str, _span: Span) -> WalrusResult<String> {
 pub fn write_file(path: &str, content: &str, _span: Span) -> WalrusResult<()> {
     match std::fs::write(path, content) {
         Ok(_) => Ok(()),
-        Err(e) => Err(WalrusError::WriteFileFailed {
+        Err(e) => Err(Box::new(WalrusError::WriteFileFailed {
             path: path.to_string(),
             reason: e.to_string(),
-        }),
+        })),
     }
 }

@@ -34,17 +34,28 @@ pub enum NodeKind {
     Assign(String, Box<Node>),
     Reassign(Spanned<String>, Box<Node>, Opcode),
     IndexAssign(Box<Node>, Box<Node>, Box<Node>),
+    /// `object[index] op= value`: the object and index are evaluated once.
+    IndexUpdate(Box<Node>, Box<Node>, Opcode, Box<Node>),
+    /// `object.member op= value`: the object is evaluated once.
+    MemberUpdate(Box<Node>, Spanned<String>, Opcode, Box<Node>),
     FunctionCall(Box<Node>, Vec<Node>),
     Index(Box<Node>, Box<Node>),
     AnonFunctionDefinition(Vec<String>, Box<Node>),
     AsyncAnonFunctionDefinition(Vec<String>, Box<Node>),
     FunctionDefinition(String, Vec<String>, Box<Node>),
     AsyncFunctionDefinition(String, Vec<String>, Box<Node>),
-    StructDefinition(String, Vec<Node>),
+    /// A struct's name, its declared fields and its methods.
+    StructDefinition(String, Vec<String>, Vec<Node>),
     StructFunctionDefinition(String, Vec<String>, Box<Node>),
     Return(Box<Node>),
     If(Box<Node>, Box<Node>, Option<Box<Node>>),
     Ternary(Box<Node>, Box<Node>, Box<Node>),
+    /// `match subject { p1, p2 => { ... }, p3 => value, ... }`: the arms in
+    /// order, each its patterns and its block or expression. `_` matches
+    /// anything and `a..b` any value in the range; other patterns match
+    /// values equal to them. The flag is whether the match is used as a
+    /// value (an expression) rather than as a statement.
+    Match(Box<Node>, Vec<(Vec<Node>, Box<Node>)>, bool),
     While(Box<Node>, Box<Node>),
     For(String, Box<Node>, Box<Node>),
     Block(Vec<Node>),
@@ -107,11 +118,12 @@ impl Display for NodeKind {
             }
             NodeKind::FunctionDefinition(_, _, _) => write!(f, "FunctionDefinition"),
             NodeKind::AsyncFunctionDefinition(_, _, _) => write!(f, "AsyncFunctionDefinition"),
-            NodeKind::StructDefinition(_, _) => write!(f, "StructDefinition"),
+            NodeKind::StructDefinition(_, _, _) => write!(f, "StructDefinition"),
             NodeKind::StructFunctionDefinition(_, _, _) => write!(f, "StructFunctionDefinition"),
             NodeKind::Return(_) => write!(f, "Return"),
             NodeKind::If(_, _, _) => write!(f, "If"),
             NodeKind::Ternary(_, _, _) => write!(f, "Ternary"),
+            NodeKind::Match(..) => write!(f, "Match"),
             NodeKind::While(_, _) => write!(f, "While"),
             NodeKind::For(_, _, _) => write!(f, "For"),
             NodeKind::Block(_) => write!(f, "Block"),
@@ -126,6 +138,8 @@ impl Display for NodeKind {
             NodeKind::Try(_, _, _) => write!(f, "Try"),
             NodeKind::Index(_, _) => write!(f, "Index"),
             NodeKind::IndexAssign(_, _, _) => write!(f, "IndexAssign"),
+            NodeKind::IndexUpdate(_, _, _, _) => write!(f, "IndexUpdate"),
+            NodeKind::MemberUpdate(_, _, _, _) => write!(f, "MemberUpdate"),
             NodeKind::Range(_, _) => write!(f, "Range"),
             NodeKind::Await(_) => write!(f, "Await"),
             NodeKind::MemberAccess(_, _) => write!(f, "MemberAccess"),

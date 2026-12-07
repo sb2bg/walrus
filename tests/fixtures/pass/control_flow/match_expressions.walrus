@@ -1,0 +1,56 @@
+// A `match` is also an expression: its value is the matching arm's.
+fn mnemonic : op {
+    return match op {
+        0 => "nop",
+        1, 2 => "ld",
+        3..8 => "alu",
+        _ => "?",
+    };
+}
+println([mnemonic(0), mnemonic(2), mnemonic(5), mnemonic(9)]);
+
+// No arm matching gives void; the last arm's comma is optional.
+println(match 5 { 1 => "one" });
+println(match 5 { 1 => "one" } or "other");
+
+// After `=>`, `{` starts a block: a dict value goes in parentheses.
+println(match 1 { 1 => ({"a": 1}), _ => ({}) });
+
+// Anywhere an expression goes: operands, arguments, lists, other arms.
+println(1 + match 2 { 2 => 10, _ => 0 } * 2);
+fn add3 : a, b, c {
+    return a + b + c;
+}
+let total = 0;
+for i in 0..5000 {
+    total += add3(i, match i % 4 { 0 => 1, 1, 2 => 2, _ => match i % 8 { 3 => 3, _ => 4 } }, i);
+}
+println(total);
+println([match "x" { "x" => match 3 { 3 => "deep" } }]);
+let describe = : x { return match x { 0 => "zero", _ => f"{x}" }; };
+println(describe(0) + describe(7));
+println((match 1 { 1 => [1, 2] }).len());
+
+// In a `match` statement, an arm can also be a simple statement.
+fn scan : xs {
+    let evens = 0;
+    let big = void;
+    for x in xs {
+        match x {
+            0 => continue,
+            100..1000 => {
+                big = x;
+                break;
+            }
+            -1 => return "negative one",
+            7 => println("seven"),
+            _ => evens += 1 if x % 2 == 0 else 0,
+        }
+    }
+    return f"{evens} {big}";
+}
+println(scan([0, 1, 2, 7, 4, 0, 150, 6]));
+println(scan([2, -1, 4]));
+
+// A dict still starts a statement.
+{"k": 1}.len();
