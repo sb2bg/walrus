@@ -11,11 +11,12 @@ use std::rc::Rc;
 #[derive(Debug, Clone)]
 pub struct VmModuleBinding {
     pub module_key: DictKey,
+    /// The module's values: its globals, by index (see
+    /// `ValueHolder::module_values`). Code bound to the module reads and
+    /// writes them in place.
+    pub globals: ListKey,
     /// Interned name of each global slot, indexed like the module's globals.
     pub global_keys: Rc<[StringKey]>,
-    /// Values of the module's globals when it finished loading. Used for
-    /// globals that are not exported (such as the implicit `core` import).
-    pub global_values: Rc<[Value]>,
     pub source_map: SourceMap,
     pub file_id: FileId,
     pub source: Rc<str>,
@@ -113,6 +114,8 @@ pub enum NativeFunction {
     CoreHeapStats,
     CoreGcThreshold,
     CoreTimestamp,
+    CoreChr,
+    CoreOrd,
     // Async primitives
     AsyncSpawn,
     AsyncSleep,
@@ -137,6 +140,8 @@ pub enum NativeFunction {
     FileExists,
     ReadFile,
     WriteFile,
+    ReadBytes,
+    WriteBytes,
     // System
     EnvGet,
     Args,
@@ -224,6 +229,7 @@ pub enum NativeFunction {
     TimeDate,
     TimeIso,
     TimeFromDate,
+    TimeSleep,
     // File system and paths
     FsListDir,
     FsMkdir,
@@ -253,6 +259,11 @@ pub enum NativeFunction {
     RegexFindAll,
     RegexReplace,
     RegexSplit,
+    // Terminal
+    TermRaw,
+    TermKeys,
+    TermSize,
+    TermWrite,
     RegexEscape,
 }
 

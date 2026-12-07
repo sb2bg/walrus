@@ -65,7 +65,33 @@ pub static SPECS: &[NativeSpec] = &[
         "The Unix timestamp (int seconds) of a UTC date and time.",
         native_from_date,
     ),
+    define_native_spec(
+        NativeFunction::TimeSleep,
+        "std/time",
+        "sleep",
+        &["seconds"],
+        "Pause the whole program for a number of seconds (a float for fractions). Use `asyncx.sleep` in async code, which lets other tasks run.",
+        native_sleep,
+    ),
 ];
+
+fn native_sleep(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
+    let seconds = match args[0] {
+        Value::Int(n) => n as f64,
+        Value::Float(f) => f.get(),
+        other => {
+            return Err(Box::new(WalrusError::TypeMismatch {
+                expected: "number".to_string(),
+                found: other.get_type().to_string(),
+                context: vm.source_ref().error_context(span),
+            }));
+        }
+    };
+    if seconds.is_finite() && seconds > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+    }
+    Ok(Value::Void)
+}
 
 fn since_epoch() -> Duration {
     SystemTime::now()

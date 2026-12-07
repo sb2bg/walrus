@@ -21,6 +21,8 @@ import "std/async" as asyncx;
 | `core.iter(x)`         | Create an iterator for an iterable value      |
 | `core.str(x)`          | Convert value to string                       |
 | `core.type(x)`         | Get type name of a value                      |
+| `core.chr(n)`          | The character with Unicode code point `n`     |
+| `core.ord(c)`          | The code point of a one-character string      |
 | `core.input(prompt)`   | Read user input with prompt                   |
 | `core.gc()`            | Run a full garbage collection                 |
 | `core.heap_stats()`    | Get heap statistics as a dict (VM mode)       |
@@ -45,6 +47,8 @@ import "std/core" as c;
 | `io.file_exists(path)`           | Check if a file exists (returns bool)                             |
 | `io.read_file(path)`             | Convenience: read entire file in one call                         |
 | `io.write_file(path, content)`   | Convenience: write entire file in one call                        |
+| `io.read_bytes(path)`            | Read a whole file as a list of bytes (ints 0 to 255)              |
+| `io.write_bytes(path, bytes)`    | Write a list of bytes to a file, replacing it                     |
 
 **Example: File Operations**
 
@@ -326,6 +330,7 @@ Dates are UTC. Timestamps are seconds since the Unix epoch.
 | `time.date(seconds)`                      | `{year, month, day, hour, minute, second, weekday}` (weekday 0 = Monday) |
 | `time.iso(seconds)`                       | ISO 8601 string such as `2024-02-29T12:34:56Z`                           |
 | `time.from_date(y, mo, d, h, mi, s)`      | The timestamp (int) of a UTC date and time                               |
+| `time.sleep(seconds)`                     | Pause the program (use `asyncx.sleep` in async code, which yields)       |
 
 ```walrus
 import "std/time";
@@ -410,6 +415,50 @@ import "std/regex";
 let m = regex.find(r"(\d+)-(\d+)", "call 555-0100");
 println(m["groups"]);                                  // [555, 0100]
 println(regex.replace(r"\s+", "a   b  c", " "));       // a b c
+```
+
+## `std/term` - The Terminal
+
+For interactive programs such as games. Raw mode reads keys one at a time,
+without echo and without waiting for Enter; Ctrl-C arrives as a key
+(`"ctrl-c"`) instead of stopping the program. The terminal is restored
+when raw mode ends or the program exits. Unix only: elsewhere `term.raw`
+returns `false` and no keys arrive.
+
+| Function            | Description                                                              |
+| ------------------- | ------------------------------------------------------------------------ |
+| `term.raw(on)`      | Turn raw mode on or off. Returns whether the input is a terminal         |
+| `term.keys()`       | The keys pressed since the last call, without waiting                    |
+| `term.size()`       | `[columns, rows]`, or `[80, 24]` when not a terminal                      |
+| `term.write(text)`  | Write text at once, with no newline, and flush it: for drawing a frame   |
+
+Keys are names: a character (`"a"`, `"A"`, `"7"`), or `"up"`, `"down"`,
+`"left"`, `"right"`, `"enter"`, `"space"`, `"tab"`, `"esc"`,
+`"backspace"`, `"delete"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`,
+`"ctrl-a"` to `"ctrl-z"`. Terminals do not usually report releasing a key;
+holding one repeats it. Raw mode asks for the
+[kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/),
+and terminals that support it (kitty, WezTerm, foot, Ghostty, recent iTerm2)
+also report releases, as the key's name after `"release:"`.
+
+```walrus
+import "std/term";
+import "std/time";
+
+term.raw(true);
+term.write("\e[?25l");                          // hide the cursor
+let running = true;
+while running {
+    for key in term.keys() {
+        if key == "q" or key == "ctrl-c" {
+            running = false;
+        }
+    }
+    term.write(f"\e[H{time.monotonic()}");      // draw at the top left
+    time.sleep(1 / 60);
+}
+term.write("\e[?25h\n");
+term.raw(false);
 ```
 
 ## `std/test` - Testing

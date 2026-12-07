@@ -41,6 +41,33 @@ pub(super) fn int_rem(a: i64, b: i64) -> i64 {
     if b == -1 { 0 } else { a % b }
 }
 
+/// `a << n` for `n >= 0`, or `None` when the result does not fit.
+pub(super) fn int_shl(a: i64, n: i64) -> Option<i64> {
+    if n >= 64 {
+        return (a == 0).then_some(0);
+    }
+    let shifted = a << n;
+    (shifted >> n == a).then_some(shifted)
+}
+
+/// `a >> n` for `n >= 0`: an arithmetic shift, so the sign stays.
+pub(super) fn int_shr(a: i64, n: i64) -> i64 {
+    a >> n.min(63)
+}
+
+/// `a op b` for a bitwise operator on integers, or `None` for a failure:
+/// a negative shift count, or a left shift that overflows.
+pub(super) fn int_bitwise(op: BinaryOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        BinaryOp::BitAnd => Some(a & b),
+        BinaryOp::BitOr => Some(a | b),
+        BinaryOp::BitXor => Some(a ^ b),
+        BinaryOp::ShiftLeft if b >= 0 => int_shl(a, b),
+        BinaryOp::ShiftRight if b >= 0 => Some(int_shr(a, b)),
+        _ => None,
+    }
+}
+
 /// Resolve a possibly negative index against `len`.
 pub(super) fn normalize_index(index: i64, len: usize) -> Option<usize> {
     let resolved = if index < 0 {
@@ -121,6 +148,7 @@ impl<'a> VM<'a> {
                 BinaryOp::Multiply => x.checked_mul(y).map(Value::Int),
                 BinaryOp::Divide if y != 0 => x.checked_div(y).map(Value::Int),
                 BinaryOp::Modulo if y != 0 => Some(Value::Int(int_rem(x, y))),
+                op if op.is_bitwise() => int_bitwise(op, x, y).map(Value::Int),
                 BinaryOp::Less => Some(Value::bool(x < y)),
                 BinaryOp::LessEqual => Some(Value::bool(x <= y)),
                 BinaryOp::Greater => Some(Value::bool(x > y)),
@@ -147,6 +175,11 @@ impl<'a> VM<'a> {
             BinaryOp::Divide => self.divide(a, b),
             BinaryOp::Modulo => self.modulo(a, b),
             BinaryOp::Power => self.power(a, b),
+            BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight => self.bitwise(op, a, b),
             BinaryOp::Equal => Ok(Value::bool(self.equal(a, b)?)),
             BinaryOp::NotEqual => Ok(Value::bool(!self.equal(a, b)?)),
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
@@ -303,6 +336,36 @@ impl<'a> VM<'a> {
         }
     }
 
+    /// `a op b` for a bitwise operator: integers only.
+    fn bitwise(&mut self, op: BinaryOp, a: Value, b: Value) -> WalrusResult<Value> {
+        let (Value::Int(x), Value::Int(y)) = (a, b) else {
+            return Err(self.invalid_operation(a, b));
+        };
+        if let Some(result) = int_bitwise(op, x, y) {
+            return Ok(Value::Int(result));
+        }
+        if y < 0 {
+            return Err(Box::new(WalrusError::RuntimeError {
+                message: format!("Negative shift count {y}"),
+                context: self.error_context(),
+            }));
+        }
+        Err(self.integer_overflow("<<"))
+    }
+
+    /// `~a`: the bits of an integer inverted, which is `-a - 1`.
+    pub(super) fn bit_not(&mut self, a: Value) -> WalrusResult<Value> {
+        match a {
+            Value::Int(n) => Ok(Value::Int(!n)),
+            _ => Err(Box::new(WalrusError::InvalidUnaryOperation {
+                op: Opcode::BitNot,
+                operand: a.get_type().to_string(),
+                operand_span: Some(self.operand_spans().lhs),
+                context: self.error_context(),
+            })),
+        }
+    }
+
     pub(super) fn negate(&mut self, a: Value) -> WalrusResult<Value> {
         match a {
             Value::Int(n) => n
@@ -412,8 +475,8 @@ impl<'a> VM<'a> {
                     None => Err(self.key_not_found(key)),
                 }
             }
-            (Value::Module(module), key) => match self.heap.get_module(module)?.get(&key) {
-                Some(&value) => Ok(value),
+            (Value::Module(module), key) => match self.heap.module_get(module, key)? {
+                Some(value) => Ok(value),
                 None => Err(self.key_not_found(key)),
             },
             (Value::List(list), Value::Range(range)) => {

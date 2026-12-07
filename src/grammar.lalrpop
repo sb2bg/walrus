@@ -23,7 +23,7 @@ pub Program: Node = {
 };
 
 pub Expression: Node = {
-    RawSp<Expr>,
+    RawSp<Expr<"any">>,
 };
 
 Statements: NodeKind = {
@@ -36,15 +36,16 @@ UnscopedStatements: NodeKind = {
 
 Statement: Node = {
     RawSp<If>,
+    RawSp<Match>,
     RawSp<For>,
     RawSp<While>,
     RawSp<Func>,
     RawSp<Struct>,
-    <expr: RawSp<Expr>> ";" => {
+    <expr: RawSp<Expr<"stmt">>> ";" => {
         let span = *expr.span();
         Node::new(NodeKind::ExpressionStatement(Box::new(expr)), span)
     },
-    <RawSp<Assign>> ";",
+    <RawSp<Assign<"stmt">>> ";",
     <RawSp<Return>> ";",
     <RawSp<Break>> ";",
     <RawSp<Continue>> ";",
@@ -55,36 +56,50 @@ Statement: Node = {
     <RawSp<Try>> ";",
 };
 
-BinOp<Op, Next>: NodeKind = {
-    <left: Sp<BinOp<Op, Next>>> <o: Op> <right: Sp<Next>> => NodeKind::BinOp(left, o, right),
-    Next,
+// `Left` is the leftmost operand, `Right` the others.
+BinOp<Op, Left, Right>: NodeKind = {
+    <left: Sp<BinOp<Op, Left, Right>>> <o: Op> <right: Sp<Right>> => NodeKind::BinOp(left, o, right),
+    Left,
 };
+
+// Expressions take a mode, `M`, which says what they cannot start with:
+// - "any": anything;
+// - "stmt", at the start of a statement: not `match`, which starts a
+//   `match` statement there;
+// - "arm", after a match arm's `=>`: not `{`, which starts a block there,
+//   not a dict.
+// Only the leftmost operand is restricted.
 
 // `value if condition else other`, below `or`; the `else` side chains.
-Expr: NodeKind = {
-    <v: Sp<Or>> "if" <c: Sp<Or>> "else" <e: Sp<Expr>> => NodeKind::Ternary(v, c, e),
-    Or,
+Expr<M>: NodeKind = {
+    <v: Sp<Or<M>>> "if" <c: Sp<Or<"any">>> "else" <e: Sp<Expr<"any">>> => NodeKind::Ternary(v, c, e),
+    Or<M>,
 };
-Or = BinOp<OrOp, And>;
-And = BinOp<AndOp, Comparison>;
-Comparison = BinOp<ComparisonOp, MathExpr>;
-MathExpr = BinOp<ExprOp, MathFactor>;
-MathFactor = BinOp<FactorOp, Unary>;
+Or<M> = BinOp<OrOp, And<M>, And<"any">>;
+And<M> = BinOp<AndOp, Comparison<M>, Comparison<"any">>;
+Comparison<M> = BinOp<ComparisonOp, BitOr<M>, BitOr<"any">>;
+// Bitwise operators bind tighter than comparisons, as in Python.
+BitOr<M> = BinOp<BitOrOp, BitXor<M>, BitXor<"any">>;
+BitXor<M> = BinOp<BitXorOp, BitAnd<M>, BitAnd<"any">>;
+BitAnd<M> = BinOp<BitAndOp, Shift<M>, Shift<"any">>;
+Shift<M> = BinOp<ShiftOp, MathExpr<M>, MathExpr<"any">>;
+MathExpr<M> = BinOp<ExprOp, MathFactor<M>, MathFactor<"any">>;
+MathFactor<M> = BinOp<FactorOp, Unary<M>, Unary<"any">>;
 
-Unary = {
-    <o: UnaryOp> <e: Sp<Unary>> => NodeKind::UnaryOp(o, e),
-    "await" <e: Sp<Unary>> => NodeKind::Await(e),
-    Pow,
+Unary<M>: NodeKind = {
+    <o: UnaryOp> <e: Sp<Unary<"any">>> => NodeKind::UnaryOp(o, e),
+    "await" <e: Sp<Unary<"any">>> => NodeKind::Await(e),
+    Pow<M>,
 };
 
 // Range sits between Pow and Postfix in precedence hierarchy
-Pow = BinOp<PowOp, Range>;
+Pow<M> = BinOp<PowOp, Range<M>, Range<"any">>;
 
-Postfix: NodeKind = {
-    <e: Sp<Postfix>> <args: Paren<Comma<RawSp<Expr>>>> => NodeKind::FunctionCall(e, args),
-    <e: Sp<Postfix>> <args: Bracket<SpExpr>> => NodeKind::Index(e, args),
-    <e: Sp<Postfix>> "." <m: IdentStr> => NodeKind::MemberAccess(e, m),
-    Atom,
+Postfix<M>: NodeKind = {
+    <e: Sp<Postfix<M>>> <args: Paren<Comma<RawSp<Expr<"any">>>>> => NodeKind::FunctionCall(e, args),
+    <e: Sp<Postfix<M>>> <args: Bracket<SpExpr>> => NodeKind::Index(e, args),
+    <e: Sp<Postfix<M>>> "." <m: IdentStr> => NodeKind::MemberAccess(e, m),
+    Atom<M>,
 };
 
 OrOp: Opcode = "or" => Opcode::Or;
@@ -97,6 +112,15 @@ ComparisonOp: Opcode = {
     ">" => Opcode::Greater,
     "<=" => Opcode::LessEqual,
     ">=" => Opcode::GreaterEqual,
+};
+
+BitOrOp: Opcode = "|" => Opcode::BitOr;
+BitXorOp: Opcode = "^" => Opcode::BitXor;
+BitAndOp: Opcode = "&" => Opcode::BitAnd;
+
+ShiftOp: Opcode = {
+    "<<" => Opcode::ShiftLeft,
+    ">>" => Opcode::ShiftRight,
 };
 
 ExprOp: Opcode = {
@@ -112,6 +136,7 @@ FactorOp: Opcode = {
 
 UnaryOp: Opcode = {
     "-" => Opcode::Negate,
+    "~" => Opcode::BitNot,
     "not" => Opcode::Not,
 };
 
@@ -119,18 +144,19 @@ PowOp: Opcode = {
     "**" => Opcode::Power,
 };
 
-Atom: NodeKind = {
+Atom<M>: NodeKind = {
     Int,
     Float,
-	String,
-	Bool,
-	Ident,
-		List,
-		Tuple,
-	Dict,
-	Lambda,
-	Void,
-	Paren<Expr>,
+    String,
+    Bool,
+    Ident,
+    List,
+    Tuple,
+    Dict if M != "arm",
+    <m: MatchBody> if M != "stmt" => NodeKind::Match(m.0, m.1, true),
+    Lambda,
+    Void,
+    Paren<Expr<"any">>,
 };
 
 // todo: add exponentials and underscores
@@ -159,12 +185,12 @@ Bool: NodeKind = {
 };
 
 List: NodeKind = {
-    Bracket<Comma<RawSp<Expr>>> => NodeKind::List(<>),
+    Bracket<Comma<RawSp<Expr<"any">>>> => NodeKind::List(<>),
 };
 
 Tuple: NodeKind = {
     "(" ")" => NodeKind::Tuple(Vec::new()),
-    "(" <first: RawSp<Expr>> "," <rest: Comma<RawSp<Expr>>> ")" => {
+    "(" <first: RawSp<Expr<"any">>> "," <rest: Comma<RawSp<Expr<"any">>>> ")" => {
         let mut values = Vec::with_capacity(rest.len() + 1);
         values.push(first);
         values.extend(rest);
@@ -176,7 +202,7 @@ Dict: NodeKind = {
     Brace<Comma<DictEntry>> => NodeKind::Dict(<>),
 };
 
-DictEntry = <RawSp<Expr>> ":" <RawSp<Expr>>;
+DictEntry = <RawSp<Expr<"any">>> ":" <RawSp<Expr<"any">>>;
 
 Ident: NodeKind = {
 	IdentStr => NodeKind::Ident(<>),
@@ -190,6 +216,55 @@ Else: Option<Box<Node>> = {
 	"else" <SpBlock> => Some(<>),
 	"else" <Sp<If>> => Some(<>),
 	=> None,
+};
+
+// A `match` statement; its arms' values, if any, are dropped.
+Match: NodeKind = {
+    <m: MatchBody> => NodeKind::Match(m.0, m.1, false),
+};
+
+MatchBody: (Box<Node>, Vec<(Vec<Node>, Box<Node>)>) = {
+    "match" <s: SpExpr> "{" <mut arms: MatchArms> <last: ExprArm?> "}" => {
+        arms.extend(last);
+        (s, arms)
+    },
+};
+
+// A block arm needs no `,` after it; an expression arm does, unless it is
+// the last.
+MatchArms: Vec<(Vec<Node>, Box<Node>)> = {
+    => Vec::new(),
+    <mut arms: MatchArms> <arm: BlockArm> ","? => {
+        arms.push(arm);
+        arms
+    },
+    <mut arms: MatchArms> <arm: ExprArm> "," => {
+        arms.push(arm);
+        arms
+    },
+};
+
+BlockArm: (Vec<Node>, Box<Node>) = <p: Patterns> "=>" <b: SpBlock> => (p, b);
+ExprArm: (Vec<Node>, Box<Node>) = <p: Patterns> "=>" <e: Sp<ArmBody>> => (p, e);
+
+// An expression, or in a `match` statement one of the simple statements.
+ArmBody: NodeKind = {
+    Expr<"arm">,
+    Assign<"arm">,
+    Return,
+    Break,
+    Continue,
+    Throw,
+    Print,
+};
+
+// Patterns are expressions below `if`-`else`, so they stop at `,` and `=>`.
+Patterns: Vec<Node> = {
+    <first: RawSp<Or<"any">>> <rest: ("," <RawSp<Or<"any">>>)*> => {
+        let mut patterns = vec![first];
+        patterns.extend(rest);
+        patterns
+    },
 };
 
 While: NodeKind = {
@@ -244,17 +319,18 @@ Lambda: NodeKind = {
     ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::AnonFunctionDefinition(a, b),
 };
 
-Range: NodeKind = {
-    <l: Sp<Postfix>> ".." <r: Sp<Postfix>> => NodeKind::Range(Some(l), r),
-    ".." <r: Sp<Postfix>> => NodeKind::Range(None, r),
-    Postfix,
+Range<M>: NodeKind = {
+    <l: Sp<Postfix<M>>> ".." <r: Sp<Postfix<"any">>> => NodeKind::Range(Some(l), r),
+    ".." <r: Sp<Postfix<"any">>> => NodeKind::Range(None, r),
+    Postfix<M>,
 };
 
 Void: NodeKind = {
     "void" => NodeKind::Void,
 };
 
-Assign: NodeKind = {
+// `M` is the mode of the expression the target starts (see `Expr`).
+Assign<M>: NodeKind = {
     "let" <n: IdentStr> "=" <e: SpExpr> => NodeKind::Assign(n, e),
     <n: StrSp<IdentStr>> "=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Equal),
     <n: StrSp<IdentStr>> "+=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Add),
@@ -263,16 +339,21 @@ Assign: NodeKind = {
     <n: StrSp<IdentStr>> "/=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Divide),
     <n: StrSp<IdentStr>> "%=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Modulo),
     <n: StrSp<IdentStr>> "**=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Power),
+    <n: StrSp<IdentStr>> "&=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::BitAnd),
+    <n: StrSp<IdentStr>> "|=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::BitOr),
+    <n: StrSp<IdentStr>> "^=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::BitXor),
+    <n: StrSp<IdentStr>> "<<=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::ShiftLeft),
+    <n: StrSp<IdentStr>> ">>=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::ShiftRight),
     <n: StrSp<IdentStr>> "or=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::Or),
     <n: StrSp<IdentStr>> "and=" <e: SpExpr> => NodeKind::Reassign(n, e, Opcode::And),
-    <o: Sp<Postfix>> "." <m: StrSp<IdentStr>> "=" <e: SpExpr> => {
+    <o: Sp<Postfix<M>>> "." <m: StrSp<IdentStr>> "=" <e: SpExpr> => {
         let span = m.span();
         let member_key = Node::new(NodeKind::String(m.into_value()), span);
         NodeKind::IndexAssign(o, Box::new(member_key), e)
     },
-    <n: Sp<Postfix>> "[" <i: SpExpr> "]" "=" <e: SpExpr> => NodeKind::IndexAssign(n, i, e),
-    <o: Sp<Postfix>> "." <m: StrSp<IdentStr>> <op: UpdateOp> <e: SpExpr> => NodeKind::MemberUpdate(o, m, op, e),
-    <n: Sp<Postfix>> "[" <i: SpExpr> "]" <op: UpdateOp> <e: SpExpr> => NodeKind::IndexUpdate(n, i, op, e),
+    <n: Sp<Postfix<M>>> "[" <i: SpExpr> "]" "=" <e: SpExpr> => NodeKind::IndexAssign(n, i, e),
+    <o: Sp<Postfix<M>>> "." <m: StrSp<IdentStr>> <op: UpdateOp> <e: SpExpr> => NodeKind::MemberUpdate(o, m, op, e),
+    <n: Sp<Postfix<M>>> "[" <i: SpExpr> "]" <op: UpdateOp> <e: SpExpr> => NodeKind::IndexUpdate(n, i, op, e),
 };
 
 UpdateOp: Opcode = {
@@ -282,12 +363,18 @@ UpdateOp: Opcode = {
     "/=" => Opcode::Divide,
     "%=" => Opcode::Modulo,
     "**=" => Opcode::Power,
+    "&=" => Opcode::BitAnd,
+    "|=" => Opcode::BitOr,
+    "^=" => Opcode::BitXor,
+    "<<=" => Opcode::ShiftLeft,
+    ">>=" => Opcode::ShiftRight,
     "or=" => Opcode::Or,
     "and=" => Opcode::And,
 };
 
 Return: NodeKind = {
     "return" <SpExpr> => NodeKind::Return(<>),
+    <l: @L> "return" <r: @R> => NodeKind::Return(Box::new(Node::new(NodeKind::Void, Span::new(file_id, l, r)))),
 };
 
 Break: NodeKind = {
@@ -327,7 +414,7 @@ Comma<T> = Delim<T, ",">;
 
 SpBlock: Box<Node> = Sp<Block>;
 SpUnscopedBlock: Box<Node> = Sp<UnscopedBlock>;
-SpExpr: Box<Node> = Sp<Expr>;
+SpExpr: Box<Node> = Sp<Expr<"any">>;
 SpIdent = Sp<Ident>;
 
 Delim<T, D>: Vec<T> = {

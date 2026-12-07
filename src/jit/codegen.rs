@@ -362,7 +362,7 @@ fn native_signature(call_conv: cranelift_codegen::isa::CallConv) -> ir::Signatur
         AbiParam::new(I64),
         AbiParam::new(I64),
         AbiParam::new(I32),
-        AbiParam::new(I32),
+        AbiParam::new(I64),
     ]);
     signature.returns.push(AbiParam::new(I32));
     signature
@@ -523,10 +523,10 @@ struct Gen<'a> {
     plans: &'a [InlinePlan],
     plan_vars: Vec<usize>,
 
-    /// The function's parameters: the context and whether its globals are
-    /// module bindings.
+    /// The function's parameters: the context and its globals (see
+    /// `native::globals_token`).
     ctx: IrValue,
-    module_bound: IrValue,
+    globals: IrValue,
     /// Scratch memory for passing values to helpers.
     scratch: [ir::StackSlot; 3],
 
@@ -598,7 +598,7 @@ impl<'a> Gen<'a> {
             plans,
             plan_vars,
             ctx: placeholder,
-            module_bound: placeholder,
+            globals: placeholder,
             scratch,
             calls_runtime: false,
             allocates: false,
@@ -616,7 +616,7 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(entry);
         let params = self.b.block_params(entry).to_vec();
         let resume = params[3];
-        (self.ctx, self.f.fp, self.f.base, self.module_bound) =
+        (self.ctx, self.f.fp, self.f.base, self.globals) =
             (params[0], params[1], params[2], params[4]);
         self.reload_addresses();
 
@@ -1947,6 +1947,35 @@ impl<'a> Gen<'a> {
                 let remainder = self.b.ins().srem(a, divisor);
                 self.int(remainder)
             }
+            BinaryOp::BitAnd => {
+                let r = self.b.ins().band(a, b);
+                self.int(r)
+            }
+            BinaryOp::BitOr => {
+                let r = self.b.ins().bor(a, b);
+                self.int(r)
+            }
+            BinaryOp::BitXor => {
+                let r = self.b.ins().bxor(a, b);
+                self.int(r)
+            }
+            BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
+                // A count outside 0..64 fails (a negative one is an error;
+                // a large one is rare), as does a left shift that loses bits.
+                let in_range = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, b, 64);
+                let next = self.b.create_block();
+                self.b.ins().brif(in_range, next, &[], fail, &[]);
+                self.b.switch_to_block(next);
+                if op == BinaryOp::ShiftRight {
+                    let r = self.b.ins().sshr(a, b);
+                    self.int(r)
+                } else {
+                    let r = self.b.ins().ishl(a, b);
+                    let back = self.b.ins().sshr(r, b);
+                    let lost = self.b.ins().icmp(IntCC::NotEqual, back, a);
+                    checked(self, (r, lost))
+                }
+            }
             BinaryOp::Less
             | BinaryOp::LessEqual
             | BinaryOp::Greater
@@ -2563,6 +2592,11 @@ impl<'a> Gen<'a> {
             | Opcode::Divide
             | Opcode::Modulo
             | Opcode::Power
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::ShiftLeft
+            | Opcode::ShiftRight
             | Opcode::Equal
             | Opcode::NotEqual
             | Opcode::Less
@@ -2598,6 +2632,15 @@ impl<'a> Gen<'a> {
                     }
                     _ => self.call_helper_out(Helper::Negate, ip, 0, &[a]),
                 };
+                self.f.depth -= 1;
+                self.push(result);
+            }
+            Opcode::BitNot => {
+                // Integers only: the interpreter reports anything else.
+                let a = self.operand(ip, 0);
+                let a = self.expect_int(ip, a);
+                let inverted = self.b.ins().bnot(a.payload);
+                let result = self.int(inverted);
                 self.f.depth -= 1;
                 self.push(result);
             }
@@ -2922,16 +2965,16 @@ impl<'a> Gen<'a> {
         let fast = self.b.create_block();
 
         // The cache holds the function once the runtime has seen it is this
-        // one; module-bound code always goes through the interpreter.
+        // one, with the same globals.
         let key = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KEY);
         let is_function =
             self.b
                 .ins()
                 .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
         let same = self.b.ins().icmp(IntCC::Equal, callee.payload, key);
-        let unbound = self.b.ins().icmp_imm(IntCC::Equal, self.module_bound, 0);
         let hit = self.b.ins().band(is_function, same);
-        let hit = self.b.ins().band(hit, unbound);
+        let same_globals = self.same_globals(cache);
+        let hit = self.b.ins().band(hit, same_globals);
         self.b.ins().brif(hit, fast, &[], check, &[]);
 
         self.b.switch_to_block(check);
@@ -2946,7 +2989,8 @@ impl<'a> Gen<'a> {
             [callee_slot, cache, code],
         );
         let reusable = self.b.ins().icmp_imm(IntCC::Equal, status, 0);
-        let reusable = self.b.ins().band(reusable, unbound);
+        let same_globals = self.same_globals(cache);
+        let reusable = self.b.ins().band(reusable, same_globals);
         self.b.ins().brif(reusable, fast, &[], generic, &[]);
 
         // The arguments must have the types the code starts with.
@@ -3108,10 +3152,14 @@ impl<'a> Gen<'a> {
             .load(I64, TRUSTED, cache, offset::CACHE_FRAME_SIZE);
         let callee_base = self.b.ins().iadd(args_start, frame_size);
         let zero = self.b.ins().iconst(I32, 0);
+        let globals = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, cache, offset::CACHE_GLOBALS);
         let call = self.b.ins().call_indirect(
             self.native_sig,
             entry,
-            &[self.ctx, args_start, callee_base, zero, zero],
+            &[self.ctx, args_start, callee_base, zero, globals],
         );
         let status = self.b.inst_results(call)[0];
         self.reload_addresses();
@@ -3229,9 +3277,71 @@ impl<'a> Gen<'a> {
                 .ins()
                 .icmp_imm(IntCC::Equal, receiver.tag, Value::TAG_STRUCT_INST as i64);
         let builtin = self.b.create_block();
+        let other = match self.heap {
+            Some(_) => self.b.create_block(),
+            None => builtin,
+        };
         self.b
             .ins()
-            .brif(is_instance, instance_call, &[], builtin, &[]);
+            .brif(is_instance, instance_call, &[], other, &[]);
+        if let Some(layout) = self.heap {
+            // A module's function, if the slot the cache names still holds
+            // the function it called. Anything else, such as a native
+            // function, goes the built-in way.
+            self.b.switch_to_block(other);
+            let is_module =
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, receiver.tag, Value::TAG_MODULE as i64);
+            self.continue_if(is_module, builtin);
+            let key = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KEY);
+            let cached_kind = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KIND);
+            let same_module = self.b.ins().icmp(IntCC::Equal, receiver.payload, key);
+            let is_member =
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::Equal, cached_kind, CallKind::Module as i64);
+            let hit = self.b.ins().band(same_module, is_member);
+            self.continue_if(hit, builtin);
+            let values = self
+                .b
+                .ins()
+                .load(I64, TRUSTED, cache, offset::CACHE_MEMBER_VALUES);
+            let slot = self
+                .b
+                .ins()
+                .load(I64, TRUSTED, cache, offset::CACHE_MEMBER_SLOT);
+            let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+            let items = self.arena_object(
+                lists,
+                layout.sequences,
+                layout.sequence_entry,
+                values,
+                builtin,
+            );
+            let address = self.element(items, slot, builtin);
+            let tag = self.b.ins().load(I64, HEAP, address, 0);
+            let payload = self.b.ins().load(I64, HEAP, address, 8);
+            let function = self
+                .b
+                .ins()
+                .load(I64, TRUSTED, cache, offset::CACHE_MEMBER_FUNCTION);
+            let is_function = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, tag, Value::TAG_FUNCTION as i64);
+            let same_function = self.b.ins().icmp(IntCC::Equal, payload, function);
+            let same = self.b.ins().band(is_function, same_function);
+            self.continue_if(same, builtin);
+            // The module goes when it returns, as a definition does.
+            let object_offset = (depth - argc_slots - 1) as i64;
+            let frame = CalleeFrame {
+                args_start: self.b.ins().iadd_imm(self.f.base, object_offset + 1),
+                stack_pointer: self.b.ins().iadd_imm(self.f.base, object_offset),
+                result_slot: None,
+            };
+            self.direct_call_at(ip, cache, frame, slow, merge);
+        }
 
         // A list's or string's method runs no program code: no frames.
         self.b.switch_to_block(builtin);
@@ -3421,9 +3531,27 @@ impl<'a> Gen<'a> {
         self.b.ins().return_(&[status]);
     }
 
-    /// Whether global `index` can be accessed in place: the frame is not
-    /// module-bound and the global exists (`i8`).
-    fn global_in_place(&mut self, index: u32) -> IrValue {
+    /// Whether the function the call cache `cache` holds has the frame's
+    /// globals (`i8`).
+    fn same_globals(&mut self, cache: IrValue) -> IrValue {
+        let globals = self
+            .b
+            .ins()
+            .load(I64, TRUSTED, cache, offset::CACHE_GLOBALS);
+        self.b.ins().icmp(IntCC::Equal, globals, self.globals)
+    }
+
+    /// The address of global `index` of the frame: in the VM's globals, or
+    /// in the list of its module's values. To `slow` if it has none yet, or,
+    /// to `write` it, if the runtime must (see [`Self::check_writable`]).
+    fn global_address(&mut self, index: u32, write: bool, slow: Block) -> IrValue {
+        let own = self.b.create_block();
+        let module = self.b.create_block();
+        let found = self.b.create_block();
+        self.b.append_block_param(found, I64);
+        self.b.ins().brif(self.globals, module, &[], own, &[]);
+
+        self.b.switch_to_block(own);
         let len = self
             .b
             .ins()
@@ -3432,8 +3560,35 @@ impl<'a> Gen<'a> {
             .b
             .ins()
             .icmp_imm(IntCC::UnsignedGreaterThan, len, i64::from(index));
-        let own = self.b.ins().icmp_imm(IntCC::Equal, self.module_bound, 0);
-        self.b.ins().band(in_bounds, own)
+        self.continue_if(in_bounds, slow);
+        let globals = self.b.ins().load(I64, TRUSTED, self.ctx, offset::GLOBALS);
+        let address = self
+            .b
+            .ins()
+            .iadd_imm(globals, i64::from(index) * i64::from(VALUE_SIZE));
+        self.b.ins().jump(found, &[address]);
+
+        self.b.switch_to_block(module);
+        match self.heap {
+            Some(layout) => {
+                let key = self.b.ins().iadd_imm(self.globals, -1);
+                let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+                let items =
+                    self.arena_object(lists, layout.sequences, layout.sequence_entry, key, slow);
+                if write {
+                    self.check_writable(items, layout.sequence_entry, slow);
+                }
+                let index = self.b.ins().iconst(I64, i64::from(index));
+                let address = self.element(items, index, slow);
+                self.b.ins().jump(found, &[address]);
+            }
+            None => {
+                self.b.ins().jump(slow, &[]);
+            }
+        }
+
+        self.b.switch_to_block(found);
+        self.b.block_params(found)[0]
     }
 
     fn load_global(&mut self, ip: usize, index: u32) {
@@ -3472,19 +3627,14 @@ impl<'a> Gen<'a> {
     }
 
     fn global_value(&mut self, ip: usize, index: u32) -> V {
-        let in_bounds = self.global_in_place(index);
-        let fast = self.b.create_block();
         let slow = self.b.create_block();
         let merge = self.b.create_block();
         self.b.append_block_param(merge, I64);
         self.b.append_block_param(merge, I64);
-        self.b.ins().brif(in_bounds, fast, &[], slow, &[]);
 
-        self.b.switch_to_block(fast);
-        let globals = self.b.ins().load(I64, TRUSTED, self.ctx, offset::GLOBALS);
-        let offset = index as i32 * VALUE_SIZE;
-        let tag = self.b.ins().load(I64, TRUSTED, globals, offset);
-        let payload = self.b.ins().load(I64, TRUSTED, globals, offset + 8);
+        let address = self.global_address(index, false, slow);
+        let tag = self.b.ins().load(I64, TRUSTED, address, 0);
+        let payload = self.b.ins().load(I64, TRUSTED, address, 8);
         self.b.ins().jump(merge, &[tag, payload]);
 
         self.b.switch_to_block(slow);
@@ -3501,15 +3651,11 @@ impl<'a> Gen<'a> {
 
     fn store_global(&mut self, ip: usize, index: u32) {
         let value = self.operand(ip, 0);
-        let in_bounds = self.global_in_place(index);
-        let fast = self.b.create_block();
         let slow = self.b.create_block();
         let merge = self.b.create_block();
-        self.b.ins().brif(in_bounds, fast, &[], slow, &[]);
 
-        self.b.switch_to_block(fast);
-        let globals = self.b.ins().load(I64, TRUSTED, self.ctx, offset::GLOBALS);
-        self.store_value(globals, index as usize, value);
+        let address = self.global_address(index, true, slow);
+        self.store_value_at(address, value);
         self.b.ins().jump(merge, &[]);
 
         self.b.switch_to_block(slow);

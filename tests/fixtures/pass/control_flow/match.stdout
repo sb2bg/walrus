@@ -1,0 +1,14 @@
+0: zero
+2: small
+3: small
+4: medium
+9: medium
+10: large
+-1: minus one
+-5: large
+[quit, quit, up, unknown]
+one, after 1 call
+[0, 2, 3, 4, 6, 7, 8, 10]
+[origin, y axis, elsewhere]
+467200
+strings stay strings

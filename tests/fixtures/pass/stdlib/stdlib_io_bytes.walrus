@@ -1,0 +1,26 @@
+// Files as bytes: every value from 0 to 255 survives the round trip.
+import "std/io";
+import "std/sys";
+
+let path = sys.env_get("WALRUS_TEST_TMP") + "/bytes.bin";
+let bytes = [];
+for i in 0..256 {
+    bytes.push(255 - i);
+}
+io.write_bytes(path, bytes);
+let back = io.read_bytes(path);
+println(back.len());
+println([back[0], back[1], back[254], back[255]]);
+println(back == bytes);
+for bad in [[256], [-1], ["a"]] {
+    try {
+        io.write_bytes(path, bad);
+    } catch e {
+        println(e);
+    }
+}
+try {
+    io.read_bytes(path + ".missing");
+} catch e {
+    println(e.contains("io.read_bytes"));
+}

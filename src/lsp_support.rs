@@ -712,6 +712,20 @@ impl<'a> Analyzer<'a> {
                     analyzer.walk(body);
                 });
             }
+            NodeKind::Match(subject, arms, _) => {
+                self.walk(subject);
+                for (patterns, body) in arms {
+                    for pattern in patterns {
+                        if !crate::lsp_types::is_wildcard(pattern) {
+                            self.walk(pattern);
+                        }
+                    }
+                    let scope = self.push_scope(*body.span());
+                    self.with_scope(scope, |analyzer| {
+                        analyzer.walk(body);
+                    });
+                }
+            }
             NodeKind::Ternary(value, condition, else_value) => {
                 self.walk(value);
                 self.walk(condition);
@@ -1030,6 +1044,40 @@ let z = x;
             .unwrap();
 
         assert!(inner_definition.declaration_start > outer_definition.declaration_start);
+    }
+
+    #[test]
+    fn match_arms_are_scopes_and_wildcards_are_not_references() {
+        let source = r#"
+let k = 1;
+match k {
+    1, 2 => {
+        let y = k;
+    }
+    _ => {
+        let y = 2;
+    }
+}
+"#;
+
+        let analysis = analyze(source);
+        assert!(analysis.diagnostics.is_empty());
+        let y_defs = analysis
+            .definitions
+            .iter()
+            .filter(|definition| definition.name == "y")
+            .count();
+        assert_eq!(y_defs, 2);
+        let wildcard = source.find("_ =>").unwrap();
+        assert!(analysis.reference_at_offset(wildcard).is_none());
+        let use_of_k = source.find("= k;").unwrap() + 2;
+        assert!(
+            analysis
+                .reference_at_offset(use_of_k)
+                .unwrap()
+                .resolved_definition
+                .is_some()
+        );
     }
 
     #[test]

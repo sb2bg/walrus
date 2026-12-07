@@ -124,7 +124,7 @@
       "patterns": [
         {
           "name": "keyword.control.walrus",
-          "match": "\\b(?:if|else|while|for|in|return|break|continue|try|catch|throw)\\b"
+          "match": "\\b(?:if|else|match|while|for|in|return|break|continue|try|catch|throw)\\b"
         },
         {
           "name": "keyword.declaration.walrus",
@@ -189,7 +189,7 @@
       "patterns": [
         {
           "name": "keyword.operator.walrus",
-          "match": "(?:\\*\\*=|\\*\\*|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|=|<|>|\\+|-|\\*|/|%|\\.\\.)"
+          "match": "(?:\\*\\*=|\\*\\*|<<=|>>=|<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|==|!=|<=|>=|=|<|>|\\+|-|\\*|/|%|&|\\||\\^|~|\\.\\.)"
         },
         {
           "name": "punctuation.separator.walrus",

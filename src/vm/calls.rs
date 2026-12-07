@@ -459,7 +459,7 @@ impl<'a> VM<'a> {
                 )?
             }
             Value::Module(module) => {
-                let Some(&member) = self.heap.get_module(module)?.get(&name) else {
+                let Some(member) = self.heap.module_get(module, name)? else {
                     return Err(self.member_not_found("module", name_key));
                 };
                 return self.call_detached(object_index, member, argc);
@@ -530,11 +530,7 @@ impl<'a> VM<'a> {
         let module = self.walrus_methods_module()?;
         let qualified = format!("{prefix}{}", self.heap.get_string(name)?);
         let method = match self.heap.lookup_interned(&qualified) {
-            Some(key) => self
-                .heap
-                .get_module(module)?
-                .get(&Value::String(key))
-                .copied(),
+            Some(key) => self.heap.module_get(module, Value::String(key))?,
             None => None,
         };
         if let Some(method) = method {
@@ -676,8 +672,8 @@ impl<'a> VM<'a> {
                 };
                 Ok(Value::Function(self.heap.alloc_function(method)))
             }
-            Value::Module(module) => match self.heap.get_module(module)?.get(&member) {
-                Some(&value) => Ok(value),
+            Value::Module(module) => match self.heap.module_get(module, member)? {
+                Some(value) => Ok(value),
                 None => Err(self.member_not_found("module", name)),
             },
             Value::Dict(dict) => match self.heap.get_dict(dict)?.get(&member) {

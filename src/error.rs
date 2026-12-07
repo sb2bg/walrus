@@ -414,6 +414,9 @@ pub fn parse_fstring<T>(
             '"' => Ok('"'),
             '{' => Ok('{'),
             '}' => Ok('}'),
+            '\'' => Ok('\''),
+            '0' => Ok('\0'),
+            'e' => Ok('\x1b'),
             'u' => Err(ParseError::User {
                 error: RecoveredParseError::InvalidUnicodeEscapeSequence(span),
             }),
@@ -434,6 +437,27 @@ pub fn parse_fstring<T>(
                 content_offset + slash_pos,
                 content_offset + slash_pos + 1 + next_ch.len_utf8(),
             );
+            if next_ch == 'u' && char_indices.peek().is_some_and(|&(_, c)| c == '{') {
+                // \u{...}: a character by its code point in hex.
+                char_indices.next();
+                let mut digits = String::new();
+                let mut end = slash_pos + 3;
+                for (pos, c) in char_indices.by_ref() {
+                    end = pos + c.len_utf8();
+                    if c == '}' {
+                        break;
+                    }
+                    digits.push(c);
+                }
+                let span = base_span.in_same_file(content_offset + slash_pos, content_offset + end);
+                return u32::from_str_radix(&digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| (c, next_ch))
+                    .ok_or(ParseError::User {
+                        error: RecoveredParseError::InvalidUnicodeEscapeSequence(span),
+                    });
+            }
             Ok((decode_fstring_escape(next_ch, escape_span)?, next_ch))
         } else {
             let escape_span =
@@ -866,6 +890,9 @@ pub enum WalrusError {
     #[error("Continue statement outside of loop")]
     ContinueOutsideLoop { context: ErrorContext },
 
+    #[error("A match used as a value needs an expression after each `=>`")]
+    StatementArmInMatchValue { block: bool, context: ErrorContext },
+
     #[error("Expected type '{expected}', but found type '{found}'")]
     TypeMismatch {
         expected: String,
@@ -1212,6 +1239,12 @@ impl WalrusError {
             WalrusError::ReturnOutsideFunction { .. } => "return is only valid inside a function",
             WalrusError::BreakOutsideLoop { .. } => "break is only valid inside a loop",
             WalrusError::ContinueOutsideLoop { .. } => "continue is only valid inside a loop",
+            WalrusError::StatementArmInMatchValue { block: true, .. } => {
+                "this arm is a block, which has no value; write the value itself"
+            }
+            WalrusError::StatementArmInMatchValue { block: false, .. } => {
+                "this arm is a statement, which has no value"
+            }
             WalrusError::TypeMismatch {
                 expected, found, ..
             } => {
@@ -1407,6 +1440,7 @@ impl WalrusError {
             ReturnOutsideFunction,
             BreakOutsideLoop,
             ContinueOutsideLoop,
+            StatementArmInMatchValue,
             TypeMismatch,
             Exception,
             RuntimeError,

@@ -263,8 +263,10 @@ impl Program {
         if result.is_ok() {
             self.jit_opts.report(&vm);
         }
+        // The module keeps each global in the slot of its index, so later
+        // inputs number them the same way.
+        repl.global_names = vm.global_names().to_vec();
         repl.heap = vm.into_heap();
-        repl.refresh_global_names()?;
 
         let value = result?;
         if value != Value::Void {
@@ -373,8 +375,7 @@ fn remove_implicit_core_export(heap: &mut ValueHolder, module: Value) -> WalrusR
         return Ok(());
     };
     if let Some(core_key) = heap.lookup_interned("core") {
-        heap.get_mut_module(module_key)?
-            .remove(&Value::String(core_key));
+        heap.module_unexport(module_key, core_key)?;
     }
     Ok(())
 }
@@ -494,7 +495,7 @@ struct ReplState {
 impl ReplState {
     fn new() -> Self {
         let mut heap = ValueHolder::new();
-        let module = heap.push(HeapValue::Module(Default::default()));
+        let module = heap.push(HeapValue::Module(Vec::new(), Vec::new()));
         let Value::Module(module_key) = module else {
             unreachable!("module allocation returns a module");
         };
@@ -505,25 +506,6 @@ impl ReplState {
             module_key,
             global_names: Vec::new(),
         }
-    }
-
-    /// Learn the names of globals the last input defined, so later inputs
-    /// compile references to them as globals.
-    fn refresh_global_names(&mut self) -> WalrusResult<()> {
-        let module = self.heap.get_module(self.module_key)?;
-        let mut discovered = Vec::new();
-        for key in module.keys() {
-            let Value::String(name_key) = key else {
-                continue;
-            };
-            let name = self.heap.get_string(*name_key)?;
-            if !self.global_names.iter().any(|known| known == name) {
-                discovered.push(name.to_string());
-            }
-        }
-        discovered.sort_unstable();
-        self.global_names.extend(discovered);
-        Ok(())
     }
 }
 

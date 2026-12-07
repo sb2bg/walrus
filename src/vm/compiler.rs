@@ -415,6 +415,50 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     Instruction::new(Opcode::Jump(self.instructions.len() as u32), span),
                 );
             }
+            NodeKind::Match(subject, arms, false) => {
+                // An arm's expression runs as a statement.
+                let arms = arms
+                    .into_iter()
+                    .map(|(patterns, body)| {
+                        let body = match body.kind() {
+                            NodeKind::Statements(_) => body,
+                            kind if is_arm_statement(kind) => {
+                                let span = *body.span();
+                                Box::new(Node::new(NodeKind::Statements(vec![*body]), span))
+                            }
+                            _ => {
+                                let span = *body.span();
+                                let statement =
+                                    Node::new(NodeKind::ExpressionStatement(body), span);
+                                Box::new(Node::new(NodeKind::Statements(vec![statement]), span))
+                            }
+                        };
+                        (patterns, body)
+                    })
+                    .collect();
+                let subject_span = *subject.span();
+                let name = self.emit_to_hidden_local("match", *subject)?;
+                let chain = match_chain(&name, subject_span, arms, false);
+                if let Some(chain) = chain {
+                    self.emit(chain)?;
+                }
+            }
+            NodeKind::Match(subject, arms, true) => {
+                if let Some((_, statement)) =
+                    arms.iter().find(|(_, body)| is_arm_statement(body.kind()))
+                {
+                    return Err(Box::new(WalrusError::StatementArmInMatchValue {
+                        block: matches!(statement.kind(), NodeKind::Statements(_)),
+                        context: self.source_ref.error_context(*statement.span()),
+                    }));
+                }
+                let subject_span = *subject.span();
+                let name = self.emit_to_hidden_local("match", *subject)?;
+                // No arm matching gives `void`.
+                let chain = match_chain(&name, subject_span, arms, true)
+                    .unwrap_or_else(|| Node::new(NodeKind::Void, span));
+                self.emit(chain)?;
+            }
             NodeKind::Ternary(value, cond, otherwise) => {
                 self.emit(*cond)?;
                 let jump = self.instructions.len();
@@ -848,7 +892,12 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     | Opcode::Subtract
                     | Opcode::Multiply
                     | Opcode::Divide
-                    | Opcode::Modulo => {
+                    | Opcode::Modulo
+                    | Opcode::BitAnd
+                    | Opcode::BitOr
+                    | Opcode::BitXor
+                    | Opcode::ShiftLeft
+                    | Opcode::ShiftRight => {
                         // Load current value
                         let opcode = match target {
                             Target::Local(index) => Opcode::Load(index),
@@ -1689,4 +1738,97 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
 fn default_import_alias(module_name: &str) -> String {
     let tail = module_name.rsplit('/').next().unwrap_or(module_name);
     tail.strip_suffix(".walrus").unwrap_or(tail).to_string()
+}
+
+/// A `match` as `if`-`else` chain on the hidden local `name` holding the
+/// subject, or `None` if there are no arms.
+/// Whether a match arm's body is a block or a statement, which have no
+/// value, rather than an expression.
+fn is_arm_statement(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Statements(_)
+            | NodeKind::Assign(..)
+            | NodeKind::Reassign(..)
+            | NodeKind::IndexAssign(..)
+            | NodeKind::MemberUpdate(..)
+            | NodeKind::IndexUpdate(..)
+            | NodeKind::Return(_)
+            | NodeKind::Break
+            | NodeKind::Continue
+            | NodeKind::Throw(_)
+            | NodeKind::Print(_)
+            | NodeKind::Println(_)
+    )
+}
+
+/// The `if`-`else` chain a `match` on the value in local `name` runs: `if`
+/// statements, or for a match used as a `value`, `if`-`else` expressions
+/// that give `void` when no arm matches.
+fn match_chain(
+    name: &str,
+    subject_span: Span,
+    arms: Vec<(Vec<Node>, Box<Node>)>,
+    value: bool,
+) -> Option<Node> {
+    let subject = || Box::new(Node::new(NodeKind::Ident(name.to_string()), subject_span));
+    let mut chain: Option<Box<Node>> = None;
+    for (patterns, body) in arms.into_iter().rev() {
+        let mut condition: Option<Box<Node>> = None;
+        let mut always = false;
+        for pattern in patterns.into_iter().rev() {
+            let span = *pattern.span();
+            let test = match pattern.into_kind() {
+                NodeKind::Ident(ident) if ident == "_" => {
+                    always = true;
+                    continue;
+                }
+                NodeKind::Range(start, end) => {
+                    let below = Box::new(Node::new(
+                        NodeKind::BinOp(subject(), Opcode::Less, end),
+                        span,
+                    ));
+                    match start {
+                        Some(start) => {
+                            let above = Box::new(Node::new(
+                                NodeKind::BinOp(subject(), Opcode::GreaterEqual, start),
+                                span,
+                            ));
+                            Box::new(Node::new(NodeKind::BinOp(above, Opcode::And, below), span))
+                        }
+                        None => below,
+                    }
+                }
+                kind => Box::new(Node::new(
+                    NodeKind::BinOp(subject(), Opcode::Equal, Box::new(Node::new(kind, span))),
+                    span,
+                )),
+            };
+            condition = Some(match condition {
+                Some(rest) => {
+                    let span = Span::new(test.span().file_id(), test.span().0, rest.span().1);
+                    Box::new(Node::new(NodeKind::BinOp(test, Opcode::Or, rest), span))
+                }
+                None => test,
+            });
+        }
+        let span = *body.span();
+        chain = Some(match condition {
+            Some(condition) if !always => {
+                if value {
+                    let otherwise =
+                        chain.unwrap_or_else(|| Box::new(Node::new(NodeKind::Void, span)));
+                    Box::new(Node::new(
+                        NodeKind::Ternary(body, condition, otherwise),
+                        span,
+                    ))
+                } else {
+                    Box::new(Node::new(NodeKind::If(condition, body, chain), span))
+                }
+            }
+            // `_` among the patterns: the arm always runs, and later arms never.
+            _ => body,
+        });
+    }
+    chain.map(|chain| *chain)
 }

@@ -25,39 +25,40 @@ impl<'a> VM<'a> {
             .iter()
             .map(|name| self.heap.intern(name))
             .collect();
-        let module = self.heap.get_module(module_key)?;
-        let global_values: Vec<Value> = global_keys
-            .iter()
-            .map(|&key| {
-                module
-                    .get(&Value::String(key))
-                    .copied()
-                    .unwrap_or(Value::Void)
-            })
-            .collect();
-        Ok(self.new_binding(module_key, global_keys, global_values))
+        self.new_binding(module_key, global_keys)
     }
 
     fn new_binding(
         &self,
         module_key: DictKey,
         global_keys: Vec<StringKey>,
-        global_values: Vec<Value>,
-    ) -> Rc<VmModuleBinding> {
-        Rc::new(VmModuleBinding {
+    ) -> WalrusResult<Rc<VmModuleBinding>> {
+        Ok(Rc::new(VmModuleBinding {
             module_key,
+            globals: self.heap.module_values(module_key)?,
             global_keys: global_keys.into(),
-            global_values: global_values.into(),
             source_map: self.source_ref.source_map(),
             file_id: self.source_ref.file_id(),
             source: self.source_ref.source_handle(),
             filename: self.source_ref.filename_handle(),
-        })
+        }))
     }
 
     // ------------------------------------------------------------------
     // Globals
     // ------------------------------------------------------------------
+
+    /// The current frame's globals: this VM's, or its module's values.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(super) fn frame_globals(&self) -> &[Value] {
+        match &self.frame().function.module_binding {
+            Some(binding) => self
+                .heap
+                .get_list(binding.globals)
+                .map_or(&[], Vec::as_slice),
+            None => &self.globals,
+        }
+    }
 
     #[inline]
     pub(super) fn load_global(&self, index: usize) -> WalrusResult<Value> {
@@ -68,22 +69,9 @@ impl<'a> VM<'a> {
             };
         };
 
-        let Some(&name) = binding.global_keys.get(index) else {
-            return Err(self.undefined_global(index));
-        };
-        match self
-            .heap
-            .get_module(binding.module_key)?
-            .get(&Value::String(name))
-        {
+        match self.heap.get_list(binding.globals)?.get(index) {
             Some(&value) => Ok(value),
-            // Not exported (for example the implicit `core` import): use the
-            // value the module had when it finished loading.
-            None => Ok(binding
-                .global_values
-                .get(index)
-                .copied()
-                .unwrap_or(Value::Void)),
+            None => Err(self.undefined_global(index)),
         }
     }
 
@@ -96,14 +84,21 @@ impl<'a> VM<'a> {
             return Ok(());
         };
 
-        let Some(&name) = binding.global_keys.get(index) else {
-            return Err(self.undefined_global(index));
-        };
         let value = self.bind_exported_value_to_module(value, &binding)?;
+        let globals = self.heap.get_mut_list(binding.globals)?;
+        if let Some(slot) = globals.get_mut(index) {
+            *slot = value;
+            return Ok(());
+        }
+        // A global this module had no slot for yet (in the REPL, one the
+        // latest input defines): add it, and export it.
+        let name = binding
+            .global_keys
+            .get(index)
+            .copied()
+            .filter(|&name| self.heap.get_string(name).is_ok_and(|name| name != "_"));
         self.heap
-            .get_mut_module(binding.module_key)?
-            .insert(Value::String(name), value);
-        Ok(())
+            .module_store(binding.module_key, index, name, value)
     }
 
     #[cold]
@@ -182,21 +177,27 @@ impl<'a> VM<'a> {
             .map(|name| self.heap.intern(name))
             .collect();
 
-        let module = self.heap.push(HeapValue::Module(FxHashMap::default()));
+        // Every global gets a slot, so the module's code finds each by its
+        // index; all but `_` are exported.
+        let names = global_keys
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| self.global_names[index] != "_")
+            .map(|(index, &key)| (key, index as u32))
+            .collect();
+        let mut values = self.globals.clone();
+        values.resize(global_keys.len(), Value::Void);
+        let module = self.heap.push(HeapValue::Module(values.clone(), names));
         let Value::Module(module_key) = module else {
             unreachable!("module allocation returns a module");
         };
-        let binding = self.new_binding(module_key, global_keys.clone(), self.globals.clone());
+        let binding = self.new_binding(module_key, global_keys)?;
 
-        for (index, &key) in global_keys.iter().enumerate() {
-            if self.global_names[index] == "_" {
-                continue;
+        for (index, value) in values.into_iter().enumerate() {
+            let bound = self.bind_exported_value_to_module(value, &binding)?;
+            if bound != value {
+                self.heap.module_store(module_key, index, None, bound)?;
             }
-            let value = self.globals.get(index).copied().unwrap_or(Value::Void);
-            let exported = self.bind_exported_value_to_module(value, &binding)?;
-            self.heap
-                .get_mut_module(module_key)?
-                .insert(Value::String(key), exported);
         }
 
         Ok(module)
@@ -290,15 +291,16 @@ impl<'a> VM<'a> {
             return module;
         }
 
-        let mut members = FxHashMap::default();
-        for &function in functions {
-            let key = self.heap.push(HeapValue::String(function.name()));
-            let value = self
-                .heap
-                .push(HeapValue::Function(WalrusFunction::Native(function)));
-            members.insert(key, value);
+        let mut values = Vec::with_capacity(functions.len());
+        let mut names = Vec::with_capacity(functions.len());
+        for (slot, &function) in functions.iter().enumerate() {
+            names.push((self.heap.intern(function.name()), slot as u32));
+            values.push(
+                self.heap
+                    .push(HeapValue::Function(WalrusFunction::Native(function))),
+            );
         }
-        let module = self.heap.push(HeapValue::Module(members));
+        let module = self.heap.push(HeapValue::Module(values, names));
         self.heap.cache_module(cache_key, module);
         module
     }

@@ -298,6 +298,17 @@ impl<'s> Inference<'s> {
                     f(self, otherwise);
                 }
             }
+            NodeKind::Match(subject, arms, _) => {
+                f(self, subject);
+                for (patterns, body) in arms {
+                    for pattern in patterns {
+                        if !is_wildcard(pattern) {
+                            f(self, pattern);
+                        }
+                    }
+                    f(self, body);
+                }
+            }
             NodeKind::Range(start, end) => {
                 if let Some(start) = start {
                     f(self, start);
@@ -491,6 +502,7 @@ impl<'s> Inference<'s> {
                 let ty = self.infer(operand, scope);
                 match (op, ty) {
                     (Opcode::Not, _) => Ty::Bool,
+                    (Opcode::BitNot, _) => Ty::Number,
                     (_, ty @ (Ty::Number | Ty::Bottom)) => ty,
                     _ => Ty::Unknown,
                 }
@@ -789,6 +801,15 @@ impl<'s> Inference<'s> {
                 _,
             ) => Ty::Bool,
             (Opcode::And | Opcode::Or, _) => a.join(b),
+            // Integers only.
+            (
+                Opcode::BitAnd
+                | Opcode::BitOr
+                | Opcode::BitXor
+                | Opcode::ShiftLeft
+                | Opcode::ShiftRight,
+                _,
+            ) => Ty::Number,
             // Not known yet: perhaps on a later pass.
             (_, Ty::Bottom) => Ty::Bottom,
             _ => Ty::Unknown,
@@ -870,4 +891,9 @@ fn operator_in_header(source: &str, span: Span, symbol: &str) -> Span {
     operator_in_gap(source, (after_fn, end), symbol)
         .map(|found| Span::unknown(found.0, found.0 + symbol.len()))
         .unwrap_or(span)
+}
+
+/// Whether a `match` pattern is `_`, which matches anything.
+pub(crate) fn is_wildcard(pattern: &Node) -> bool {
+    matches!(pattern.kind(), NodeKind::Ident(name) if name == "_")
 }

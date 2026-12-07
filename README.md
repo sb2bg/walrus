@@ -30,10 +30,10 @@ println(f"fib(25) = {fib(25)}");
 - **Values**: integers, floats, booleans, strings, lists, tuples, dicts, ranges and `void`
 - **Functions**: first-class functions, closures over mutable variables, anonymous functions, tail calls
 - **Structs** with declared fields, instance and static methods, and operator methods
-- **Control flow**: `if`/`else`, `while`, `for … in` over ranges and iterables, `break`/`continue`
+- **Control flow**: `if`/`else`, `match`, `while`, `for … in` over ranges and iterables, `break`/`continue`
 - **Errors**: `try`/`catch`/`throw`; runtime errors (including integer overflow and runaway recursion) are catchable
 - **Async**: `async fn`, `await`, tasks and channels (`std/async`)
-- **Modules and packages**: `import "file.walrus"`, `import @package`, and a standard library for files, paths, processes, time, regular expressions, TCP, HTTP, math and testing
+- **Modules and packages**: `import "file.walrus"`, `import @package`, and a standard library for files, paths, processes, time, regular expressions, the terminal, TCP, HTTP, math and testing
 - **Tooling**: a REPL, a formatter (`walrus fmt`), bytecode disassembler, interactive debugger, and a language server with a VS Code extension
 
 ## Installation
@@ -130,8 +130,15 @@ let pair = ("key", 42);
 let data = {"key": "value", "count": 10};
 ```
 
-Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `or=`, `and=`)
-works on variables, fields and indices: `point.x += 1`, `counts[k] *= 2`.
+Integers can be written in hex, octal or binary (`0xFF`, `0o17`, `0b1010`),
+and the bitwise operators `&`, `|`, `^`, `~`, `<<` and `>>` work on them.
+As in Python, they bind tighter than comparisons, so `flags & 0x80 == 0`
+tests the bit. `>>` keeps the sign, and a `<<` that loses bits raises an
+overflow error, like other integer arithmetic.
+
+Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`,
+`<<=`, `>>=`, `or=`, `and=`) works on variables, fields and indices:
+`point.x += 1`, `counts[k] *= 2`.
 
 One-element tuples require a trailing comma: `(value,)`. Dictionary iteration yields
 `(key, value)` tuples. Dictionary keys are limited to immutable primitive values.
@@ -199,6 +206,8 @@ fn greet {  // no parameters: no `:`
 
 let result = factorial(5);  // 120
 ```
+
+A function without a `return`, or with a bare `return;`, returns `void`.
 
 ### Anonymous Functions
 
@@ -296,6 +305,23 @@ if score >= 90 {
 // Conditional expression: `value if condition else other`
 let grade = "pass" if score >= 60 else "fail";
 
+// Match: the first arm with a matching pattern runs
+match score / 10 {
+    10, 9 => println("A"),
+    5..9 => {
+        let margin = score - 50;
+        println(f"passed by {margin}");
+    }
+    _ => println("failed"),
+}
+
+// A match is also an expression
+let letter = match score / 10 {
+    10, 9 => "A",
+    8 => "B",
+    _ => "C",
+};
+
 // While loop
 let i = 0;
 while i < 5 {
@@ -313,6 +339,22 @@ for item in [1, 2, 3, 4, 5] {
     println(item);
 }
 ```
+
+A `match` pattern is a value to compare with `==` (a literal, a variable or
+any other expression), a range `a..b` or `..b`, or `_`, which matches
+anything. An arm may list several patterns, separated by commas. The value
+is evaluated once.
+
+After `=>` comes a block, or an expression followed by `,` (optional after
+the last arm). In a `match` statement it can also be a simple statement:
+an assignment, `return`, `break`, `continue`, `throw` or `print`. If no arm
+matches, nothing runs. `break` and `continue` in an arm act on the
+enclosing loop.
+
+Used as a value, a `match` gives the value of the arm that matched, or
+`void` if none did, and every arm must be an expression. A `{` after `=>`
+always starts a block, so an arm that gives a dict puts it in parentheses:
+`1 => ({"a": 1}),`.
 
 ### FizzBuzz Example
 
@@ -374,6 +416,8 @@ let sorted = quicksort([64, 34, 25, 12, 22, 11, 90, 88]);
 | `core.len(x)`          | Length of a string, list, tuple, dict or module    |
 | `core.str(x)`          | Convert a value to a string                        |
 | `core.type(x)`         | Type name of a value                               |
+| `core.chr(n)`          | The character with code point `n`                  |
+| `core.ord(c)`          | The code point of a one-character string           |
 | `core.iter(x)`         | Iterator over an iterable value                    |
 | `core.input(prompt)`   | Read a line from stdin                             |
 | `core.gc()`            | Run the garbage collector                          |
@@ -395,6 +439,7 @@ Other modules are imported explicitly:
 | `std/path`  | Joining and splitting path strings        |
 | `std/process` | Running other programs                  |
 | `std/regex` | Regular expressions                       |
+| `std/term`  | Raw keyboard input and terminal drawing   |
 | `std/test`  | Assertions and a test runner              |
 
 Lists, strings and dicts have built-in methods (`map`, `filter`,
@@ -411,6 +456,7 @@ See [docs/stdlib.md](docs/stdlib.md) for the full reference and
 - [`examples/terminal_roguelike/`](examples/terminal_roguelike/): an ASCII roguelike simulation using structs, RNG, file I/O and `try`/`catch`
 - [`examples/http_router_sim/`](examples/http_router_sim/): a small HTTP router
 - [`examples/raytracer/`](examples/raytracer/): a ray tracer with shadows, mirrors and refracting glass, with Python, JavaScript and Lua ports for comparison
+- [`examples/gameboy/`](examples/gameboy/): a Game Boy emulator that plays games at full speed in the terminal
 
 ## Development
 

@@ -1,0 +1,87 @@
+// Bitwise operators work on integers.
+println([0xF0 & 0x3C, 0xF0 | 0x0F, 0xFF ^ 0x0F, ~0, ~5, ~-1]);
+println([1 << 10, 1024 >> 3, -16 >> 2, -1 >> 63, 5 >> 100, -5 >> 100, 0 << 200]);
+
+// Precedence, as in Python: shifts below + and -, then &, ^, |, and
+// comparisons below all of them.
+println(1 + 2 << 3);
+println(1 | 2 == 3);
+println(6 & 3 ^ 1 | 8);
+println(~1 + 1);
+
+// Compound assignment, to locals, globals, fields and elements.
+fn local_ops {
+    let x = 0b1010;
+    x |= 0b0101;
+    x &= 0xC;
+    x ^= 1;
+    x <<= 4;
+    x >>= 2;
+    return x;
+}
+println(local_ops());
+let g = 0xFF;
+g &= 0x0F;
+println(g);
+struct Reg {}
+let r = Reg();
+r.a = 0x80;
+r.a >>= 7;
+println(r.a);
+let mem = [0, 0x0F];
+mem[1] <<= 4;
+println(mem);
+
+// Errors: a shift that overflows, a negative count, and other types.
+for expr in [: { return 1 << 63; }, : { return 1 << -1; }, : { return 1.0 & 1; }, : { return ~"a"; }, : { return 1 >> -3; }] {
+    try {
+        println(expr());
+    } catch e {
+        println(e);
+    }
+}
+println(-1 << 63);
+
+// A hot loop, compiled: an 8-bit CPU flag computation.
+fn flags : n {
+    let z = 0;
+    let h = 0;
+    let c = 0;
+    let acc = 0;
+    for i in 0..n {
+        let a = i & 0xFF;
+        let b = (i >> 3) & 0xFF;
+        let sum = a + b;
+        if (sum & 0xFF) == 0 {
+            z += 1;
+        }
+        if ((a & 0xF) + (b & 0xF)) > 0xF {
+            h += 1;
+        }
+        if sum > 0xFF {
+            c += 1;
+        }
+        acc = (acc << 1 | (sum >> 8)) & 0xFFFF;
+        acc ^= ~a & 0xFF;
+    }
+    return [z, h, c, acc];
+}
+println(flags(100000));
+
+// Shift counts and operands of every kind at one site.
+fn shift : a, n {
+    return a << n;
+}
+fn shifts {
+    let total = 0;
+    for i in 0..3000 {
+        total += shift(i & 7, i % 50);
+    }
+    try {
+        shift(3, 62);
+    } catch e {
+        println(e);
+    }
+    return total;
+}
+println(shifts());

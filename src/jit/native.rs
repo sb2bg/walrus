@@ -85,6 +85,10 @@ pub struct CallCache {
     /// Stack slots the callee uses from its frame pointer: locals and
     /// operands.
     pub stack_needed: u64,
+    /// The callee's globals (see [`globals_token`]).
+    pub globals: u64,
+    /// For a call of a module's function, where it is.
+    pub member: ModuleMember,
     /// Keeps `function` alive.
     pub owner: Option<Rc<VmFunction>>,
     /// Functions the cache held before: frames entered through it may still
@@ -126,6 +130,38 @@ pub enum CallKind {
     Static = 1,
     /// `instance.method(args)`: the frame starts at the instance, `self`.
     Instance = 2,
+    /// `module.function(args)`: the frame starts at the arguments, above
+    /// the module. A module's member can change: the cache also holds where
+    /// it is (see [`ModuleMember`]).
+    Module = 3,
+}
+
+/// Where a module keeps a member a call site called: the key of the list of
+/// its values, the slot, and the function value's payload found there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModuleMember {
+    pub values: u64,
+    pub slot: u64,
+    pub function: u64,
+}
+
+/// What a call through the runtime called, for the call site's cache.
+#[derive(Debug, Clone, Copy)]
+pub struct CallTarget {
+    /// See [`CallCache::key`].
+    pub key: u64,
+    pub kind: CallKind,
+    pub member: ModuleMember,
+}
+
+impl CallTarget {
+    pub fn new(key: u64, kind: CallKind) -> Self {
+        Self {
+            key,
+            kind,
+            member: ModuleMember::default(),
+        }
+    }
 }
 
 impl CallCache {
@@ -135,14 +171,15 @@ impl CallCache {
     /// Returns false if the call site changes callees too often to cache.
     pub fn fill(
         &mut self,
-        key: u64,
-        kind: CallKind,
+        target: CallTarget,
         function: &Rc<VmFunction>,
         code: &CompiledCode,
         frame_size: usize,
     ) -> bool {
+        let CallTarget { key, kind, member } = target;
         if self.key == key
             && self.kind == kind as u64
+            && self.member == member
             && self.function == Rc::as_ptr(function)
             && self.entry.map(|entry| entry as usize) == Some(code.entry as usize)
         {
@@ -159,10 +196,12 @@ impl CallCache {
         }
         self.key = key;
         self.kind = kind as u64;
+        self.member = member;
         self.entry = Some(code.entry);
         self.function = Rc::as_ptr(function);
         self.frame_size = frame_size as u64;
         self.stack_needed = (frame_size + code.max_depth) as u64;
+        self.globals = globals_token(function);
         self.owner = Some(Rc::clone(function));
         true
     }
@@ -177,6 +216,8 @@ impl Default for CallCache {
             function: std::ptr::null(),
             frame_size: 0,
             stack_needed: 0,
+            globals: 0,
+            member: ModuleMember::default(),
             owner: None,
             retired: Vec::new(),
         }
@@ -185,7 +226,7 @@ impl Default for CallCache {
 
 /// Offsets of the fields native code uses.
 pub mod offset {
-    use super::{CallCache, FieldCache, JitContext, PendingFrame};
+    use super::{CallCache, FieldCache, JitContext, ModuleMember, PendingFrame};
     use std::mem::offset_of;
 
     pub const STACK: i32 = offset_of!(JitContext, stack) as i32;
@@ -217,6 +258,13 @@ pub mod offset {
     pub const CACHE_FUNCTION: i32 = offset_of!(CallCache, function) as i32;
     pub const CACHE_FRAME_SIZE: i32 = offset_of!(CallCache, frame_size) as i32;
     pub const CACHE_STACK_NEEDED: i32 = offset_of!(CallCache, stack_needed) as i32;
+    pub const CACHE_GLOBALS: i32 = offset_of!(CallCache, globals) as i32;
+    pub const CACHE_MEMBER_VALUES: i32 =
+        (offset_of!(CallCache, member) + offset_of!(ModuleMember, values)) as i32;
+    pub const CACHE_MEMBER_SLOT: i32 =
+        (offset_of!(CallCache, member) + offset_of!(ModuleMember, slot)) as i32;
+    pub const CACHE_MEMBER_FUNCTION: i32 =
+        (offset_of!(CallCache, member) + offset_of!(ModuleMember, function)) as i32;
 
     pub const FIELD_CACHE_SIZE: i32 = std::mem::size_of::<FieldCache>() as i32;
     pub const FIELD_CACHE_SHAPE: i32 = offset_of!(FieldCache, shape) as i32;
@@ -265,7 +313,19 @@ impl Status {
 /// local slots and the other locals are taken to be void. Index `i + 1`
 /// resumes at the `i`th resume point with the frame's state on the stack.
 /// A module-bound frame reads its globals through the runtime.
-pub type NativeFn = unsafe extern "C" fn(*mut JitContext, u64, u64, u32, u32) -> u32;
+/// Native code's entry: the context, the frame pointer, the operand base,
+/// the resume index and the frame's globals (see [`globals_token`]).
+pub type NativeFn = unsafe extern "C" fn(*mut JitContext, u64, u64, u32, u64) -> u32;
+
+/// Which globals the code of `function` reads and writes, as native code is
+/// told: 0 for those of the VM running it (`JitContext::globals`), or one
+/// more than the key of the list of its module's values.
+pub fn globals_token(function: &VmFunction) -> u64 {
+    function
+        .module_binding
+        .as_ref()
+        .map_or(0, |binding| binding.globals.to_bits() + 1)
+}
 
 /// The runtime services native code calls. Every helper has the same
 /// signature, [`HelperFn`]: the context, the instruction calling it, an
@@ -367,13 +427,18 @@ pub enum Helper {
 pub type HelperFn =
     unsafe extern "C" fn(*mut JitContext, u32, u32, *mut Value, *mut Value, *mut Value) -> u32;
 
-const BINARY_OPS: [BinaryOp; 13] = [
+const BINARY_OPS: [BinaryOp; 18] = [
     BinaryOp::Add,
     BinaryOp::Subtract,
     BinaryOp::Multiply,
     BinaryOp::Divide,
     BinaryOp::Modulo,
     BinaryOp::Power,
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
+    BinaryOp::ShiftLeft,
+    BinaryOp::ShiftRight,
     BinaryOp::Equal,
     BinaryOp::NotEqual,
     BinaryOp::Less,

@@ -19,6 +19,7 @@ mod net;
 mod process;
 mod regex;
 mod sys;
+mod term;
 mod time;
 
 pub type NativeHandler = for<'a> fn(&mut VM<'a>, &[Value], Span) -> WalrusResult<Value>;
@@ -69,6 +70,7 @@ pub static NATIVE_SPECS: Lazy<Vec<NativeSpec>> = Lazy::new(|| {
     specs.extend_from_slice(fs::SPECS);
     specs.extend_from_slice(process::SPECS);
     specs.extend_from_slice(regex::SPECS);
+    specs.extend_from_slice(term::SPECS);
     specs.sort_by_key(|spec| spec.id as usize);
     for (index, spec) in specs.iter().enumerate() {
         assert_eq!(

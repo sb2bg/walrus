@@ -172,7 +172,8 @@ stack.
 ### Arithmetic
 
 Integer arithmetic is checked. Overflow raises a catchable `IntegerOverflow`
-error rather than wrapping. `%` takes the sign of the dividend, and
+error rather than wrapping. That includes `<<` when bits would be lost;
+`>>` is an arithmetic shift, and a negative shift count is an error. `%` takes the sign of the dividend, and
 `i64::MIN % -1` is 0. Integers raised to a negative power produce a float.
 
 ### Errors and exceptions
@@ -253,9 +254,13 @@ that module. `import "path"` and `import @package` resolve to a file (see
 `program::resolve_module_path` and [docs/packages.md](docs/packages.md)) that
 runs in a **nested VM on the same heap**. The importing VM hands its heap and
 roots to the nested VM and takes the heap back afterwards. The module's
-globals are exported as a `module` value. Functions it defines carry a module
-binding, so they keep reading that module's globals when called from
-elsewhere. Every module is cached by path and runs once per program. Circular
+globals are exported as a `module` value: a dict that maps each exported name
+to a slot, plus a list of the module's values, one slot per global in the
+order the compiler numbered them (a hidden key holds the list). Functions it
+defines carry a module binding that names the list, so they keep reading and
+writing that module's globals, by index, when called from elsewhere, and an
+importer reading `lib.name` sees the current value. Modules compare by
+identity. Every module is cached by path and runs once per program. Circular
 imports are reported as errors.
 
 Every file implicitly starts with `import "std/core" as core`. A module does
@@ -360,8 +365,12 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   it (and raises the error, if there is one). The interpreter re-enters
   native code at the next loop header.
 - **Calls.** Each call site has a cache of the compiled function it last
-  called: plain functions, and struct methods keyed by the receiver's
-  definition (an inline cache). An arithmetic instruction whose left
+  called: plain functions, struct methods keyed by the receiver's
+  definition (an inline cache), and a module's functions, `lib.f(x)`,
+  keyed by the module and the slot of its values that held the function
+  (the hit checks that the slot still holds it). A callee from another
+  module gets that module's values list with its native code, and reads
+  and writes its globals there. An arithmetic instruction whose left
   operand is a struct instance calls the struct's operator method the
   same way, through a cache of its own. A hit calls the callee's native code
   directly, with no `CallFrame`: the caller records the frame in a pending

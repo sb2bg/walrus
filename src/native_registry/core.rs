@@ -47,6 +47,22 @@ pub static SPECS: &[NativeSpec] = &[
         native_core_type,
     ),
     define_native_spec(
+        NativeFunction::CoreChr,
+        "std/core",
+        "chr",
+        &["code"],
+        "The one-character string with the given Unicode code point.",
+        native_core_chr,
+    ),
+    define_native_spec(
+        NativeFunction::CoreOrd,
+        "std/core",
+        "ord",
+        &["char"],
+        "The Unicode code point of a one-character string.",
+        native_core_ord,
+    ),
+    define_native_spec(
         NativeFunction::CoreInput,
         "std/core",
         "input",
@@ -106,10 +122,7 @@ fn native_core_len(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<
             let dict = vm.get_heap().get_dict(key)?;
             Ok(Value::Int(dict.len() as i64))
         }
-        Value::Module(key) => {
-            let module = vm.get_heap().get_module(key)?;
-            Ok(Value::Int(module.len() as i64))
-        }
+        Value::Module(key) => Ok(Value::Int(vm.get_heap().module_len(key)? as i64)),
         other => Err(Box::new(WalrusError::NoLength {
             type_name: other.get_type().to_string(),
             context: vm.source_ref().error_context(span),
@@ -130,6 +143,41 @@ fn native_core_type(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResul
     Ok(vm
         .get_heap_mut()
         .push(HeapValue::String(args[0].get_type())))
+}
+
+fn native_core_chr(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
+    let code = vm.value_to_int(args[0], span)?;
+    let Some(c) = u32::try_from(code).ok().and_then(char::from_u32) else {
+        return Err(Box::new(WalrusError::RuntimeError {
+            message: format!("chr: {code} is not a Unicode code point"),
+            context: vm.source_ref().error_context(span),
+        }));
+    };
+    let mut buffer = [0u8; 4];
+    Ok(vm
+        .get_heap_mut()
+        .push(HeapValue::String(c.encode_utf8(&mut buffer))))
+}
+
+fn native_core_ord(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
+    let text = match args[0] {
+        Value::String(_) => vm.get_heap().stringify(args[0])?,
+        other => {
+            return Err(Box::new(WalrusError::TypeMismatch {
+                expected: "string".to_string(),
+                found: other.get_type().to_string(),
+                context: vm.source_ref().error_context(span),
+            }));
+        }
+    };
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(Value::Int(i64::from(u32::from(c)))),
+        _ => Err(Box::new(WalrusError::RuntimeError {
+            message: format!("ord: expected one character, got {}", text.chars().count()),
+            context: vm.source_ref().error_context(span),
+        })),
+    }
 }
 
 fn native_core_input(vm: &mut VM<'_>, args: &[Value], _span: Span) -> WalrusResult<Value> {

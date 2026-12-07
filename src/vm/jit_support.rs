@@ -21,9 +21,9 @@ use crate::jit::analysis::{self, Ty};
 use crate::jit::codegen::{CacheAddresses, CodeImage, KnownMethods, call_sites};
 use crate::jit::inline::{self, Inlinee};
 use crate::jit::native::{
-    CallCache, CallKind, CompiledCode, FieldCache, Helper, HelperFn, JitContext, JitStats,
-    PendingFrame, Status, binary_op_from_code, operator_from_immediate, pending_return,
-    pending_return_parts,
+    CallCache, CallKind, CallTarget, CompiledCode, FieldCache, Helper, HelperFn, JitContext,
+    JitStats, ModuleMember, PendingFrame, Status, binary_op_from_code, operator_from_immediate,
+    pending_return, pending_return_parts,
 };
 use crate::jit::worker::{self, Finished, Job};
 use crate::structs::StructInstance;
@@ -347,7 +347,7 @@ impl<'a> VM<'a> {
     ) -> Status {
         let frame = self.frame();
         let fp = frame.frame_pointer;
-        let module_bound = u32::from(frame.function.module_binding.is_some());
+        let globals = crate::jit::native::globals_token(&frame.function);
         // Native code writes operands above the stack's length: make room.
         self.stack.reserve(compiled.max_depth);
         let base = self.stack.len() - depth;
@@ -361,7 +361,7 @@ impl<'a> VM<'a> {
                 fp as u64,
                 base as u64,
                 resume,
-                module_bound,
+                globals,
             ))
         }
     }
@@ -441,7 +441,7 @@ impl<'a> VM<'a> {
     unsafe fn run_entered_frame(
         &mut self,
         ctx: *mut JitContext,
-        target: Option<(u64, CallKind)>,
+        target: Option<CallTarget>,
         argc: usize,
         cache: *mut CallCache,
         out: *mut Value,
@@ -463,15 +463,14 @@ impl<'a> VM<'a> {
 
         let function = Rc::clone(&self.frame().function);
         // A call that went exactly as a direct call goes can be one next time.
-        if let (Some(cache), Some((key, kind))) = (unsafe { cache.as_mut() }, target)
-            && function.arity == argc + usize::from(kind == CallKind::Instance)
+        if let (Some(cache), Some(target)) = (unsafe { cache.as_mut() }, target)
+            && function.arity == argc + usize::from(target.kind == CallKind::Instance)
             && !function.is_async
             && function.bound_receiver.is_none()
-            && function.module_binding.is_none()
             && !compiled.needs_frame
             && self.frame().return_override.is_none()
         {
-            cache.fill(key, kind, &function, &compiled, code.frame_size());
+            cache.fill(target, &function, &compiled, code.frame_size());
         }
 
         // The frame is a native frame with a `CallFrame`.
@@ -622,11 +621,27 @@ impl<'a> VM<'a> {
     /// What identifies the method `name` that a call with `argc` arguments
     /// on top of the stack calls, if it is a struct's method: a call cache
     /// can hold it. The receiver's struct definition decides the method.
-    fn method_target(&self, name: Value, argc: usize) -> Option<(u64, CallKind)> {
+    fn method_target(&self, name: Value, argc: usize) -> Option<CallTarget> {
         let Value::String(name) = name else {
             return None;
         };
         let object = *self.stack.get(self.stack.len().checked_sub(argc + 1)?)?;
+        if let Value::Module(module) = object {
+            let slot = self.heap.module_slot(module, Value::String(name)).ok()??;
+            let values = self.heap.module_values(module).ok()?;
+            let Value::Function(function) = *self.heap.get_list(values).ok()?.get(slot)? else {
+                return None;
+            };
+            return Some(CallTarget {
+                key: module.to_bits(),
+                kind: CallKind::Module,
+                member: ModuleMember {
+                    values: values.to_bits(),
+                    slot: slot as u64,
+                    function: function.to_bits(),
+                },
+            });
+        }
         let (def, kind) = match object {
             Value::StructDef(def) => (def, CallKind::Static),
             Value::StructInst(instance) => (
@@ -636,7 +651,7 @@ impl<'a> VM<'a> {
             _ => return None,
         };
         match self.heap.get_struct_def(def).ok()?.get_method(name)? {
-            WalrusFunction::Vm(_) => Some((def.to_bits(), kind)),
+            WalrusFunction::Vm(_) => Some(CallTarget::new(def.to_bits(), kind)),
             WalrusFunction::Native(_) => None,
         }
     }
@@ -652,10 +667,6 @@ impl<'a> VM<'a> {
     ) -> (Vec<Rc<VmFunction>>, Vec<Inlinee>) {
         let mut functions = Vec::new();
         let mut inline = Vec::new();
-        // A module's code reads its own globals.
-        if self.frame().function.module_binding.is_some() {
-            return (functions, inline);
-        }
         for (ip, &op) in code.opcodes().iter().enumerate() {
             let target = match op {
                 Opcode::CallGlobal(index, argc) => self.global_inlinee(index, argc as usize),
@@ -682,7 +693,7 @@ impl<'a> VM<'a> {
     /// The function global `index` holds, if a call of it with `argc`
     /// arguments can be inlined.
     fn global_inlinee(&self, index: u32, argc: usize) -> Option<(u64, CallKind, Rc<VmFunction>)> {
-        let Value::Function(key) = *self.globals.get(index as usize)? else {
+        let Value::Function(key) = *self.frame_globals().get(index as usize)? else {
             return None;
         };
         let function = self.inlinable_function(self.heap.get_function(key).ok()?, argc)?;
@@ -696,7 +707,7 @@ impl<'a> VM<'a> {
             return None;
         };
         let mut found = None;
-        for &global in &self.globals {
+        for &global in self.frame_globals() {
             let Value::StructDef(def) = global else {
                 continue;
             };
@@ -732,8 +743,9 @@ impl<'a> VM<'a> {
         let WalrusFunction::Vm(function) = function else {
             return None;
         };
+        // Inlined code reads the caller's globals: the callee must have them.
         let plain = function.is_plain_call(arity)
-            && function.module_binding.is_none()
+            && same_globals(function, &self.frame().function)
             && function.captures.is_empty()
             && function.upvalues.is_empty()
             && self
@@ -1215,7 +1227,7 @@ unsafe extern "C" fn helper_call(
             return OK;
         }
         let target = match callee {
-            Value::Function(key) => Some((key.to_bits(), CallKind::Function)),
+            Value::Function(key) => Some(CallTarget::new(key.to_bits(), CallKind::Function)),
             _ => None,
         };
         vm.run_entered_frame(ctx, target, argc as usize, cache.cast(), out)
@@ -1279,11 +1291,9 @@ unsafe extern "C" fn helper_operator(
             Ok(Some(_)) => {}
         }
         let target = match a {
-            Value::StructInst(instance) => vm
-                .heap
-                .get_struct_inst(instance)
-                .ok()
-                .map(|instance| (instance.struct_def().to_bits(), CallKind::Instance)),
+            Value::StructInst(instance) => vm.heap.get_struct_inst(instance).ok().map(|instance| {
+                CallTarget::new(instance.struct_def().to_bits(), CallKind::Instance)
+            }),
             _ => None,
         };
         let called = vm.struct_operator(op, a, b, result_slot.unwrap_or(PUSH_RESULT));
@@ -1330,9 +1340,9 @@ unsafe extern "C" fn helper_call_builtin(
             Value::Module(module) => {
                 let member = vm
                     .heap
-                    .get_module(module)
+                    .module_get(module, Value::String(name))
                     .ok()
-                    .and_then(|members| members.get(&Value::String(name)).copied());
+                    .flatten();
                 let Some(Value::Function(function)) = member else {
                     return OTHER;
                 };
@@ -1500,12 +1510,14 @@ unsafe extern "C" fn helper_tail_self(
         // frame's `function` would differ, and nothing reads it but stack
         // traces, which show the same name.
         let reusable = std::ptr::eq(Rc::as_ptr(&function.code), code.cast_const().cast())
-            && function.is_plain_call(argc as usize)
-            && function.module_binding.is_none();
+            && function.is_plain_call(argc as usize);
         if !reusable {
             return FAILED;
         }
-        (*cache.cast::<CallCache>()).key = key.to_bits();
+        let cache = &mut *cache.cast::<CallCache>();
+        cache.key = key.to_bits();
+        // Native code checks these are the caller's globals.
+        cache.globals = crate::jit::native::globals_token(function);
     }
     OK
 }
@@ -1599,5 +1611,15 @@ unsafe extern "C" fn helper_get_iter(
             return FAILED;
         }
         output(out, vm.heap.value_to_iter(value))
+    }
+}
+
+/// Whether code of `a` and of `b` reads and writes the same globals: both
+/// those of the VM running them, or of one module.
+fn same_globals(a: &VmFunction, b: &VmFunction) -> bool {
+    match (&a.module_binding, &b.module_binding) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.module_key == b.module_key,
+        _ => false,
     }
 }

@@ -117,6 +117,8 @@ pub fn binary_result(op: BinaryOp, a: Ty, b: Ty) -> Ty {
     match op {
         Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => Ty::Bool,
         Index => Ty::Any,
+        // Integers only: anything else is an error.
+        BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight => Ty::Int,
         // Integers raised to a negative power give a float.
         Power if a == Ty::Int && b == Ty::Int => Ty::Any,
         Add | Subtract | Multiply | Divide | Modulo | Power => match (a, b) {
@@ -673,6 +675,11 @@ fn transfer(
         | Opcode::Divide
         | Opcode::Modulo
         | Opcode::Power
+        | Opcode::BitAnd
+        | Opcode::BitOr
+        | Opcode::BitXor
+        | Opcode::ShiftLeft
+        | Opcode::ShiftRight
         | Opcode::Equal
         | Opcode::NotEqual
         | Opcode::Less
@@ -697,6 +704,10 @@ fn transfer(
         Opcode::Negate => {
             let a = pop!();
             state.stack.push(if a.is_number() { a } else { Ty::Any });
+        }
+        Opcode::BitNot => {
+            pop!();
+            state.stack.push(Ty::Int);
         }
         Opcode::GetMethod => {
             pop_n!(2);

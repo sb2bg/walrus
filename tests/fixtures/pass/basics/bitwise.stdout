@@ -1,0 +1,19 @@
+[48, 255, 240, -1, -6, 0]
+[1024, 128, -4, -1, 0, -1, 0]
+24
+true
+11
+-1
+52
+15
+1
+[0, 240]
+Integer overflow in '<<'
+Negative shift count -1
+Invalid operation '&' on operands 'float' and 'int'
+Invalid unary operation '~' on operand string
+Negative shift count -3
+-9223372036854775808
+[391, 46864, 49657, 63277]
+Integer overflow in '<<'
+247697979505377060

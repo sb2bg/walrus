@@ -233,6 +233,7 @@ impl Value {
     pub const TAG_STRING: u64 = 4;
     pub const TAG_LIST: u64 = 5;
     pub const TAG_TUPLE: u64 = 7;
+    pub const TAG_MODULE: u64 = 9;
     pub const TAG_FUNCTION: u64 = 10;
     pub const TAG_STRUCT_DEF: u64 = 13;
     pub const TAG_STRUCT_INST: u64 = 14;

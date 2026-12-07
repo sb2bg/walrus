@@ -64,3 +64,6 @@ cranelift-jit = { version = "0.112", optional = true, features = ["selinux-fix"]
 cranelift-module = { version = "0.112", optional = true }
 cranelift-native = { version = "0.112", optional = true }
 target-lexicon = { version = "0.12", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -72,6 +72,11 @@ impl<'a> VM<'a> {
         }
     }
 
+    /// The names of the globals, by index.
+    pub fn global_names(&self) -> &[String] {
+        &self.global_names
+    }
+
     /// Give the heap back, for example to the importer of a module.
     pub fn into_heap(self) -> ValueHolder {
         self.heap

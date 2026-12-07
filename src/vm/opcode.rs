@@ -72,6 +72,12 @@ pub enum Opcode {
     Divide,
     Modulo,
     Power,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    BitNot,
     Negate,
     Not,
     Equal,
@@ -166,6 +172,11 @@ pub enum BinaryOp {
     Divide,
     Modulo,
     Power,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
     Equal,
     NotEqual,
     Less,
@@ -198,6 +209,11 @@ impl BinaryOp {
             Opcode::Divide => Self::Divide,
             Opcode::Modulo => Self::Modulo,
             Opcode::Power => Self::Power,
+            Opcode::BitAnd => Self::BitAnd,
+            Opcode::BitOr => Self::BitOr,
+            Opcode::BitXor => Self::BitXor,
+            Opcode::ShiftLeft => Self::ShiftLeft,
+            Opcode::ShiftRight => Self::ShiftRight,
             Opcode::Equal => Self::Equal,
             Opcode::NotEqual => Self::NotEqual,
             Opcode::Less => Self::Less,
@@ -218,6 +234,11 @@ impl BinaryOp {
             Self::Divide => Opcode::Divide,
             Self::Modulo => Opcode::Modulo,
             Self::Power => Opcode::Power,
+            Self::BitAnd => Opcode::BitAnd,
+            Self::BitOr => Opcode::BitOr,
+            Self::BitXor => Opcode::BitXor,
+            Self::ShiftLeft => Opcode::ShiftLeft,
+            Self::ShiftRight => Opcode::ShiftRight,
             Self::Equal => Opcode::Equal,
             Self::NotEqual => Opcode::NotEqual,
             Self::Less => Opcode::Less,
@@ -226,6 +247,14 @@ impl BinaryOp {
             Self::GreaterEqual => Opcode::GreaterEqual,
             Self::Index => Opcode::Index,
         }
+    }
+
+    /// Whether this is a bitwise operator, defined on integers only.
+    pub fn is_bitwise(self) -> bool {
+        matches!(
+            self,
+            Self::BitAnd | Self::BitOr | Self::BitXor | Self::ShiftLeft | Self::ShiftRight
+        )
     }
 
     /// Whether the result is a boolean that a conditional jump can consume.
@@ -253,6 +282,12 @@ impl Display for Opcode {
             Opcode::Divide => write!(f, "/"),
             Opcode::Modulo => write!(f, "%"),
             Opcode::Power => write!(f, "**"),
+            Opcode::BitAnd => write!(f, "&"),
+            Opcode::BitOr => write!(f, "|"),
+            Opcode::BitXor => write!(f, "^"),
+            Opcode::ShiftLeft => write!(f, "<<"),
+            Opcode::ShiftRight => write!(f, ">>"),
+            Opcode::BitNot => write!(f, "~"),
             Opcode::Negate => write!(f, "-"),
             Opcode::Not => write!(f, "not"),
             Opcode::Equal => write!(f, "=="),

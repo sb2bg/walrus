@@ -29,9 +29,9 @@ use walrus::lsp_support::{
 use walrus::span::Span;
 
 const KEYWORDS: &[&str] = &[
-    "let", "fn", "struct", "return", "if", "else", "while", "for", "in", "break", "continue",
-    "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await", "and",
-    "or", "not", "print", "println",
+    "let", "fn", "struct", "return", "if", "else", "match", "while", "for", "in", "break",
+    "continue", "import", "as", "true", "false", "void", "try", "catch", "throw", "async", "await",
+    "and", "or", "not", "print", "println",
 ];
 
 struct BuiltinInfo {
@@ -838,9 +838,12 @@ fn keyword_docs(keyword: &str) -> Option<&'static str> {
         "async" => Some("Declares an asynchronous function that returns a task when called."),
         "await" => Some("Waits for a task to complete and yields its result."),
         "struct" => Some("Declares a struct type."),
-        "return" => Some("Returns a value from a function."),
+        "return" => Some("Returns a value from a function, or `void` with a bare `return;`."),
         "if" => Some("Conditional branch."),
         "else" => Some("Fallback branch for an `if` block."),
+        "match" => Some(
+            "Runs the first arm whose pattern matches a value: `1, 2 => { ... }`, a range `0..10 => value,`, or `_ => value,` for anything else. As an expression, gives the matching arm's value, or `void`.",
+        ),
         "while" => Some("Loops while a condition is true."),
         "for" => Some("Iterates over a range or iterable."),
         "in" => Some("Used by `for` loops to denote the source iterable."),

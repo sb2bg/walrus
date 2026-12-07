@@ -1,0 +1,49 @@
+import "edge_counter.walrus" as counter;
+
+let calls = 0;
+let table = [0] * 8;
+
+fn bump : x {
+    calls += 1;
+    table[x & 7] += 1;
+    return helper(x) + counter.inc() - counter.get();
+}
+
+fn helper : x {
+    return x & 3;
+}
+
+fn double : x {
+    return x * 2;
+}
+
+fn negate : x {
+    return -x;
+}
+
+let op = double;
+
+fn swap : {
+    op = negate;
+}
+
+fn fib : n {
+    return n if n < 2 else fib(n - 1) + fib(n - 2);
+}
+
+fn adder : n {
+    return : x { return x + n; };
+}
+
+struct Point : x, y {
+    fn sum : self {
+        return self.x + self.y + calls;
+    }
+}
+
+fn fail_at : x, limit {
+    if x == limit {
+        return [][x];
+    }
+    return x;
+}

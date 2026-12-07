@@ -1,0 +1,134 @@
+// `match` runs the first arm with a pattern that matches.
+fn describe : n {
+    match n {
+        0 => {
+            return "zero";
+        }
+        1, 2, 3 => {
+            return "small";
+        }
+        4..10 => {
+            return "medium";
+        }
+        -1 => {
+            return "minus one";
+        }
+        _ => {
+            return "large";
+        }
+    }
+}
+
+for n in [0, 2, 3, 4, 9, 10, -1, -5] {
+    println(f"{n}: {describe(n)}");
+}
+
+// Strings, constants and expressions as patterns; no arm need match.
+let QUIT = "q";
+fn command : key {
+    let result = "unknown";
+    match key.lower() {
+        QUIT, "esc" => {
+            result = "quit";
+        }
+        "w" + "" => {
+            result = "up";
+        }
+    }
+    return result;
+}
+println([command("Q"), command("esc"), command("w"), command("x")]);
+
+// The subject is evaluated once.
+let calls = 0;
+fn next {
+    calls += 1;
+    return calls;
+}
+match next() {
+    5 => {
+        println("five");
+    }
+    1 => {
+        println(f"one, after {calls} call");
+    }
+}
+
+// `break` and `continue` in an arm act on the enclosing loop.
+let seen = [];
+for i in 0..100 {
+    match i % 4 {
+        1 => {
+            continue;
+        }
+        3 => {
+            if i > 10 {
+                break;
+            }
+        }
+    }
+    seen.push(i);
+}
+println(seen);
+
+// Nested matches, and `_` alone.
+fn grid : x, y {
+    match x {
+        0 => {
+            match y {
+                0 => {
+                    return "origin";
+                }
+                _ => {
+                    return "y axis";
+                }
+            }
+        }
+        _ => {
+            return "elsewhere";
+        }
+    }
+}
+println([grid(0, 0), grid(0, 5), grid(3, 0)]);
+
+// Hot enough for compiled code: an instruction decoder.
+fn cycles : op {
+    match op >> 6 {
+        0 => {
+            return 4;
+        }
+        1 => {
+            return 8 if op & 7 == 6 else 4;
+        }
+        2, 3 => {
+            match op & 7 {
+                ..4 => {
+                    return 12;
+                }
+                _ => {
+                    return 16;
+                }
+            }
+        }
+    }
+}
+let total = 0;
+for round in 0..200 {
+    for op in 0..256 {
+        total += cycles(op);
+    }
+}
+println(total);
+
+// Values of different types never match each other.
+match "1" {
+    1 => {
+        println("wrong");
+    }
+    1.0, true => {
+        println("also wrong");
+    }
+    _ => {
+        println("strings stay strings");
+    }
+}

@@ -301,7 +301,9 @@ fn first_code(line: &[char]) -> usize {
 /// Whether a line starts with `.` (a method chain) or a binary operator
 /// (`-` aside, which may be a sign), so it continues the line before.
 fn starts_with_operator(body: &str) -> bool {
-    if body.starts_with('.') || body.starts_with(|c| CONTINUING_SYMBOLS.contains(&c) && c != '-') {
+    // `..` starts a range, such as a `match` pattern, not a method call.
+    let method = body.starts_with('.') && !body.starts_with("..");
+    if method || body.starts_with(|c| CONTINUING_SYMBOLS.contains(&c) && c != '-') {
         return true;
     }
     ["and", "or"].iter().any(|word| {
@@ -314,12 +316,14 @@ fn starts_with_operator(body: &str) -> bool {
 /// header.
 fn starts_block(body: &str) -> bool {
     let body = body.trim_start_matches(['}', ' ']);
-    ["if", "else", "while", "for", "fn", "async", "struct"]
-        .iter()
-        .any(|word| {
-            body.strip_prefix(word)
-                .is_some_and(|rest| !rest.starts_with(is_ident_char))
-        })
+    [
+        "if", "else", "match", "while", "for", "fn", "async", "struct",
+    ]
+    .iter()
+    .any(|word| {
+        body.strip_prefix(word)
+            .is_some_and(|rest| !rest.starts_with(is_ident_char))
+    })
 }
 
 /// Update the open-bracket stack with this line's code brackets, which
@@ -506,6 +510,15 @@ mod tests {
         assert_eq!(
             format_source("f( r\"a\\\" ,  r#\"x \" , y\"#  ,1 );\n"),
             "f(r\"a\\\", r#\"x \" , y\"#, 1);\n"
+        );
+    }
+
+    #[test]
+    fn range_patterns_are_not_method_chains() {
+        let source = "match n {\n..4 => {\nreturn 1;\n}\n}\n";
+        assert_eq!(
+            format_source(source),
+            "match n {\n    ..4 => {\n        return 1;\n    }\n}\n"
         );
     }
 

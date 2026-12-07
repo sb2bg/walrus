@@ -67,11 +67,18 @@ struct ModuleRegistry {
     loading: FxHashSet<String>,
 }
 
+/// The key under which a module's dict holds the list of its values; no
+/// member can have it as its name.
+const MODULE_VALUES: Value = Value::Void;
+
 pub enum HeapValue<'a> {
     List(Vec<Value>),
     Tuple(&'a [Value]),
     Dict(FxHashMap<Value, Value>),
-    Module(FxHashMap<Value, Value>),
+    /// A module: its values (for a module written in Walrus, its globals,
+    /// in the order its code numbers them) and the slot of each name it
+    /// exports. See [`ValueHolder::module_get`].
+    Module(Vec<Value>, Vec<(StringKey, u32)>),
     Function(WalrusFunction),
     String(&'a str),
     Iter(ValueIter),
@@ -127,7 +134,15 @@ impl ValueHolder {
                 self.gc.record_allocation(estimate_dict_size(dict.len()));
                 Value::Dict(self.dicts.insert(dict))
             }
-            HeapValue::Module(dict) => {
+            HeapValue::Module(values, names) => {
+                self.gc
+                    .record_allocation(estimate_list_size(values.capacity()));
+                let values = self.lists.insert(values);
+                let mut dict = FxHashMap::default();
+                dict.insert(MODULE_VALUES, Value::List(values));
+                for (name, slot) in names {
+                    dict.insert(Value::String(name), Value::Int(i64::from(slot)));
+                }
                 self.gc.record_allocation(estimate_dict_size(dict.len()));
                 Value::Module(self.dicts.insert(dict))
             }
@@ -226,12 +241,90 @@ impl ValueHolder {
         Self::check(self.dicts.get_mut(key))
     }
 
-    pub fn get_module(&self, key: DictKey) -> WalrusResult<&FxHashMap<Value, Value>> {
-        Self::check(self.dicts.get(key))
+    // A module is a dict from each exported name to its slot, plus an entry
+    // under `MODULE_VALUES` for the list of values. Code in the module reads
+    // and writes its globals in that list in place, by index; everyone else
+    // finds them by name.
+
+    /// The list of a module's values.
+    pub fn module_values(&self, key: DictKey) -> WalrusResult<ListKey> {
+        match Self::check(self.dicts.get(key))?.get(&MODULE_VALUES) {
+            Some(&Value::List(values)) => Ok(values),
+            _ => Err(Box::new(WalrusError::GenericError {
+                message: "a module without values".to_string(),
+            })),
+        }
     }
 
-    pub fn get_mut_module(&mut self, key: DictKey) -> WalrusResult<&mut FxHashMap<Value, Value>> {
-        Self::check(self.dicts.get_mut(key))
+    /// The slot of the member `name` of a module.
+    pub fn module_slot(&self, key: DictKey, name: Value) -> WalrusResult<Option<usize>> {
+        if name == MODULE_VALUES {
+            return Ok(None);
+        }
+        Ok(match Self::check(self.dicts.get(key))?.get(&name) {
+            Some(&Value::Int(slot)) => Some(slot as usize),
+            _ => None,
+        })
+    }
+
+    /// The member `name` of a module, if it exports one.
+    pub fn module_get(&self, key: DictKey, name: Value) -> WalrusResult<Option<Value>> {
+        let Some(slot) = self.module_slot(key, name)? else {
+            return Ok(None);
+        };
+        let values = self.get_list(self.module_values(key)?)?;
+        Ok(values.get(slot).copied())
+    }
+
+    /// A module's exported members, as `(name, value)`.
+    pub fn module_members(&self, key: DictKey) -> WalrusResult<Vec<(Value, Value)>> {
+        let names = Self::check(self.dicts.get(key))?;
+        let values = self.get_list(self.module_values(key)?)?;
+        Ok(names
+            .iter()
+            .filter_map(|(&name, &slot)| match slot {
+                Value::Int(slot) if name != MODULE_VALUES => Some((
+                    name,
+                    values.get(slot as usize).copied().unwrap_or(Value::Void),
+                )),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// How many members a module exports.
+    pub fn module_len(&self, key: DictKey) -> WalrusResult<usize> {
+        Ok(Self::check(self.dicts.get(key))?.len().saturating_sub(1))
+    }
+
+    /// Store `value` in slot `slot` of a module, which grows to have it,
+    /// and export it as `name` if it has one and nothing has that name.
+    pub fn module_store(
+        &mut self,
+        key: DictKey,
+        slot: usize,
+        name: Option<StringKey>,
+        value: Value,
+    ) -> WalrusResult<()> {
+        let values = self.module_values(key)?;
+        let list = Self::check(self.lists.get_mut(values))?;
+        if slot >= list.len() {
+            list.resize(slot + 1, Value::Void);
+        }
+        list[slot] = value;
+        if let Some(name) = name {
+            let names = Self::check(self.dicts.get_mut(key))?;
+            names
+                .entry(Value::String(name))
+                .or_insert(Value::Int(slot as i64));
+        }
+        Ok(())
+    }
+
+    /// Stop exporting `name` from a module; its code still has the value.
+    pub fn module_unexport(&mut self, key: DictKey, name: StringKey) -> WalrusResult<()> {
+        Self::check(self.dicts.get_mut(key))?.remove(&Value::String(name));
+        Ok(())
     }
 
     pub fn get_list(&self, key: ListKey) -> WalrusResult<&Vec<Value>> {
@@ -821,7 +914,8 @@ impl ValueHolder {
             Value::String(s) => !self.get_string(s)?.is_empty(),
             Value::List(l) => !self.get_list(l)?.is_empty(),
             Value::Cell(cell) => self.is_truthy(self.read_cell(cell)?)?,
-            Value::Dict(d) | Value::Module(d) => !self.get_dict(d)?.is_empty(),
+            Value::Dict(d) => !self.get_dict(d)?.is_empty(),
+            Value::Module(m) => self.module_len(m)? > 0,
             Value::Tuple(t) => !self.get_tuple(t)?.is_empty(),
             Value::Range(range) => !self.get_range(range)?.is_empty(),
             Value::Function(_)
@@ -843,11 +937,7 @@ impl ValueHolder {
         let is_container = |value: Value| {
             matches!(
                 value,
-                Value::List(_)
-                    | Value::Tuple(_)
-                    | Value::Dict(_)
-                    | Value::Module(_)
-                    | Value::Cell(_)
+                Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Cell(_)
             )
         };
         if !is_container(left) && !is_container(right) {
@@ -891,8 +981,7 @@ impl ValueHolder {
                 let right_items = self.get_tuple(right_key)?;
                 self.sequences_equal(left_items, right_items, seen, depth)
             }
-            (Value::Dict(left_key), Value::Dict(right_key))
-            | (Value::Module(left_key), Value::Module(right_key)) => {
+            (Value::Dict(left_key), Value::Dict(right_key)) => {
                 if left_key == right_key || !seen.insert((left, right)) {
                     return Ok(true);
                 }
@@ -979,10 +1068,14 @@ impl ValueHolder {
             Value::List(l) => self.write_sequence(out, '[', ']', self.get_list(l)?, open)?,
             Value::Tuple(t) => self.write_sequence(out, '(', ')', self.get_tuple(t)?, open)?,
             Value::Cell(cell) => self.write_value(out, self.read_cell(cell)?, open)?,
-            Value::Dict(d) | Value::Module(d) => {
-                let dict = self.get_dict(d)?;
-                let mut entries = Vec::with_capacity(dict.len());
-                for (&key, &value) in dict {
+            Value::Dict(_) | Value::Module(_) => {
+                let pairs = match value {
+                    Value::Dict(d) => self.get_dict(d)?.iter().map(|(&k, &v)| (k, v)).collect(),
+                    Value::Module(m) => self.module_members(m)?,
+                    _ => unreachable!("matched a dict or module"),
+                };
+                let mut entries = Vec::with_capacity(pairs.len());
+                for (key, value) in pairs {
                     entries.push((self.stringify(key)?, value));
                 }
                 entries.sort_by(|(left, _), (right, _)| left.cmp(right));
@@ -1094,7 +1187,6 @@ fn push_function_references(function: &WalrusFunction, work: &mut Vec<Value>) {
 pub(crate) fn push_binding_references(binding: &VmModuleBinding, work: &mut Vec<Value>) {
     work.push(Value::Module(binding.module_key));
     work.extend(binding.global_keys.iter().copied().map(Value::String));
-    work.extend_from_slice(&binding.global_values);
 }
 
 /// Queue every heap value an async task keeps alive.

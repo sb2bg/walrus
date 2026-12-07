@@ -66,9 +66,10 @@ fn allowed(op: Opcode, ip: usize) -> bool {
         LoadConst(_) | LoadConst0 | LoadConst1 | Load(_) | LoadLocal0 | LoadLocal1 | LoadLocal2
         | LoadLocal3 | Reassign(_) | StoreAt(_) | IncrementLocal(_) | DecrementLocal(_) | Dup
         | True | False | Void | Return | ReturnLocal(_) | Pop | Add | Subtract | Multiply
-        | Divide | Modulo | Negate | Not | Equal | NotEqual | Greater | GreaterEqual | Less
-        | LessEqual | And | Or | Index | StoreIndex | GetMethod | BinaryLL(..) | BinaryLK(..)
-        | BinaryLLTo(..) | BinaryLKTo(..) | BinarySL(..) | BinarySK(..) | Move(..) => true,
+        | Divide | Modulo | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot | Negate
+        | Not | Equal | NotEqual | Greater | GreaterEqual | Less | LessEqual | And | Or | Index
+        | StoreIndex | GetMethod | BinaryLL(..) | BinaryLK(..) | BinaryLLTo(..)
+        | BinaryLKTo(..) | BinarySL(..) | BinarySK(..) | Move(..) => true,
         _ => false,
     }
 }
@@ -105,6 +106,8 @@ impl InlinePlan {
         let frame_start = match inlinee.kind {
             CallKind::Instance => result_index,
             CallKind::Function | CallKind::Static => depth - argc,
+            // Module members are never inlined: they run on their own globals.
+            CallKind::Module => return None,
         };
         let code = &inlinee.code;
         let arity = depth - frame_start;

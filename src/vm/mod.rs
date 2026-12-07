@@ -778,6 +778,16 @@ impl<'a> VM<'a> {
                 Opcode::Divide => arithmetic!(BinaryOp::Divide, ip),
                 Opcode::Modulo => arithmetic!(BinaryOp::Modulo, ip),
                 Opcode::Power => binary!(|a, b| self.binary_op(BinaryOp::Power, a, b)?),
+                Opcode::BitAnd => binary!(|a, b| self.binary_op(BinaryOp::BitAnd, a, b)?),
+                Opcode::BitOr => binary!(|a, b| self.binary_op(BinaryOp::BitOr, a, b)?),
+                Opcode::BitXor => binary!(|a, b| self.binary_op(BinaryOp::BitXor, a, b)?),
+                Opcode::ShiftLeft => binary!(|a, b| self.binary_op(BinaryOp::ShiftLeft, a, b)?),
+                Opcode::ShiftRight => binary!(|a, b| self.binary_op(BinaryOp::ShiftRight, a, b)?),
+                Opcode::BitNot => {
+                    let a = self.pop()?;
+                    let result = self.bit_not(a)?;
+                    self.push(result);
+                }
                 Opcode::Negate => {
                     let a = self.pop()?;
                     let result = self.negate(a)?;

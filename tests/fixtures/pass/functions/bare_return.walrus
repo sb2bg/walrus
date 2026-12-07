@@ -1,0 +1,35 @@
+// `return;` leaves a function with void.
+fn first_negative : items {
+    for x in items {
+        if x < 0 {
+            println(f"found {x}");
+            return;
+        }
+    }
+    println("none");
+}
+
+println(first_negative([1, -2, 3]));
+println(first_negative([1, 2]));
+
+// In a hot loop, so compiled code returns early too.
+let count = 0;
+fn bump : n {
+    if n % 2 == 0 {
+        return;
+    }
+    count += 1;
+}
+for i in 0..10000 {
+    bump(i);
+}
+println(count);
+
+let early = : x {
+    if x {
+        return;
+    }
+    return "late";
+};
+println(early(true));
+println(early(false));

@@ -8,7 +8,7 @@
 
 use crate::ast::{Node, NodeKind};
 use crate::value::Value;
-use crate::vm::opcode::Opcode;
+use crate::vm::opcode::{BinaryOp, Opcode};
 
 /// Result of analyzing a reassignment for optimization opportunities
 #[derive(Debug)]
@@ -93,6 +93,11 @@ fn fold_binary_op(left: Value, op: Opcode, right: Value) -> Option<Value> {
         (Value::Int(a), Opcode::Modulo, Value::Int(b)) if b != 0 => {
             Some(Value::Int(super::ops::int_rem(a, b)))
         }
+        (Value::Int(a), op, Value::Int(b))
+            if BinaryOp::of(op).is_some_and(BinaryOp::is_bitwise) =>
+        {
+            super::ops::int_bitwise(BinaryOp::of(op)?, a, b).map(Value::Int)
+        }
         (Value::Int(a), Opcode::Power, Value::Int(b)) if b >= 0 => {
             super::ops::checked_int_pow(a, b).map(Value::Int)
         }
@@ -174,6 +179,10 @@ pub fn try_get_constant(node: &Node) -> Option<Value> {
             Value::Float(v) => Some(Value::float(-v.get())),
             _ => None,
         },
+        NodeKind::UnaryOp(Opcode::BitNot, inner) => match try_get_constant(inner)? {
+            Value::Int(v) => Some(Value::Int(!v)),
+            _ => None,
+        },
         NodeKind::UnaryOp(Opcode::Not, inner) => match try_get_constant(inner)? {
             Value::Bool(v) => Some(Value::bool(!v.get())),
             _ => None,
@@ -191,6 +200,7 @@ pub fn try_fold_unary(op: Opcode, operand: &Node) -> Option<Value> {
         (Opcode::Negate, Value::Int(v)) => v.checked_neg().map(Value::Int),
         (Opcode::Negate, Value::Float(v)) => Some(Value::float(-v.get())),
         (Opcode::Not, Value::Bool(v)) => Some(Value::bool(!v.get())),
+        (Opcode::BitNot, Value::Int(v)) => Some(Value::Int(!v)),
         _ => None,
     }
 }

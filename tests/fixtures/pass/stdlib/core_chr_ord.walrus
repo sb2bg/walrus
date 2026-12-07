@@ -1,0 +1,28 @@
+// chr and ord convert between characters and code points.
+println(core.chr(65) + core.chr(0x1F600) + core.chr(0xE9));
+println(core.ord("A"));
+println(core.ord("é"));
+let shifted = "";
+for c in "HAL".chars() {
+    shifted = shifted + core.chr(core.ord(c) + 1);
+}
+println(shifted);
+for bad in [-1, 0xD800, 0x110000] {
+    try {
+        core.chr(bad);
+    } catch e {
+        println(e);
+    }
+}
+for bad in ["", "ab"] {
+    try {
+        core.ord(bad);
+    } catch e {
+        println(e);
+    }
+}
+try {
+    core.ord(65);
+} catch e {
+    println(e);
+}
