@@ -996,13 +996,41 @@ fn expected_hint(expected: &[String]) -> String {
         return String::new();
     }
 
-    let formatted = expected
-        .iter()
-        .take(6)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut names: Vec<String> = Vec::new();
+    for token in expected {
+        let name = friendly_token_name(token);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let shown = names.len().min(6);
+    let mut formatted = names[..shown].join(", ");
+    if names.len() > shown {
+        formatted.push_str(", ...");
+    }
     format!("; expected one of: {formatted}")
+}
+
+/// LALRPOP names a regex terminal by its pattern (`r#"0x[0-9A-Fa-f]+"#`);
+/// say what it matches instead.
+fn friendly_token_name(token: &str) -> String {
+    if !token.starts_with("r#") {
+        return token.to_string();
+    }
+    let name = if token.contains("[a-zA-Z_]") {
+        "a name"
+    } else if token.contains("\\d")
+        || token.contains("0x")
+        || token.contains("0o")
+        || token.contains("0b")
+    {
+        "a number"
+    } else if token.contains("f\\\"") {
+        "an f-string"
+    } else {
+        "a string"
+    };
+    name.to_string()
 }
 
 #[cfg(test)]

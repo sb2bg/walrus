@@ -1,0 +1,32 @@
+// A `let` in a top-level block is local to the block, as in a function.
+let i = 0;
+while i < 2 {
+    let p = i * 10;
+    println(p);
+    i += 1;
+}
+let p = "global";
+if true {
+    let p = "in if";
+    println(p);
+}
+try {
+    let p = "in try";
+    println(p);
+} catch e {
+    println(e);
+}
+println(p);
+
+// Each pass through a loop body gets a fresh variable to capture.
+let getters = [];
+for n in 0..3 {
+    let squared = n * n;
+    getters.push(: { return squared; });
+}
+println(getters.map(: g { return g(); }));
+
+fn reads_global {
+    return p;
+}
+println(reads_global());

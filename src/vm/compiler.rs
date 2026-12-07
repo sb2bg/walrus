@@ -49,6 +49,10 @@ pub struct BytecodeEmitter<'a, 'h> {
     /// cannot be a tail call: it would discard the frame whose handler
     /// must catch what the callee throws.
     try_depth: usize,
+    /// Whether a program's top-level statements are being compiled: a block
+    /// inside them (an `if`, `while` or `try` body) is then a scope of its
+    /// own, as in a function, and its `let`s are not globals.
+    in_top_level: bool,
     /// Top-level `let`s further down the program. Their global slots are
     /// reserved up front so function bodies can use them (functions run
     /// later); top-level code may not use one before its `let`.
@@ -77,6 +81,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             captured_slots: FxHashSet::default(),
             debug_info: false,
             try_depth: 0,
+            in_top_level: false,
             undeclared_lets: FxHashSet::default(),
         }
     }
@@ -128,6 +133,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             captured_slots: FxHashSet::default(),
             debug_info: false,
             try_depth: 0,
+            in_top_level: false,
             undeclared_lets: FxHashSet::default(),
         }
     }
@@ -164,9 +170,10 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                     self.pre_register_declarations(node)?;
                 }
                 // Pass 2: Compile everything normally
-                for node in nodes {
-                    self.emit(node)?;
-                }
+                let was_top_level = std::mem::replace(&mut self.in_top_level, true);
+                let result = nodes.into_iter().try_for_each(|node| self.emit(node));
+                self.in_top_level = was_top_level;
+                result?;
             }
             NodeKind::Int(value) => {
                 let index = self.instructions.push_constant(Value::Int(value));
@@ -775,7 +782,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 }
             }
             NodeKind::Assign(name, node) => {
-                let is_global = self.depth == 0;
+                // A `let` in a block is local to the block, at the top
+                // level as in a function.
+                let is_global = self.depth == 0 && self.instructions.local_depth() == 0;
 
                 if is_global {
                     if self.instructions.resolve_global_index(&name).is_some()
@@ -931,7 +940,7 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
             }
             NodeKind::Statements(nodes) => {
                 // Two-pass compilation for forward declarations at global scope:
-                if self.depth == 0 {
+                if self.depth == 0 && !self.in_top_level {
                     // Pass 1: Pre-register all top-level function and struct names
                     for node in &nodes {
                         self.pre_register_declarations(node)?;
@@ -1284,7 +1293,9 @@ impl<'a, 'h> BytecodeEmitter<'a, 'h> {
                 // reserve their names before async code generation lands.
                 self.instructions.push_global(name.clone());
             }
-            NodeKind::Assign(name, _) if self.depth == 0 => {
+            NodeKind::Assign(name, _)
+                if self.depth == 0 && self.instructions.local_depth() == 0 =>
+            {
                 if self.instructions.resolve_global_index(name).is_some() {
                     return Err(self.redefined_variable(name.clone(), *node.span()));
                 }

@@ -1,0 +1,20 @@
+// `..` binds looser than arithmetic and bitwise operators.
+let n = 3;
+let total = 0;
+for i in 0..n + 1 {
+    total += i;
+}
+println(total);
+for i in -2..1 {
+    println(i);
+}
+for i in 1 << 2..2 * 3 {
+    println(i);
+}
+println([10, 20, 30, 40, 50][1..n]);
+println("walrus"[..n + 1]);
+match 5 {
+    0..n * 2 => println("small"),
+    _ => println("big"),
+}
+println(-2 ** 2);

@@ -77,7 +77,14 @@ Expr<M>: NodeKind = {
 };
 Or<M> = BinOp<OrOp, And<M>, And<"any">>;
 And<M> = BinOp<AndOp, Comparison<M>, Comparison<"any">>;
-Comparison<M> = BinOp<ComparisonOp, BitOr<M>, BitOr<"any">>;
+Comparison<M> = BinOp<ComparisonOp, Range<M>, Range<"any">>;
+// `..` binds looser than arithmetic, so `0..n + 1` and `-1..2` mean what
+// they look like.
+Range<M>: NodeKind = {
+    <l: Sp<BitOr<M>>> ".." <r: Sp<BitOr<"any">>> => NodeKind::Range(Some(l), r),
+    ".." <r: Sp<BitOr<"any">>> => NodeKind::Range(None, r),
+    BitOr<M>,
+};
 // Bitwise operators bind tighter than comparisons, as in Python.
 BitOr<M> = BinOp<BitOrOp, BitXor<M>, BitXor<"any">>;
 BitXor<M> = BinOp<BitXorOp, BitAnd<M>, BitAnd<"any">>;
@@ -92,8 +99,7 @@ Unary<M>: NodeKind = {
     Pow<M>,
 };
 
-// Range sits between Pow and Postfix in precedence hierarchy
-Pow<M> = BinOp<PowOp, Range<M>, Range<"any">>;
+Pow<M> = BinOp<PowOp, Postfix<M>, Postfix<"any">>;
 
 Postfix<M>: NodeKind = {
     <e: Sp<Postfix<M>>> <args: Paren<Comma<RawSp<Expr<"any">>>>> => NodeKind::FunctionCall(e, args),
@@ -317,12 +323,6 @@ OperatorName: String = {
 Lambda: NodeKind = {
     "async" ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::AsyncAnonFunctionDefinition(a, b),
     ":" <a: Comma<IdentStr>> <b: SpBlock> => NodeKind::AnonFunctionDefinition(a, b),
-};
-
-Range<M>: NodeKind = {
-    <l: Sp<Postfix<M>>> ".." <r: Sp<Postfix<"any">>> => NodeKind::Range(Some(l), r),
-    ".." <r: Sp<Postfix<"any">>> => NodeKind::Range(None, r),
-    Postfix<M>,
 };
 
 Void: NodeKind = {
