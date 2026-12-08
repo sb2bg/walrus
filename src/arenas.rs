@@ -108,6 +108,45 @@ pub struct ValueHolder {
     channels: Arena<ChannelKey, UserChannel>,
     modules: ModuleRegistry,
     gc: GcPolicy,
+    /// The value buffers of freed tuples and struct instances.
+    buffers: ValueBuffers,
+}
+
+/// Small value buffers (`Vec<Value>`s with room for a few values) of freed
+/// objects, by capacity, for new objects to reuse instead of allocating:
+/// programs make and drop small tuples and struct instances at a high rate.
+#[derive(Debug, Clone, Default)]
+struct ValueBuffers {
+    free: [Vec<Vec<Value>>; ValueBuffers::MAX_CAPACITY + 1],
+}
+
+impl ValueBuffers {
+    /// The largest capacity kept.
+    const MAX_CAPACITY: usize = 8;
+    /// The most buffers kept of each capacity.
+    const MAX_KEPT: usize = 4096;
+
+    /// An empty buffer with room for exactly `capacity` values.
+    #[inline]
+    fn take(&mut self, capacity: usize) -> Vec<Value> {
+        self.free
+            .get_mut(capacity)
+            .and_then(Vec::pop)
+            .unwrap_or_else(|| Vec::with_capacity(capacity))
+    }
+
+    /// Keep `buffer` for reuse, if it is small and there is room.
+    #[inline]
+    fn give(&mut self, mut buffer: Vec<Value>) {
+        let capacity = buffer.capacity();
+        if let Some(kept) = self.free.get_mut(capacity)
+            && capacity > 0
+            && kept.len() < Self::MAX_KEPT
+        {
+            buffer.clear();
+            kept.push(buffer);
+        }
+    }
 }
 
 impl ValueHolder {
@@ -128,7 +167,9 @@ impl ValueHolder {
             }
             HeapValue::Tuple(tuple) => {
                 self.gc.record_allocation(estimate_tuple_size(tuple.len()));
-                Value::Tuple(self.tuples.insert(tuple.to_vec()))
+                let mut items = self.buffers.take(tuple.len());
+                items.extend_from_slice(tuple);
+                Value::Tuple(self.tuples.insert(items))
             }
             HeapValue::Dict(dict) => {
                 self.gc.record_allocation(estimate_dict_size(dict.len()));
@@ -165,6 +206,25 @@ impl ValueHolder {
         }
     }
 
+    /// A new instance of struct definition `key` whose `field_init` fields
+    /// are `values`, or `None` if it has no `field_init` taking as many.
+    pub fn construct_struct(
+        &mut self,
+        key: StructDefKey,
+        values: &[Value],
+    ) -> WalrusResult<Option<StructInstKey>> {
+        let def = Self::check(self.struct_defs.get(key))?;
+        let Some(capacity) = def.init_capacity(values.len()) else {
+            return Ok(None);
+        };
+        let buffer = self.buffers.take(capacity);
+        let Some(instance) = def.construct(key, values, buffer) else {
+            return Ok(None);
+        };
+        Ok(Some(self.alloc_struct_instance(instance)))
+    }
+
+    #[inline]
     pub fn alloc_struct_instance(&mut self, instance: StructInstance) -> StructInstKey {
         self.gc
             .record_allocation(estimate_struct_instance_size(instance.field_count()));
@@ -208,7 +268,7 @@ impl ValueHolder {
 
     fn record_string(&mut self, interned: Interned) -> StringKey {
         if interned.is_new {
-            let len = self.strings.get(interned.key).map_or(0, str::len);
+            let len = self.strings.footprint(interned.key).unwrap_or(0);
             self.gc.record_allocation(estimate_string_size(len));
         }
         interned.key
@@ -266,6 +326,15 @@ impl ValueHolder {
     }
 
     /// Push `value` onto a list, accounting for its growth.
+    /// Count a list's buffer growing from `before` to `after` values towards
+    /// the next collection.
+    pub fn record_list_growth(&mut self, before: usize, after: usize) {
+        if after > before {
+            self.gc
+                .record_growth(estimate_list_size(after) - estimate_list_size(before));
+        }
+    }
+
     pub fn list_push(&mut self, list: ListKey, value: Value) -> WalrusResult<()> {
         let items = self.get_mut_list(list)?;
         let before = items.capacity();
@@ -378,6 +447,13 @@ impl ValueHolder {
 
     pub fn get_string(&self, key: StringKey) -> WalrusResult<&str> {
         Self::check(self.strings.get(key))
+    }
+
+    /// A string and its length in characters, which equals its length in
+    /// bytes exactly when it is ASCII.
+    #[inline]
+    pub fn get_string_chars(&self, key: StringKey) -> WalrusResult<(&str, usize)> {
+        Self::check(self.strings.get_with_chars(key))
     }
 
     pub fn get_range(&self, key: RangeKey) -> WalrusResult<RangeValue> {
@@ -794,8 +870,8 @@ impl ValueHolder {
                     }
                 }
                 Value::String(key) => {
-                    if let Some(text) = self.strings.mark(key) {
-                        marked_bytes += estimate_string_size(text.len());
+                    if let Some(len) = self.strings.mark(key) {
+                        marked_bytes += estimate_string_size(len);
                     }
                 }
                 Value::Function(key) => {
@@ -865,10 +941,12 @@ impl ValueHolder {
             self.lists
                 .sweep(g, |list| estimate_list_size(list.capacity())),
         );
-        tally(
-            self.tuples
-                .sweep(g, |tuple| estimate_tuple_size(tuple.len())),
-        );
+        let buffers = &mut self.buffers;
+        tally(self.tuples.sweep_owned(g, |_, tuple| {
+            let size = estimate_tuple_size(tuple.len());
+            buffers.give(tuple);
+            size
+        }));
         tally(self.dicts.sweep(g, |dict| estimate_dict_size(dict.len())));
         tally(self.functions.sweep(g, function_size));
         tally(self.iterators.sweep(g, |_| ITERATOR_SIZE));
@@ -877,10 +955,11 @@ impl ValueHolder {
             self.struct_defs
                 .sweep(g, |def| estimate_struct_def_size(def.methods().len())),
         );
-        tally(
-            self.struct_instances
-                .sweep(g, |inst| estimate_struct_instance_size(inst.field_count())),
-        );
+        tally(self.struct_instances.sweep_owned(g, |_, instance| {
+            let size = estimate_struct_instance_size(instance.field_count());
+            buffers.give(instance.into_values());
+            size
+        }));
         tally(
             self.channels
                 .sweep(g, |channel| estimate_list_size(channel.buffer.len())),
@@ -892,10 +971,7 @@ impl ValueHolder {
             RANGE_SIZE
         }));
 
-        tally(
-            self.strings
-                .sweep(g, |text| estimate_string_size(text.len())),
-        );
+        tally(self.strings.sweep(g, estimate_string_size));
 
         (freed, freed_bytes)
     }

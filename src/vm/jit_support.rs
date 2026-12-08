@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::*;
 use crate::arena::ArenaKey;
-use crate::arenas::StringKey;
+use crate::arenas::{DictKey, FuncKey, StringKey};
 use crate::function::VmFunction;
 use crate::function::{CaptureSource, WalrusFunction};
 use crate::jit::analysis::{self, Ty};
@@ -168,7 +168,6 @@ fn install(waiting: Waiting, finished: Finished) {
                 // Inlined functions may need more stack when they fall back.
                 compiled.max_depth.max(max_depth),
                 generic,
-                compiled.needs_frame,
                 call_caches,
             );
             compiled.inlined = inlined.into_boxed_slice();
@@ -467,7 +466,6 @@ impl<'a> VM<'a> {
             && function.arity == argc + usize::from(target.kind == CallKind::Instance)
             && !function.is_async
             && function.bound_receiver.is_none()
-            && !compiled.needs_frame
             && self.frame().return_override.is_none()
         {
             cache.fill(target, &function, &compiled, code.frame_size());
@@ -1081,8 +1079,8 @@ unsafe extern "C" fn helper_read_local(
 ) -> u32 {
     unsafe {
         let vm = vm(ctx, ip);
-        let fp = vm.frame().frame_pointer;
-        output(out, vm.read_local(fp, slot))
+        let value = *local_address(vm, ctx, slot);
+        output(out, vm.read_local_value(value))
     }
 }
 
@@ -1096,8 +1094,63 @@ unsafe extern "C" fn helper_write_local(
 ) -> u32 {
     unsafe {
         let vm = vm(ctx, ip);
-        let fp = vm.frame().frame_pointer;
-        status(vm.write_local(fp, slot, *a))
+        let local = local_address(vm, ctx, slot);
+        match *local {
+            Value::Cell(cell) => status(vm.heap.write_cell(cell, *a)),
+            _ => {
+                local.write(*a);
+                OK
+            }
+        }
+    }
+}
+
+/// The function and frame pointer of the frame native code is running: the
+/// innermost frame entered by a native call, if any, else the current
+/// frame. Frames entered by direct calls have no `CallFrame` to ask.
+///
+/// # Safety
+///
+/// `ctx` must point to a live context whose pending frames are valid.
+unsafe fn running_frame<'v>(vm: &'v VM<'static>, ctx: *mut JitContext) -> (&'v VmFunction, usize) {
+    // SAFETY: guaranteed by the caller; call caches, or the values being
+    // called, keep the functions of pending frames alive.
+    unsafe {
+        let ctx = &*ctx;
+        match ctx.pending_len.checked_sub(1) {
+            Some(top) => {
+                let record = *ctx.pending.add(top as usize);
+                (&*record.function, record.frame_pointer as usize)
+            }
+            None => {
+                let frame = vm.frame();
+                (&frame.function, frame.frame_pointer)
+            }
+        }
+    }
+}
+
+/// The cell of upvalue `index` of the function native code is running.
+///
+/// # Safety
+///
+/// As for [`running_frame`].
+unsafe fn upvalue_cell(vm: &VM<'static>, ctx: *mut JitContext, index: u32) -> Option<ListKey> {
+    let (function, _) = unsafe { running_frame(vm, ctx) };
+    function.upvalues.get(index as usize).copied()
+}
+
+/// The address of local `slot` of the frame native code is running. Native
+/// code keeps captured locals there, within the stack's capacity (though
+/// perhaps above its length).
+///
+/// # Safety
+///
+/// As for [`running_frame`], and `slot` must be one of the frame's.
+unsafe fn local_address(vm: &mut VM<'static>, ctx: *mut JitContext, slot: u32) -> *mut Value {
+    unsafe {
+        let (_, fp) = running_frame(vm, ctx);
+        vm.stack.as_mut_ptr().add(fp + slot as usize)
     }
 }
 
@@ -1111,7 +1164,10 @@ unsafe extern "C" fn helper_load_upvalue(
 ) -> u32 {
     unsafe {
         let vm = vm(ctx, ip);
-        output(out, vm.read_upvalue(index))
+        let Some(cell) = upvalue_cell(vm, ctx, index) else {
+            return FAILED;
+        };
+        output(out, vm.heap.read_cell(cell))
     }
 }
 
@@ -1125,7 +1181,10 @@ unsafe extern "C" fn helper_store_upvalue(
 ) -> u32 {
     unsafe {
         let vm = vm(ctx, ip);
-        status(vm.write_upvalue(index, *a))
+        let Some(cell) = upvalue_cell(vm, ctx, index) else {
+            return FAILED;
+        };
+        status(vm.heap.write_cell(cell, *a))
     }
 }
 
@@ -1139,9 +1198,11 @@ unsafe extern "C" fn helper_closure(
 ) -> u32 {
     unsafe {
         let vm = vm(ctx, ip);
-        let current = vm.frame();
-        let (template, fp) = (current.code().get_constant(constant), current.frame_pointer);
-        output(out, vm.make_closure(template, fp))
+        let (function, _) = running_frame(vm, ctx);
+        let template = function.code.get_constant(constant);
+        let upvalues = Rc::clone(&function.upvalues);
+        let locals = local_address(vm, ctx, 0);
+        output(out, vm.capture(template, &upvalues, locals))
     }
 }
 
@@ -1230,6 +1291,63 @@ unsafe extern "C" fn helper_pop_handler(
         vm.pop_exception_handler();
     }
     OK
+}
+
+/// The size of `VM::leaf_calls`.
+pub(super) const LEAF_CALLS: usize = 64;
+
+/// A module member that held a leaf native function: where it was, so that
+/// finding it again takes one read of the module's values to check.
+#[derive(Clone, Copy)]
+pub(super) struct LeafCall {
+    module: DictKey,
+    name: StringKey,
+    values: ListKey,
+    slot: usize,
+    function: FuncKey,
+    native: crate::function::NativeFunction,
+}
+
+impl VM<'_> {
+    /// The leaf native function (see `native_registry::is_leaf`) that
+    /// `module` exports as `name`, if it exports one.
+    fn leaf_function(
+        &mut self,
+        module: DictKey,
+        name: StringKey,
+    ) -> Option<crate::function::NativeFunction> {
+        let index = (name.to_bits() ^ module.to_bits().rotate_left(7)) as usize % LEAF_CALLS;
+        if let Some(call) = self.leaf_calls[index]
+            && call.module == module
+            && call.name == name
+            && self
+                .heap
+                .get_list(call.values)
+                .is_ok_and(|values| values.get(call.slot) == Some(&Value::Function(call.function)))
+        {
+            return Some(call.native);
+        }
+        let slot = self.heap.module_slot(module, Value::String(name)).ok()??;
+        let values = self.heap.module_values(module).ok()?;
+        let Some(&Value::Function(function)) = self.heap.get_list(values).ok()?.get(slot) else {
+            return None;
+        };
+        let Ok(&WalrusFunction::Native(native)) = self.heap.get_function(function) else {
+            return None;
+        };
+        if !crate::native_registry::is_leaf(native) {
+            return None;
+        }
+        self.leaf_calls[index] = Some(LeafCall {
+            module,
+            name,
+            values,
+            slot,
+            function,
+            native,
+        });
+        Some(native)
+    }
 }
 
 /// Make the top `JitContext::exit_base` stack values the stack, for a call.
@@ -1379,22 +1497,25 @@ unsafe extern "C" fn helper_call_builtin(
                 span,
                 &vm.source_ref,
             ),
+            // An entry named like the method, which shadows it, is called
+            // through the runtime.
+            Value::Dict(dict) => match vm.heap.get_dict(dict) {
+                Ok(entries) if entries.contains_key(&Value::String(name)) => return OTHER,
+                Ok(_) => methods::dispatch_dict_method(
+                    &mut vm.heap,
+                    dict,
+                    name,
+                    args,
+                    span,
+                    &vm.source_ref,
+                ),
+                Err(_) => return FAILED,
+            },
             // A function of a module, like `math.sqrt`, that runs no code.
             Value::Module(module) => {
-                let member = vm
-                    .heap
-                    .module_get(module, Value::String(name))
-                    .ok()
-                    .flatten();
-                let Some(Value::Function(function)) = member else {
+                let Some(native) = vm.leaf_function(module, name) else {
                     return OTHER;
                 };
-                let Ok(&WalrusFunction::Native(native)) = vm.heap.get_function(function) else {
-                    return OTHER;
-                };
-                if !crate::native_registry::is_leaf(native) {
-                    return OTHER;
-                }
                 crate::native_registry::dispatch_native(vm, native, args, span).map(Some)
             }
             Value::Iter(iter)
@@ -1456,20 +1577,22 @@ unsafe extern "C" fn helper_construct(
         let Value::StructDef(key) = *def else {
             return FAILED;
         };
-        let Ok(definition) = vm.heap.get_struct_def(key) else {
-            return FAILED;
-        };
-        let mut instance = StructInstance::with_capacity(key, definition.field_hint());
-        match definition.field_init() {
-            Some(names) if names.len() == argc as usize => {
-                for (index, &name) in names.iter().enumerate() {
-                    instance.set_field(name, *args.add(index));
+        let values = std::slice::from_raw_parts(args, argc as usize);
+        let instance = match vm.heap.construct_struct(key, values) {
+            Ok(Some(instance)) => instance,
+            Ok(None) => {
+                let Ok(definition) = vm.heap.get_struct_def(key) else {
+                    return FAILED;
+                };
+                if argc != 0 || definition.field_init().is_some() || definition.init().is_some() {
+                    return CALL;
                 }
+                let empty = StructInstance::with_capacity(key, definition.field_hint());
+                vm.heap.alloc_struct_instance(empty)
             }
-            None if argc == 0 && definition.init().is_none() => {}
-            _ => return CALL,
-        }
-        out.write(Value::StructInst(vm.heap.alloc_struct_instance(instance)));
+            Err(_) => return FAILED,
+        };
+        out.write(Value::StructInst(instance));
     }
     OK
 }

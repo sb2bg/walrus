@@ -444,26 +444,12 @@ impl<'a> VM<'a> {
                 }
             }
             (Value::String(string), Value::Int(i)) => {
-                let text = self.heap.get_string(string)?;
-                let ch = if text.is_ascii() {
-                    normalize_index(i, text.len()).map(|i| &text[i..=i])
-                } else {
-                    let len = text.chars().count();
-                    normalize_index(i, len).and_then(|i| {
-                        let (start, ch) = text.char_indices().nth(i)?;
-                        Some(&text[start..start + ch.len_utf8()])
-                    })
+                let (text, chars) = self.heap.get_string_chars(string)?;
+                let Some(index) = normalize_index(i, chars) else {
+                    return Err(self.index_out_of_bounds(i, chars));
                 };
-                match ch {
-                    Some(ch) => {
-                        let ch = ch.to_owned();
-                        Ok(self.heap.push(HeapValue::String(&ch)))
-                    }
-                    None => {
-                        let len = text.chars().count();
-                        Err(self.index_out_of_bounds(i, len))
-                    }
-                }
+                let bytes = char_range(text, chars, index..index + 1);
+                Ok(Value::String(self.heap.intern_substring(string, bytes)?))
             }
             (Value::Dict(dict), key) => {
                 if !key.is_hashable_key() {
@@ -487,15 +473,10 @@ impl<'a> VM<'a> {
             }
             (Value::String(string), Value::Range(range)) => {
                 let range = self.heap.get_range(range)?;
-                let text = self.heap.get_string(string)?;
-                let slice = if text.is_ascii() {
-                    let (start, end) = self.slice_bounds(range, text.len())?;
-                    text[start..end].to_owned()
-                } else {
-                    let (start, end) = self.slice_bounds(range, text.chars().count())?;
-                    text.chars().skip(start).take(end - start).collect()
-                };
-                Ok(self.heap.push(HeapValue::String(&slice)))
+                let (text, chars) = self.heap.get_string_chars(string)?;
+                let (start, end) = self.slice_bounds(range, chars)?;
+                let bytes = char_range(text, chars, start..end);
+                Ok(Value::String(self.heap.intern_substring(string, bytes)?))
             }
             _ => Err(self.invalid_operation(object, index)),
         }
@@ -662,6 +643,30 @@ impl<'a> VM<'a> {
             context: self.error_context(),
         })
     }
+}
+
+/// The bytes of `text`, which has `chars` characters, that hold the
+/// characters in `range` (which is within them).
+pub(super) fn char_range(
+    text: &str,
+    chars: usize,
+    range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    if chars == text.len() {
+        return range;
+    }
+    let mut offsets = text
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
+        .skip(range.start);
+    let start = offsets.next().unwrap_or(text.len());
+    let end = if range.is_empty() {
+        start
+    } else {
+        offsets.nth(range.len() - 1).unwrap_or(text.len())
+    };
+    start..end
 }
 
 #[cfg(test)]

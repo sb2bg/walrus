@@ -1,0 +1,40 @@
+// Built-in methods called from native code: dict methods (and a dict entry
+// that shadows one), string sorting, and one-character searches.
+fn count : d, words {
+  let s = 0;
+  for r in 0..200 {
+    for w in words {
+      if d.contains(w) { s += 1; }
+      s += d.get(w, 0);
+    }
+  }
+  return s;
+}
+let words = ["a", "bb", "ccc", "zz", "q"];
+let d = {"a": 1, "bb": 2, "ccc": 3};
+println(count(d, words));
+// An entry holding a function shadows the built-in method.
+let shadow = {"a": 1, "get": : k, default { return 100; }, "contains": : k { return false; }};
+println(count(shadow, words));
+
+let names = ["walrus-zeta", "walrus-alpha", "walrus-alpha", "wal", "", "ünï", "walrus-b", "Z", "walrus-al"];
+println(names.sorted());
+// With keys, equal keys keep their order.
+let pairs = [["b", 1], ["a", 2], ["b", 3], ["a", 4], ["prefix-long-2", 5], ["prefix-long-1", 6]];
+pairs.sort_by(: p { return p[0]; });
+println(pairs);
+
+fn searches : text {
+  let s = 0;
+  for i in 0..300 {
+    s += text.split(",").len() + text.find("é") + text.find(",") + text.replace(",", ";;").len();
+    if text.contains("x") { s += 1; }
+  }
+  return s;
+}
+let text = "aé,b,,cé,x";
+println(searches(text));
+println(text.split(","));
+println(text.replace("é", "e"));
+println(text.find("é"));
+println("".split(","));

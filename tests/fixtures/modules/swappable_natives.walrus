@@ -1,0 +1,8 @@
+// Exports a native function under a name that `swap` rebinds.
+import "std/math";
+
+let op = math.sqrt;
+
+fn swap {
+  op = math.floor;
+}

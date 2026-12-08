@@ -1,0 +1,58 @@
+// Long strings built by appending share buffers; every string must still
+// see only its own bytes, and equal strings must stay equal.
+fn build : piece, n {
+  let s = "";
+  for i in 0..n { s += piece; }
+  return s;
+}
+
+// Aliases keep the value they had.
+let a = build("ab", 800);
+let alias = a;
+a += "X";
+println(f"{alias.len()} {a.len()} {alias.ends_with("X")} {a.ends_with("X")}");
+
+// Appending to an older string copies rather than overwriting.
+let base = build("q", 1200);
+let one = base + "1";
+let two = base + "2";
+println(f"{one.slice(1198, 1201)} {two.slice(1198, 1201)} {base.len()}");
+let three = one + "3";
+println(f"{one.len()} {three.slice(1199, 1202)} {two.len()}");
+
+// Equal strings are equal, however they were built.
+let x = build("xy", 1200);
+let y = build("xy", 1200);
+let z = build("xy", 600) + build("xy", 600);
+println(f"{x == y} {x == z} {x == y + ""}");
+let d = {};
+d[x] = 1;
+d[z] += 1;
+println(d[y]);
+// Building an existing string, then extending it, leaves both intact.
+let w = build("xy", 1200) + "!";
+println(f"{x.len()} {w.len()} {x.ends_with("!")} {w.ends_with("!")}");
+
+// A string appended to itself, and to its prefix.
+let s = build("ab", 600);
+let doubled = s + s;
+println(f"{doubled.len()} {doubled == build("ab", 1200)}");
+let again = s + s;
+println(again == doubled);
+
+// Characters, not bytes, around the threshold.
+let u = build("é", 800);
+u += "ü";
+println(f"{u.len()} {u[799]} {u[800]} {u.slice(798, 801)}");
+
+// Appends to fields and globals.
+struct Log : text { fn add : self, line { self.text += line + "\n"; } }
+let log = Log("");
+for i in 0..300 { log.add(f"line {i}"); }
+println(log.text.split("\n").len());
+let g = "";
+fn grow : n { for i in 0..n { g += "z"; } }
+grow(1500);
+let snapshot = g;
+grow(1500);
+println(f"{snapshot.len()} {g.len()}");

@@ -329,10 +329,36 @@ impl<K: ArenaKey, T> Arena<K, T> {
         generation: Generation,
         mut size: impl FnMut(K, &T) -> usize,
     ) -> (usize, usize) {
+        self.sweep_owned(generation, |key, value| size(key, &value))
+    }
+
+    /// [`Self::sweep`], handing each freed object to `reclaim`, which may
+    /// keep parts of it, and which returns its size.
+    pub(crate) fn sweep_owned(
+        &mut self,
+        generation: Generation,
+        reclaim: impl FnMut(K, T) -> usize,
+    ) -> (usize, usize) {
+        self.sweep_visiting(generation, reclaim, |_| {})
+    }
+
+    /// [`Self::sweep_owned`], also handing each object of `generation` that
+    /// survives to `survive`, which may change it.
+    pub(crate) fn sweep_visiting(
+        &mut self,
+        generation: Generation,
+        mut reclaim: impl FnMut(K, T) -> usize,
+        mut survive: impl FnMut(&mut T),
+    ) -> (usize, usize) {
         let mut freed = 0;
         let mut freed_bytes = 0;
         let mut free = |index: u32, entry: &mut Entry<T>| {
-            if !entry.occupied() || entry.state != UNMARKED {
+            if !entry.occupied() {
+                return;
+            }
+            if entry.state != UNMARKED {
+                // SAFETY: the entry is occupied.
+                survive(unsafe { entry.value.assume_init_mut() });
                 return;
             }
             let key = K::from_parts(index, entry.version);
@@ -340,9 +366,8 @@ impl<K: ArenaKey, T> Arena<K, T> {
             let value = unsafe { entry.value.assume_init_read() };
             entry.version = entry.version.wrapping_add(1);
             freed += 1;
-            freed_bytes += size(key, &value);
             self.free.push(index);
-            drop(value);
+            freed_bytes += reclaim(key, value);
         };
         match generation {
             Generation::Young => {

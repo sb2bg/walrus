@@ -336,7 +336,20 @@ fn exact_i64_from_float(value: f64) -> Option<i64> {
 }
 
 impl PartialEq for Value {
+    /// Ints and strings, the commonest dict keys, compare inline.
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Value::Int(left), Value::Int(right)) => left == right,
+            (Value::String(left), Value::String(right)) => left == right,
+            _ => self.eq_other(other),
+        }
+    }
+}
+
+impl Value {
+    #[inline(never)]
+    fn eq_other(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Value::Int(left), Value::Int(right)) => left == right,
             (Value::Int(left), Value::Float(right)) | (Value::Float(right), Value::Int(left)) => {
@@ -367,7 +380,26 @@ impl PartialEq for Value {
 impl Eq for Value {}
 
 impl Hash for Value {
+    /// Ints and strings, the commonest dict keys, hash inline.
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Value::Int(value) => {
+                0u8.hash(state);
+                value.hash(state);
+            }
+            Value::String(value) => {
+                4u8.hash(state);
+                value.hash(state);
+            }
+            _ => self.hash_other(state),
+        }
+    }
+}
+
+impl Value {
+    #[inline(never)]
+    fn hash_other<H: Hasher>(&self, state: &mut H) {
         match *self {
             Value::Int(value) => {
                 0u8.hash(state);

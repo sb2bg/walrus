@@ -66,6 +66,8 @@ pub struct StructDefinition {
     /// The declared fields of a struct whose `init` only sets them from its
     /// arguments, in order: construction sets them without running it.
     field_init: Option<Rc<[StringKey]>>,
+    /// The shape of instances made from `field_init`, once one has been.
+    init_shape: Cell<Option<&'static Shape>>,
     /// The most fields native code has seen an instance gain, so that new
     /// instances start with room for them (see `StructInstance::with_capacity`).
     field_hint: Cell<u32>,
@@ -78,6 +80,7 @@ impl StructDefinition {
             methods: NameMap::default(),
             init: None,
             field_init: None,
+            init_shape: Cell::new(None),
             field_hint: Cell::new(0),
         }
     }
@@ -121,6 +124,53 @@ impl StructDefinition {
     /// Note that `init` only sets the fields `names` from its arguments.
     pub fn set_field_init(&mut self, names: Rc<[StringKey]>) {
         self.field_init = Some(names);
+        self.init_shape.set(None);
+    }
+
+    /// How many fields an instance made from `count` arguments should have
+    /// room for, if `field_init` takes that many (see [`Self::construct`]).
+    #[inline]
+    pub fn init_capacity(&self, count: usize) -> Option<usize> {
+        let names = self.field_init.as_deref()?;
+        (names.len() == count).then(|| self.field_hint().max(count))
+    }
+
+    /// A new instance of this definition, `key`, with its `field_init`
+    /// fields set to `values`, kept in `buffer` (empty), or `None` if the
+    /// counts differ. Instances made so all have the same shape: after the
+    /// first, it is reused rather than found field by field.
+    #[inline]
+    pub fn construct(
+        &self,
+        key: StructDefKey,
+        values: &[Value],
+        mut buffer: Vec<Value>,
+    ) -> Option<StructInstance> {
+        let names = self.field_init.as_deref()?;
+        if names.len() != values.len() {
+            return None;
+        }
+        if let Some(shape) = self.init_shape.get() {
+            buffer.extend_from_slice(values);
+            return Some(StructInstance {
+                struct_def: key,
+                shape,
+                values: buffer,
+                names: None,
+            });
+        }
+        let mut instance = StructInstance {
+            values: buffer,
+            ..StructInstance::new(key)
+        };
+        for (&name, &value) in names.iter().zip(values) {
+            instance.set_field(name, value);
+        }
+        // Reuse the shape only if each name took a slot of its own, in order.
+        if instance.names.is_none() && instance.values.len() == names.len() {
+            self.init_shape.set(Some(instance.shape));
+        }
+        Some(instance)
     }
 
     /// The fields construction sets from its arguments, when `init` does
@@ -252,6 +302,11 @@ impl StructInstance {
             values: Vec::with_capacity(fields),
             ..Self::new(struct_def)
         }
+    }
+
+    /// The field values, by slot, for reuse once the instance is gone.
+    pub fn into_values(self) -> Vec<Value> {
+        self.values
     }
 
     pub fn struct_def(&self) -> StructDefKey {

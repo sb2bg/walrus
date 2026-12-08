@@ -240,6 +240,55 @@ fn sort_values(
     items: &mut [Value],
     keys: Option<&[Value]>,
 ) -> WalrusResult<()> {
+    // Keys all of one kind compare without going through `compare_values`:
+    // ints directly, strings by their text, found once rather than at every
+    // comparison.
+    let all = |test: fn(&Value) -> bool| keys.unwrap_or(items).iter().all(test);
+    if all(|key| matches!(key, Value::Int(_))) {
+        let int = |value: &Value| match *value {
+            Value::Int(n) => n,
+            _ => unreachable!("checked above"),
+        };
+        match keys {
+            // Equal ints are indistinguishable: stability does not matter.
+            None => items.sort_unstable_by_key(int),
+            Some(keys) => {
+                let mut pairs: Vec<(i64, Value)> =
+                    keys.iter().map(int).zip(items.iter().copied()).collect();
+                pairs.sort_by_key(|&(key, _)| key);
+                for (slot, (_, item)) in items.iter_mut().zip(pairs) {
+                    *slot = item;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if all(|key| matches!(key, Value::String(_))) {
+        // Each key's first eight bytes, big-endian and padded with zeros,
+        // order keys as their text does as far as they go: most
+        // comparisons need nothing else.
+        let mut pairs = Vec::with_capacity(items.len());
+        for (&key, &item) in keys.unwrap_or(items).iter().zip(items.iter()) {
+            let Value::String(text) = key else {
+                unreachable!("checked above");
+            };
+            let text = heap.get_string(text)?;
+            let mut prefix = [0u8; 8];
+            let len = text.len().min(8);
+            prefix[..len].copy_from_slice(&text.as_bytes()[..len]);
+            pairs.push(((u64::from_be_bytes(prefix), text), item));
+        }
+        let order = |a: &(u64, &str), b: &(u64, &str)| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1));
+        match keys {
+            // Equal strings are one value: stability does not matter.
+            None => pairs.sort_unstable_by(|a, b| order(&a.0, &b.0)),
+            Some(_) => pairs.sort_by(|a, b| order(&a.0, &b.0)),
+        }
+        for (slot, (_, item)) in items.iter_mut().zip(pairs) {
+            *slot = item;
+        }
+        return Ok(());
+    }
     let mut failure = None;
     let mut compare = |a: Value, b: Value| {
         compare_values(heap, a, b).unwrap_or_else(|err| {
@@ -407,8 +456,22 @@ pub fn dispatch_list_method(
         }
         "extend" => {
             arity(1)?;
-            let items = sequence_arg(heap, args[0], span, source_ref)?.to_vec();
-            heap.get_mut_list(key)?.extend(items);
+            // Append straight from the other sequence: take this list out
+            // of the heap while reading it.
+            let mut items = std::mem::take(heap.get_mut_list(key)?);
+            let before = items.capacity();
+            let appended = match args[0] {
+                Value::List(other) if other == key => {
+                    items.extend_from_within(..);
+                    Ok(())
+                }
+                other => sequence_arg(heap, other, span, source_ref)
+                    .map(|more| items.extend_from_slice(more)),
+            };
+            let after = items.capacity();
+            *heap.get_mut_list(key)? = items;
+            appended?;
+            heap.record_list_growth(before, after);
             Value::Void
         }
         "join" => {
@@ -523,6 +586,15 @@ fn subslice_range(text: &str, part: &str) -> std::ops::Range<usize> {
     start..start + part.len()
 }
 
+/// `text` as a `char`, if it is one ASCII character: searching for a
+/// `char` uses `memchr`, much faster than searching for a `&str`.
+fn single_char(text: &str) -> Option<char> {
+    match text.as_bytes() {
+        &[byte] if byte.is_ascii() => Some(char::from(byte)),
+        _ => None,
+    }
+}
+
 /// A list of the parts of the string `key` at `ranges`.
 fn substrings(
     heap: &mut ValueHolder,
@@ -546,12 +618,12 @@ pub fn dispatch_string_method(
 ) -> WalrusResult<Option<Value>> {
     let method = heap.get_string(method_sym)?;
     let arity = |expected| check_arity(method, expected, args.len(), span, source_ref);
-    let text = heap.get_string(key)?;
+    let (text, chars) = heap.get_string_chars(key)?;
 
     let value = match method {
         "len" => {
             arity(0)?;
-            Value::Int(text.chars().count() as i64)
+            Value::Int(chars as i64)
         }
         "is_empty" => {
             arity(0)?;
@@ -571,10 +643,17 @@ pub fn dispatch_string_method(
         "split" => {
             arity(1)?;
             let delimiter = string_arg(heap, args, 0, span, source_ref)?;
-            let ranges: Vec<_> = text
-                .split(delimiter)
-                .map(|part| subslice_range(text, part))
-                .collect();
+            // A one-character delimiter is found with `memchr`.
+            let ranges: Vec<_> = match single_char(delimiter) {
+                Some(delimiter) => text
+                    .split(delimiter)
+                    .map(|part| subslice_range(text, part))
+                    .collect(),
+                None => text
+                    .split(delimiter)
+                    .map(|part| subslice_range(text, part))
+                    .collect(),
+            };
             substrings(heap, key, ranges)?
         }
         "lines" => {
@@ -599,23 +678,37 @@ pub fn dispatch_string_method(
             Value::bool(match method {
                 "starts_with" => text.starts_with(other),
                 "ends_with" => text.ends_with(other),
-                _ => text.contains(other),
+                _ => match single_char(other) {
+                    Some(other) => text.contains(other),
+                    None => text.contains(other),
+                },
             })
         }
         "find" => {
             arity(1)?;
             let needle = string_arg(heap, args, 0, span, source_ref)?;
             // A character index, as indexing a string counts characters.
-            let found = text
-                .find(needle)
-                .map(|byte| text[..byte].chars().count() as i64);
+            let found = match single_char(needle) {
+                Some(needle) => text.find(needle),
+                None => text.find(needle),
+            };
+            let found = found.map(|byte| {
+                if chars == text.len() {
+                    byte as i64
+                } else {
+                    text[..byte].chars().count() as i64
+                }
+            });
             Value::Int(found.unwrap_or(-1))
         }
         "replace" => {
             arity(2)?;
             let from = string_arg(heap, args, 0, span, source_ref)?;
             let to = string_arg(heap, args, 1, span, source_ref)?;
-            let replaced = text.replace(from, to);
+            let replaced = match single_char(from) {
+                Some(from) => text.replace(from, to),
+                None => text.replace(from, to),
+            };
             heap.push(HeapValue::String(&replaced))
         }
         "repeat" => {
@@ -648,9 +741,8 @@ pub fn dispatch_string_method(
             } else {
                 None
             };
-            let chars: Vec<char> = text.chars().collect();
-            let sliced: String = chars[slice_range(start, end, chars.len())].iter().collect();
-            heap.push(HeapValue::String(&sliced))
+            let bytes = super::ops::char_range(text, chars, slice_range(start, end, chars));
+            Value::String(heap.intern_substring(key, bytes)?)
         }
         "to_int" => {
             arity(0)?;

@@ -220,6 +220,10 @@ pub struct VM<'a> {
     /// An error a native call raised, on its way to the dispatch loop.
     #[cfg(feature = "jit")]
     jit_error: Option<Box<WalrusError>>,
+    /// Module functions native code called that run no code, like
+    /// `math.sqrt`, found by module and name (see `jit_support::LeafCall`).
+    #[cfg(feature = "jit")]
+    leaf_calls: Box<[Option<jit_support::LeafCall>; jit_support::LEAF_CALLS]>,
 }
 
 impl<'a> VM<'a> {

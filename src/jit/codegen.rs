@@ -176,7 +176,6 @@ impl Compiler {
         Ok(Compiled {
             entry,
             resume_points,
-            needs_frame: needs_frame(code.opcodes(), analysis),
             max_depth,
             inlined: plans.len(),
         })
@@ -195,8 +194,6 @@ pub struct Compiled {
     pub entry: NativeFn,
     /// Each resume point, with its operand stack depth.
     pub resume_points: Vec<(usize, usize)>,
-    /// See [`CompiledCode::needs_frame`](super::native::CompiledCode).
-    pub needs_frame: bool,
     /// The most stack slots the code uses above its operand base: its
     /// operands, or the frames of inlined functions that fall back.
     pub max_depth: usize,
@@ -349,16 +346,11 @@ fn operator_site(op: Opcode) -> Option<(usize, Option<u32>)> {
     }
 }
 
-/// Whether code needs a `CallFrame` while it runs: it creates closures or
-/// uses captured variables.
-fn needs_frame(opcodes: &[Opcode], analysis: &Analysis) -> bool {
+/// Whether code creates closures, or has locals that closures capture: a
+/// tail call of itself cannot simply rewrite its locals.
+fn captures_locals(opcodes: &[Opcode], analysis: &Analysis) -> bool {
     analysis.cells.iter().any(|&cell| cell)
-        || opcodes.iter().any(|op| {
-            matches!(
-                op,
-                Opcode::LoadUpvalue(_) | Opcode::StoreUpvalue(_) | Opcode::Closure(_)
-            )
-        })
+        || opcodes.iter().any(|op| matches!(op, Opcode::Closure(_)))
 }
 
 /// The signature of [`NativeFn`].
@@ -891,6 +883,12 @@ impl<'a> Gen<'a> {
         let mut ok: Option<IrValue> = None;
         for slot in 0..self.f.frame_size {
             if self.f.an.cells[slot] {
+                // Captured locals live on the stack: what was there before
+                // must not pass for a cell.
+                if slot >= self.f.arity {
+                    let void = self.constant(Value::Void);
+                    self.store_value(locals, slot, void);
+                }
                 continue;
             }
             let vars = self.local_vars(slot);
@@ -3029,7 +3027,7 @@ impl<'a> Gen<'a> {
     fn tail_call(&mut self, ip: usize, argc: u32) {
         let callee = self.operand(ip, 0);
         let generic = self.b.create_block();
-        if argc as usize == self.f.arity && !needs_frame(self.f.code.opcodes(), self.f.an) {
+        if argc as usize == self.f.arity && !captures_locals(self.f.code.opcodes(), self.f.an) {
             self.tail_call_self(ip, callee, argc as usize, generic);
         } else {
             self.b.ins().jump(generic, &[]);
@@ -3438,7 +3436,7 @@ impl<'a> Gen<'a> {
             self.direct_call_at(ip, cache, frame, slow, merge);
         }
 
-        // A list's or string's method runs no program code: no frames.
+        // A list's, string's or dict's method runs no program code: no frames.
         self.b.switch_to_block(builtin);
         let operands = self.operands();
         let object = self.b.ins().iadd_imm(

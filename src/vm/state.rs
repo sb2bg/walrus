@@ -69,6 +69,8 @@ impl<'a> VM<'a> {
             .into_boxed_slice(),
             #[cfg(feature = "jit")]
             jit_error: None,
+            #[cfg(feature = "jit")]
+            leaf_calls: Box::new([None; jit_support::LEAF_CALLS]),
         }
     }
 
@@ -326,6 +328,15 @@ impl<'a> VM<'a> {
     // Locals, cells and closures
     // ------------------------------------------------------------------
 
+    /// The value of a local that holds `value`: through its cell if captured.
+    #[inline(always)]
+    pub(super) fn read_local_value(&self, value: Value) -> WalrusResult<Value> {
+        match value {
+            Value::Cell(cell) => self.read_captured_local(cell),
+            value => Ok(value),
+        }
+    }
+
     #[inline(always)]
     pub(super) fn read_local(&self, fp: usize, index: u32) -> WalrusResult<Value> {
         match self.stack.get(fp + index as usize) {
@@ -405,18 +416,6 @@ impl<'a> VM<'a> {
 
     /// Move a local into a heap cell so closures can share it, returning the
     /// cell. Locals that are already captured keep their cell.
-    fn capture_local(&mut self, fp: usize, index: u32) -> ListKey {
-        let slot = fp + index as usize;
-        match self.stack[slot] {
-            Value::Cell(cell) => cell,
-            value => {
-                let cell = self.heap.alloc_cell(value);
-                self.stack[slot] = Value::Cell(cell);
-                cell
-            }
-        }
-    }
-
     fn upvalue_cell(&self, index: u32) -> WalrusResult<ListKey> {
         self.frame()
             .function
@@ -442,8 +441,30 @@ impl<'a> VM<'a> {
     }
 
     /// Instantiate a closure from a function template constant, capturing the
-    /// variables it closes over from the current frame.
+    /// variables it closes over from the current frame (see [`Self::capture`]).
     pub(super) fn make_closure(&mut self, template: Value, fp: usize) -> WalrusResult<Value> {
+        let upvalues = Rc::clone(&self.frame().function.upvalues);
+        assert!(fp <= self.stack.len());
+        // SAFETY: the current frame's locals are on the stack.
+        let locals = unsafe { self.stack.as_mut_ptr().add(fp) };
+        unsafe { self.capture(template, &upvalues, locals) }
+    }
+
+    /// Instantiate a closure from a function template constant, capturing
+    /// the variables it closes over from the frame whose locals start at
+    /// `locals` and whose function has captured `upvalues`. A captured local
+    /// becomes a cell, shared by the frame and the closure.
+    ///
+    /// # Safety
+    ///
+    /// `locals` must point at the frame's locals, within the stack's buffer,
+    /// and every local the template captures must be initialized.
+    pub(super) unsafe fn capture(
+        &mut self,
+        template: Value,
+        upvalues: &[ListKey],
+        locals: *mut Value,
+    ) -> WalrusResult<Value> {
         let Value::Function(key) = template else {
             return Err(Box::new(WalrusError::NotCallable {
                 value: template.get_type().to_string(),
@@ -456,16 +477,33 @@ impl<'a> VM<'a> {
             _ => return Ok(template),
         };
 
-        let mut upvalues = Vec::with_capacity(function.captures.len());
+        let mut cells = Vec::with_capacity(function.captures.len());
         for &capture in function.captures.iter() {
-            upvalues.push(match capture {
-                CaptureSource::Local(index) => self.capture_local(fp, index),
-                CaptureSource::Upvalue(index) => self.upvalue_cell(index)?,
+            cells.push(match capture {
+                CaptureSource::Local(index) => {
+                    // SAFETY: guaranteed by the caller.
+                    let local = unsafe { &mut *locals.add(index as usize) };
+                    match *local {
+                        Value::Cell(cell) => cell,
+                        value => {
+                            let cell = self.heap.alloc_cell(value);
+                            *local = Value::Cell(cell);
+                            cell
+                        }
+                    }
+                }
+                CaptureSource::Upvalue(index) => {
+                    upvalues.get(index as usize).copied().ok_or_else(|| {
+                        Box::new(WalrusError::UnknownError {
+                            message: format!("Upvalue {index} is not captured by this function"),
+                        })
+                    })?
+                }
             });
         }
 
         let closure = Rc::new(VmFunction {
-            upvalues: upvalues.into(),
+            upvalues: cells.into(),
             ..(*function).clone()
         });
         Ok(Value::Function(

@@ -112,20 +112,13 @@ impl<'a> VM<'a> {
 
     /// Instantiate a struct, running its `init` method if it has one.
     fn construct(&mut self, def_key: StructDefKey, argc: usize) -> WalrusResult<Callee> {
-        let def = self.heap.get_struct_def(def_key)?;
         // An `init` that only sets the declared fields needs no frame.
-        if let Some(names) = def.field_init()
-            && names.len() == argc
-        {
-            let start = self.stack.len() - argc;
-            let mut instance = StructInstance::with_capacity(def_key, def.field_hint());
-            for (&name, &value) in names.iter().zip(&self.stack[start..]) {
-                instance.set_field(name, value);
-            }
-            let instance = self.heap.alloc_struct_instance(instance);
+        let start = self.stack.len() - argc;
+        if let Some(instance) = self.heap.construct_struct(def_key, &self.stack[start..])? {
             self.stack.truncate(start);
             return Ok(Callee::Done(Value::StructInst(instance)));
         }
+        let def = self.heap.get_struct_def(def_key)?;
         match def.init() {
             Some(WalrusFunction::Vm(init)) => {
                 let expected = init.arity.saturating_sub(1);

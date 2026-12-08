@@ -104,8 +104,8 @@ pub static SPECS: &[NativeSpec] = &[
 fn native_core_len(vm: &mut VM<'_>, args: &[Value], span: Span) -> WalrusResult<Value> {
     match args[0] {
         Value::String(key) => {
-            let s = vm.get_heap().get_string(key)?;
-            Ok(Value::Int(s.chars().count() as i64))
+            let (_, chars) = vm.get_heap().get_string_chars(key)?;
+            Ok(Value::Int(chars as i64))
         }
         Value::List(key) => {
             let list = vm.get_heap().get_list(key)?;

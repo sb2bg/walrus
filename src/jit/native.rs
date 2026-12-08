@@ -186,6 +186,17 @@ impl CallCache {
             // Already held (the call went slowly for another reason).
             return true;
         }
+        // Another function with the same native code: a closure made again
+        // from the same template, say. Calls of it can go the same way, so
+        // this does not count as the call site changing callees. The old
+        // function needs no keeping if something else (its heap object, or
+        // the frame running it) still holds it.
+        let same_code = self.entry.map(|entry| entry as usize) == Some(code.entry as usize)
+            && self.kind == kind as u64
+            && self.member == member;
+        if same_code && let Some(old) = self.owner.take_if(|old| Rc::strong_count(old) > 1) {
+            drop(old);
+        }
         if let Some(old) = self.owner.take() {
             if self.retired.len() >= Self::MAX_REFILLS {
                 self.owner = Some(old);
@@ -508,9 +519,6 @@ pub struct CompiledCode {
     pub max_depth: usize,
     /// Compiled without assumptions about the types of the locals on entry.
     pub generic: bool,
-    /// Whether the code needs a `CallFrame` while it runs (it creates
-    /// closures or uses captured variables), so cannot be called directly.
-    pub needs_frame: bool,
     /// One cache per call site, which the code addresses directly.
     pub call_caches: Box<[CallCache]>,
     /// One cache per instruction of the code and of the functions inlined
@@ -532,7 +540,6 @@ impl CompiledCode {
         resume_points: &[(usize, usize)],
         max_depth: usize,
         generic: bool,
-        needs_frame: bool,
         call_caches: Box<[CallCache]>,
     ) -> Self {
         let mut resume_index = vec![u32::MAX; code_len].into_boxed_slice();
@@ -548,7 +555,6 @@ impl CompiledCode {
             resume_depth: resume_depth.into_boxed_slice(),
             max_depth,
             generic,
-            needs_frame,
             call_caches,
             field_caches: Box::default(),
             inlined: Box::default(),

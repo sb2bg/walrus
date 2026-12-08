@@ -53,7 +53,16 @@ interned in the heap, which keeps `Value` at one payload word. All strings
 are interned (`string_table.rs`): equal strings share one key, so string
 equality and hashing compare keys. Each stored string keeps a polynomial hash
 of its bytes, from which the hash of a concatenation follows without reading
-the result, so building a string piece by piece stays linear.
+the result, and its length in characters. Long concatenations (1 KiB and up)
+share an append-only buffer: each string is a prefix of its buffer, and
+appending to the string that ends the buffer writes only the new bytes past
+it, so `s += x` in a loop is linear rather than quadratic, wherever `s` lives.
+No string's bytes ever change, so aliases are unaffected; appending to an
+older prefix copies. A collection gives a surviving string bytes of its own
+when its buffer is more than twice its length (unless it ends the buffer),
+so a short string that outlives the long ones built from it does not keep
+their bytes alive. Allocation counts only the bytes each string added;
+marking counts a string's whole length, which it keeps alive.
 
 Struct definitions keep their methods in a small vector searched linearly
 by interned name: for the handful of methods a struct has, comparing a few
@@ -385,8 +394,14 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
   ordinary native call followed by a return, until the native stack is
   deep (`TAIL_CALL_STACK_LIMIT` slots); deeper than that it exits, and the
   interpreter's `TailCall` reuses the frame, so mutual recursion in tail
-  position runs in constant space. List and string methods, and the
-  functions of `std/math`, are called without frames at all.
+  position runs in constant space. Closures are called directly like any
+  function: their captured cells are found through the running frame,
+  pending or not. A call site that keeps seeing new closures of the same
+  code refills its cache in place instead of giving up on caching. List,
+  string and dict methods (unless a dict entry of the same name shadows
+  the method), and native module functions such as `std/math`'s, are
+  called without frames at all; native module functions are found through
+  a small cache keyed by module and name.
 - **Collection.** Native code polls the collector's counters inline at
   function entry and loop back edges, and writes its state back to the
   stack before collecting, so the roots are exact as in the interpreter.
