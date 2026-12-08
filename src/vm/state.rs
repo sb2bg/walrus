@@ -329,6 +329,7 @@ impl<'a> VM<'a> {
     // ------------------------------------------------------------------
 
     /// The value of a local that holds `value`: through its cell if captured.
+    #[cfg(feature = "jit")]
     #[inline(always)]
     pub(super) fn read_local_value(&self, value: Value) -> WalrusResult<Value> {
         match value {

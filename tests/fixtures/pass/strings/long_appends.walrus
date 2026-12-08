@@ -1,9 +1,9 @@
 // Long strings built by appending share buffers; every string must still
 // see only its own bytes, and equal strings must stay equal.
 fn build : piece, n {
-  let s = "";
-  for i in 0..n { s += piece; }
-  return s;
+    let s = "";
+    for i in 0..n { s += piece; }
+    return s;
 }
 
 // Aliases keep the value they had.

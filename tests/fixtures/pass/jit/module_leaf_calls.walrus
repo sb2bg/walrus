@@ -5,8 +5,8 @@ import "../../modules/swappable_natives.walrus" as lib;
 
 let total = 0.0;
 for i in 0..3000 {
-  total += math.sqrt(i * 1.0) + math.abs(-1.5) + core.ord(core.chr(65 + i % 26));
-  total += lib.op(i * 1.0 + 0.5);
-  if i == 1500 { lib.swap(); }
+    total += math.sqrt(i * 1.0) + math.abs(-1.5) + core.ord(core.chr(65 + i % 26));
+    total += lib.op(i * 1.0 + 0.5);
+    if i == 1500 { lib.swap(); }
 }
 println(math.floor(total));

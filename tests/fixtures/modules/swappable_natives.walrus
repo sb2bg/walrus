@@ -4,5 +4,5 @@ import "std/math";
 let op = math.sqrt;
 
 fn swap {
-  op = math.floor;
+    op = math.floor;
 }

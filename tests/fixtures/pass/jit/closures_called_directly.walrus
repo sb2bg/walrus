@@ -4,72 +4,72 @@
 fn make_adder : j { return : x { return x + j; }; }
 
 fn make_counter {
-  let n = 0;
-  return : { n += 1; return n; };
+    let n = 0;
+    return : { n += 1; return n; };
 }
 
 fn make_pair : start {
-  let v = start;
-  let get = : { return v; };
-  let set = : x { v = x; };
-  return [get, set];
+    let v = start;
+    let get = : { return v; };
+    let set = : x { v = x; };
+    return [get, set];
 }
 
 fn nest : a {
-  let b = a * 2;
-  return : c {
-    let d = c + 1;
-    return : e { return a + b + d + e; };
-  };
+    let b = a * 2;
+    return : c {
+        let d = c + 1;
+        return : e { return a + b + d + e; };
+    };
 }
 
 fn compose : f, g { return : x { return f(g(x)); }; }
 
 // Captured parameter rebound, then captured again.
 fn rebind : x {
-  let fs = [];
-  fs.push(: { return x; });
-  x = x + 100;
-  fs.push(: { return x; });
-  return fs[0]() + fs[1]();
+    let fs = [];
+    fs.push(: { return x; });
+    x = x + 100;
+    fs.push(: { return x; });
+    return fs[0]() + fs[1]();
 }
 
 // A loop whose body captures a variable it declares.
 fn loop_capture : n {
-  let fs = [];
-  for i in 0..n {
-    let k = i * i;
-    fs.push(: { return k; });
-  }
-  let s = 0;
-  for f in fs { s += f(); }
-  return s;
+    let fs = [];
+    for i in 0..n {
+        let k = i * i;
+        fs.push(: { return k; });
+    }
+    let s = 0;
+    for f in fs { s += f(); }
+    return s;
 }
 
 // Recursion through a closure that captures itself via a cell.
 fn fact_closure : n {
-  let fact = void;
-  fact = : k { if k <= 1 { return 1; } return k * fact(k - 1); };
-  return fact(n);
+    let fact = void;
+    fact = : k { if k <= 1 { return 1; } return k * fact(k - 1); };
+    return fact(n);
 }
 
 let total = 0;
 for round in 0..400 {
-  let add = make_adder(round);
-  for x in [1, 2, 3] { total += add(x); }
-  let c = make_counter();
-  c(); c();
-  total += c();
-  let p = make_pair(round);
-  p[1](p[0]() + 5);
-  total += p[0]();
-  total += nest(round)(2)(3);
-  total += compose(make_adder(1), make_adder(round))(10);
-  total += rebind(round);
-  total += loop_capture(round % 10);
-  total += fact_closure(round % 8);
-  let k = round % 7;
-  total += [1, 2, 3].map(: x { return x * k; }).reduce(: a, b { return a + b; }, 0);
+    let add = make_adder(round);
+    for x in [1, 2, 3] { total += add(x); }
+    let c = make_counter();
+    c(); c();
+    total += c();
+    let p = make_pair(round);
+    p[1](p[0]() + 5);
+    total += p[0]();
+    total += nest(round)(2)(3);
+    total += compose(make_adder(1), make_adder(round))(10);
+    total += rebind(round);
+    total += loop_capture(round % 10);
+    total += fact_closure(round % 8);
+    let k = round % 7;
+    total += [1, 2, 3].map(: x { return x * k; }).reduce(: a, b { return a + b; }, 0);
 }
 println(total);
 

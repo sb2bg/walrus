@@ -1,14 +1,14 @@
 // Built-in methods called from native code: dict methods (and a dict entry
 // that shadows one), string sorting, and one-character searches.
 fn count : d, words {
-  let s = 0;
-  for r in 0..200 {
-    for w in words {
-      if d.contains(w) { s += 1; }
-      s += d.get(w, 0);
+    let s = 0;
+    for r in 0..200 {
+        for w in words {
+            if d.contains(w) { s += 1; }
+            s += d.get(w, 0);
+        }
     }
-  }
-  return s;
+    return s;
 }
 let words = ["a", "bb", "ccc", "zz", "q"];
 let d = {"a": 1, "bb": 2, "ccc": 3};
@@ -25,12 +25,12 @@ pairs.sort_by(: p { return p[0]; });
 println(pairs);
 
 fn searches : text {
-  let s = 0;
-  for i in 0..300 {
-    s += text.split(",").len() + text.find("é") + text.find(",") + text.replace(",", ";;").len();
-    if text.contains("x") { s += 1; }
-  }
-  return s;
+    let s = 0;
+    for i in 0..300 {
+        s += text.split(",").len() + text.find("é") + text.find(",") + text.replace(",", ";;").len();
+        if text.contains("x") { s += 1; }
+    }
+    return s;
 }
 let text = "aé,b,,cé,x";
 println(searches(text));
