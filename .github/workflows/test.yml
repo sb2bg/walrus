@@ -53,4 +53,26 @@ jobs:
           WALRUS_GC_THRESHOLD: "64"
           WALRUS_GC_VERIFY: "1"
       - name: Check that Walrus sources are formatted
-        run: cargo run --locked ${{ matrix.profile.cargo_args }} -- fmt --check examples playground/examples benchmarks tests/fixtures/pass tests/fixtures/modules src/stdlib src/vm/methods.walrus
+        run: cargo run --locked ${{ matrix.profile.cargo_args }} -- fmt --check examples playground/examples benchmarks tests/fixtures/pass tests/fixtures/modules tests/bundle src/stdlib src/vm/methods.walrus
+
+  # `walrus build` writes executables, which Linux runs as they are but macOS
+  # only runs once they are signed again; check both other systems.
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    name: walrus build (${{ matrix.os }})
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and run bundled programs
+        run: cargo test --locked --test cli
+      - name: Check the signature of a bundled program
+        if: runner.os == 'macOS'
+        run: |
+          cargo run --locked -- build tests/bundle/app/main.walrus -o app
+          codesign --verify --strict --verbose=2 app
+          ./app x

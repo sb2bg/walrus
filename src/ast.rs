@@ -90,6 +90,104 @@ impl Node {
     pub fn span(&self) -> &Span {
         &self.span
     }
+
+    /// Call `visit` with each node directly inside this one, in source order.
+    pub fn for_each_child<'a>(&'a self, mut visit: impl FnMut(&'a Node)) {
+        match &self.kind {
+            NodeKind::Program(nodes)
+            | NodeKind::Statements(nodes)
+            | NodeKind::UnscopedStatements(nodes)
+            | NodeKind::List(nodes)
+            | NodeKind::Tuple(nodes)
+            | NodeKind::Block(nodes)
+            | NodeKind::StructDefinition(_, _, nodes) => nodes.iter().for_each(visit),
+            NodeKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Expr(node) = part {
+                        visit(node);
+                    }
+                }
+            }
+            NodeKind::Dict(entries) => {
+                for (key, value) in entries {
+                    visit(key);
+                    visit(value);
+                }
+            }
+            NodeKind::BinOp(left, _, right)
+            | NodeKind::Index(left, right)
+            | NodeKind::While(left, right)
+            | NodeKind::Try(left, _, right)
+            | NodeKind::MemberUpdate(left, _, _, right) => {
+                visit(left);
+                visit(right);
+            }
+            NodeKind::UnaryOp(_, node)
+            | NodeKind::Assign(_, node)
+            | NodeKind::Reassign(_, node, _)
+            | NodeKind::AnonFunctionDefinition(_, node)
+            | NodeKind::AsyncAnonFunctionDefinition(_, node)
+            | NodeKind::FunctionDefinition(_, _, node)
+            | NodeKind::AsyncFunctionDefinition(_, _, node)
+            | NodeKind::StructFunctionDefinition(_, _, node)
+            | NodeKind::Return(node)
+            | NodeKind::ExpressionStatement(node)
+            | NodeKind::Print(node)
+            | NodeKind::Println(node)
+            | NodeKind::Throw(node)
+            | NodeKind::Await(node)
+            | NodeKind::MemberAccess(node, _) => visit(node),
+            NodeKind::IndexAssign(object, index, value)
+            | NodeKind::IndexUpdate(object, index, _, value) => {
+                visit(object);
+                visit(index);
+                visit(value);
+            }
+            NodeKind::FunctionCall(callee, arguments) => {
+                visit(callee);
+                arguments.iter().for_each(visit);
+            }
+            NodeKind::If(condition, then, otherwise) => {
+                visit(condition);
+                visit(then);
+                if let Some(otherwise) = otherwise {
+                    visit(otherwise);
+                }
+            }
+            NodeKind::Ternary(first, second, third) => {
+                visit(first);
+                visit(second);
+                visit(third);
+            }
+            NodeKind::Match(subject, arms, _) => {
+                visit(subject);
+                for (patterns, body) in arms {
+                    patterns.iter().for_each(&mut visit);
+                    visit(body);
+                }
+            }
+            NodeKind::For(_, iterable, body) => {
+                visit(iterable);
+                visit(body);
+            }
+            NodeKind::Range(start, end) => {
+                if let Some(start) = start {
+                    visit(start);
+                }
+                visit(end);
+            }
+            NodeKind::Int(_)
+            | NodeKind::Float(_)
+            | NodeKind::String(_)
+            | NodeKind::Bool(_)
+            | NodeKind::Ident(_)
+            | NodeKind::PackageImport(_, _)
+            | NodeKind::ModuleImport(_, _)
+            | NodeKind::Break
+            | NodeKind::Continue
+            | NodeKind::Void => {}
+        }
+    }
 }
 
 impl Display for NodeKind {

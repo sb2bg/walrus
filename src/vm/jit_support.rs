@@ -40,6 +40,7 @@ thread_local! {
             recompiled: 0,
             failed: 0,
             inlined: 0,
+            compile_time: std::time::Duration::ZERO,
         })
     };
 }
@@ -80,7 +81,7 @@ fn count(update: impl FnOnce(&mut JitStats)) {
     });
 }
 
-/// Compilations waiting for the compiler thread.
+/// Compilations waiting for the compiler threads.
 struct Queue {
     reply: Sender<Finished>,
     finished: Receiver<Finished>,
@@ -158,6 +159,7 @@ fn install(waiting: Waiting, finished: Finished) {
         inlined,
     } = waiting;
     code.jit.set_compiling(false);
+    count(|stats| stats.compile_time += finished.took);
     match finished.result {
         Ok(compiled) => {
             count(|stats| stats.inlined += compiled.inlined);

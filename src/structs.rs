@@ -243,7 +243,7 @@ impl Shape {
     }
 
     #[inline]
-    fn slot(&self, name: StringKey) -> Option<usize> {
+    pub(crate) fn slot(&self, name: StringKey) -> Option<usize> {
         self.names.iter().position(|&field| field == name)
     }
 
@@ -330,7 +330,7 @@ impl StructInstance {
     }
 
     #[inline]
-    fn slot(&self, name: StringKey) -> Option<usize> {
+    pub(crate) fn slot(&self, name: StringKey) -> Option<usize> {
         match &self.names {
             Some(names) => names.iter().position(|&field| field == name),
             None => self.shape.slot(name),
@@ -375,7 +375,7 @@ impl StructInstance {
 /// Where native code finds an instance's definition, shape and fields.
 #[cfg(feature = "jit")]
 pub mod layout {
-    use super::{Shape, StructInstance};
+    use super::StructInstance;
     use std::mem::offset_of;
 
     /// The `StructDefKey` of an instance.
@@ -384,8 +384,6 @@ pub mod layout {
     pub const SHAPE: i32 = offset_of!(StructInstance, shape) as i32;
     /// The `Vec<Value>` of an instance's field values, by slot.
     pub const VALUES: i32 = offset_of!(StructInstance, values) as i32;
-    /// The `Vec<StringKey>` of a shape's field names, by slot.
-    pub const SHAPE_NAMES: i32 = offset_of!(Shape, names) as i32;
 }
 
 #[cfg(test)]

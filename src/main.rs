@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{backtrace, panic};
 
@@ -8,8 +8,8 @@ use simplelog::SimpleLogger;
 
 use walrus::WalrusResult;
 use walrus::error::WalrusError;
-use walrus::package;
 use walrus::program::{JitOpts, Opts, Program};
+use walrus::{bundle, package};
 
 mod fmt;
 
@@ -95,6 +95,17 @@ enum Command {
         #[clap(long)]
         check: bool,
     },
+    /// Bundle a program, and every file it imports, into a single executable
+    /// that runs it on machines without Walrus
+    Build {
+        /// The file the program starts in
+        file: PathBuf,
+
+        /// Where to write the executable; by default named after the program,
+        /// in the current directory
+        #[clap(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,12 +123,27 @@ fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
-    let mut args = Args::parse();
-    if let Some(Command::Fmt { paths, check }) = args.command.take() {
-        return fmt::run(paths, check);
+    // An executable made by `walrus build` runs its program, with every
+    // argument passed to it.
+    match bundle::embedded() {
+        Ok(Some(program)) => return report(run_bundle(program)),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("error: cannot read the program bundled into this executable: {err}");
+            return ExitCode::FAILURE;
+        }
     }
 
-    match try_main(args) {
+    let mut args = Args::parse();
+    match args.command.take() {
+        Some(Command::Fmt { paths, check }) => fmt::run(paths, check),
+        Some(Command::Build { file, output }) => report(build(&file, output.as_deref())),
+        None => report(try_main(args)),
+    }
+}
+
+fn report(result: WalrusResult<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!();
@@ -127,6 +153,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_bundle(program: bundle::Bundle) -> WalrusResult<()> {
+    walrus::set_script_args(std::env::args().collect());
+    let program = bundle::install(program);
+    let entry = PathBuf::from(program.entry());
+    Program::new_with_jit_opts(Some(entry), None, Opts::Compile, JitOpts::default())?.execute()?;
+    Ok(())
+}
+
+fn build(file: &Path, output: Option<&Path>) -> WalrusResult<()> {
+    let built = bundle::build(file, output)?;
+    println!(
+        "Built {} ({} {}, {:.1} MB)",
+        built.path.display(),
+        built.files,
+        if built.files == 1 { "file" } else { "files" },
+        built.size as f64 / 1_000_000.0
+    );
+    Ok(())
 }
 
 fn try_main(args: Args) -> WalrusResult<()> {

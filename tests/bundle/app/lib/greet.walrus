@@ -1,0 +1,5 @@
+import "../../shared/util";
+
+fn greeting : what {
+    return util.shout("hello, " + what);
+}

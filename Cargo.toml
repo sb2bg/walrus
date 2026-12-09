@@ -16,7 +16,15 @@ libtest-mimic = "0.8"
 name = "language_suite"
 harness = false
 
-[profile.release]
+# The binaries attached to releases: release, stripped of symbols. (LTO would
+# save another megabyte, but it makes the interpreter loop about 15% slower.)
+[profile.dist]
+inherits = "release"
+strip = true
+
+# Full debug info, for debuggers and detailed profiles.
+[profile.profiling]
+inherits = "release"
 debug = true
 
 [features]

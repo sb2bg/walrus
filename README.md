@@ -61,6 +61,7 @@ walrus program.walrus a b    # run it with arguments (sys.args() is [program.wal
 walrus --disassemble file    # print the bytecode instead of running
 walrus --debugger file       # run under the interactive debugger
 walrus fmt [paths]           # format .walrus files in place (--check to only report)
+walrus build program.walrus  # bundle a program into one executable (-o to name it)
 walrus --help                # all options
 ```
 
@@ -76,9 +77,23 @@ extra blank lines. It changes only whitespace outside strings and
 comments, and it checks that the formatted file parses to the same program
 before writing it.
 
+### Single executables
+
+`walrus build main.walrus` writes an executable that runs the program on
+machines without Walrus. It holds a copy of the runtime and the source of
+every file the program imports (the standard library is built in), so it is
+about the size of `walrus` itself: around 9 MB. Every argument goes to the
+program, and `sys.args()[0]` is the executable. The executable is named after
+the program (after its directory, for a `main.walrus`), and `-o` names it.
+
+The executable is for the system that built it, with the JIT if the `walrus`
+that built it has one. Files the program opens while it runs, such as images
+or data, are not bundled. On macOS the executable is signed ad hoc with
+`codesign`.
+
 ### JIT
 
-Hot functions are compiled to native code on a background thread while the
+Hot functions are compiled to native code on background threads while the
 interpreter keeps running them. `--no-jit` runs everything in the interpreter,
 and `--jit-stats` reports what was compiled:
 
@@ -481,7 +496,10 @@ python3 benchmarks/run_benchmarks.py
 ```
 
 To profile heap usage with [dhat](https://docs.rs/dhat), build with
-`--features dhat-heap`.
+`--features dhat-heap`. For a debugger or a profiler that shows source lines,
+build with `cargo build --profile profiling` (the release build with full debug
+info, in `target/profiling/`). Release binaries are built with `--profile dist`,
+the release build stripped of symbols.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) explains how the compiler, VM, garbage
 collector, modules, async runtime and JIT fit together.

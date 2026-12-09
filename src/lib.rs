@@ -7,6 +7,7 @@ use lalrpop_util::lalrpop_mod;
 mod arena;
 mod arenas;
 mod ast;
+pub mod bundle;
 pub mod error;
 pub mod format;
 mod function;

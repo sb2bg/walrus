@@ -310,6 +310,24 @@ pub fn check_source(filename: &str, source: &str) -> WalrusResult<()> {
     compile(ast, source_ref, &mut ValueHolder::new(), false).map(|_| ())
 }
 
+/// The modules `source` imports, by the names it imports them by (a
+/// package's with its `@`), wherever the imports are.
+pub(crate) fn imports_of(filename: &str, source: &str) -> WalrusResult<Vec<String>> {
+    fn visit(node: &Node, imports: &mut Vec<String>) {
+        match node.kind() {
+            NodeKind::ModuleImport(module, _) => imports.push(module.clone()),
+            NodeKind::PackageImport(package, _) => imports.push(format!("@{package}")),
+            _ => node.for_each_child(|child| visit(child, imports)),
+        }
+    }
+    let source = OwnedSourceRef::new_in(SourceMap::new(), source.to_string(), filename.to_string());
+    let source_ref = SourceRef::from(&source);
+    let (ast, _) = parse_with_prelude(&ProgramParser::new(), &source_ref)?;
+    let mut imports = Vec::new();
+    visit(&ast, &mut imports);
+    Ok(imports)
+}
+
 /// Compile a top-level program or module, ending it with `return void`.
 fn compile(
     ast: Node,
@@ -407,6 +425,18 @@ pub(crate) fn resolve_module_path(
     module_name: &str,
     importer_filename: &str,
 ) -> WalrusResult<PathBuf> {
+    // A bundled program's imports were resolved when it was built.
+    if let Some(bundle) = crate::bundle::active() {
+        return bundle
+            .resolve(importer_filename, module_name)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                Box::new(WalrusError::FileNotFound {
+                    filename: module_name.to_string(),
+                })
+            });
+    }
+
     let base_dir = import_base_dir(importer_filename);
 
     let mut relative_path = if let Some(package_name) = module_name.strip_prefix('@') {
@@ -496,11 +526,15 @@ fn inject_core_prelude(ast: Node) -> (Node, bool) {
 
 fn read_source(file: PathBuf, source_map: SourceMap) -> WalrusResult<OwnedSourceRef> {
     let filename = file.to_string_lossy().to_string();
-    let src = fs::read_to_string(&file).map_err(|_| {
+    let not_found = || {
         Box::new(WalrusError::FileNotFound {
             filename: filename.clone(),
         })
-    })?;
+    };
+    let src = match crate::bundle::active() {
+        Some(bundle) => bundle.source(&filename).ok_or_else(not_found)?.to_string(),
+        None => fs::read_to_string(&file).map_err(|_| not_found())?,
+    };
     Ok(OwnedSourceRef::new_in(source_map, src, filename))
 }
 

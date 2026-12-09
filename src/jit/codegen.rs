@@ -34,10 +34,10 @@ use super::analysis::{
 };
 use super::inline::{InlinePlan, Inlinee};
 use super::native::{
-    CallCache, CallKind, Helper, HelperFn, NativeFn, Status, binary_op_code, offset,
+    CallCache, CallKind, FieldCache, Helper, HelperFn, NativeFn, Status, binary_op_code, offset,
     operator_immediate, pending_return,
 };
-use crate::arena::{self, layout::VecLayout};
+use crate::arena::{self, ArenaKey, layout::VecLayout};
 use crate::arenas::StringKey;
 use crate::gc::policy_offset;
 use crate::structs::{self, StructInstance};
@@ -180,6 +180,25 @@ impl Compiler {
             inlined: plans.len(),
         })
     }
+}
+
+/// Where native code looks for a field its cache has no slot for: the slot
+/// of the field named `name` (a `StringKey`'s encoding) in `shape`, which
+/// `cache` then remembers; -1 if the shape has no such field.
+extern "C" fn find_field(shape: *const structs::Shape, name: u64, cache: *mut FieldCache) -> i64 {
+    // SAFETY: native code passes the shape of a live instance (shapes are
+    // never freed) and the access's own field cache, which nothing else is
+    // using while native code runs.
+    let (shape, cache) = unsafe { (&*shape, &mut *cache) };
+    let Some(slot) =
+        std::num::NonZeroU64::new(name).and_then(|bits| shape.slot(StringKey::from_bits(bits)))
+    else {
+        return -1;
+    };
+    cache.shape = shape as *const structs::Shape as usize;
+    cache.name = name;
+    cache.slot = slot as u64;
+    slot as i64
 }
 
 /// Whether `WALRUS_JIT_DUMP` asks for the machine code of every compiled
@@ -402,8 +421,6 @@ struct HeapLayout {
     /// its `StructInstance` is.
     instances: VecLayout,
     instance_entry: (i64, i32),
-    /// A shape's field names (see `structs::layout`).
-    names: VecLayout,
 }
 
 /// The heap layout, or `None` if Rust laid a `Vec` out in a way it cannot
@@ -418,7 +435,6 @@ fn heap_layout() -> Option<&'static HeapLayout> {
                 values: arena::layout::vec(|| Value::Void)?,
                 instances: arena::entries_layout::<StructInstance>()?,
                 instance_entry: arena::layout::entry::<StructInstance>(),
-                names: arena::layout::vec(StringKey::default)?,
             })
         })
         .as_ref()
@@ -514,6 +530,8 @@ struct Gen<'a> {
     helpers: fn(Helper) -> HelperFn,
     helper_sig: SigRef,
     native_sig: SigRef,
+    /// The signature of [`find_field`].
+    find_field_sig: SigRef,
     heap: Option<&'static HeapLayout>,
     /// The code being generated.
     f: Frame<'a>,
@@ -567,6 +585,10 @@ impl<'a> Gen<'a> {
         helper_sig.returns.push(AbiParam::new(I32));
         let helper_sig = b.import_signature(helper_sig);
         let native_sig = b.import_signature(native_signature(b.func.signature.call_conv));
+        let mut find_field_sig = ir::Signature::new(b.func.signature.call_conv);
+        find_field_sig.params.extend([AbiParam::new(I64); 3]);
+        find_field_sig.returns.push(AbiParam::new(I64));
+        let find_field_sig = b.import_signature(find_field_sig);
 
         let scratch = [(); 3].map(|_| {
             b.create_sized_stack_slot(StackSlotData::new(
@@ -583,6 +605,7 @@ impl<'a> Gen<'a> {
             helpers,
             helper_sig,
             native_sig,
+            find_field_sig,
             heap: heap_layout(),
             f: Frame::new(
                 code,
@@ -1272,43 +1295,20 @@ impl<'a> Gen<'a> {
             .load(I64, CACHE, cache, offset::FIELD_CACHE_SLOT);
         self.b.ins().brif(hit, found, &[cached_slot], search, &[]);
 
-        // Otherwise search the shape's names, and remember where the field is.
+        // Otherwise search the shape's names, out of line: this runs once
+        // per shape the access sees, and inline it costs compile time.
         self.b.switch_to_block(search);
-        let names = self
+        let callee = self.b.ins().iconst(I64, find_field as *const () as i64);
+        let call = self
             .b
             .ins()
-            .iadd_imm(shape, i64::from(structs::layout::SHAPE_NAMES));
-        let data = self.b.ins().load(I64, TABLE, names, layout.names.ptr);
-        let len = self.b.ins().load(I64, TABLE, names, layout.names.len);
-        let head = self.b.create_block();
-        self.b.append_block_param(head, I64);
-        let body = self.b.create_block();
-        let hit = self.b.create_block();
-        let zero = self.b.ins().iconst(I64, 0);
-        self.b.ins().jump(head, &[zero]);
-
-        self.b.switch_to_block(head);
-        let slot = self.b.block_params(head)[0];
-        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, slot, len);
-        self.b.ins().brif(more, body, &[], slow, &[]);
-
-        self.b.switch_to_block(body);
-        let entry_offset = self.b.ins().ishl_imm(slot, 3);
-        let entry = self.b.ins().iadd(data, entry_offset);
-        let key = self.b.ins().load(I64, TABLE, entry, 0);
-        let matched = self.b.ins().icmp(IntCC::Equal, key, name);
-        let next = self.b.ins().iadd_imm(slot, 1);
-        self.b.ins().brif(matched, hit, &[], head, &[next]);
-
-        self.b.switch_to_block(hit);
-        for (value, field) in [
-            (shape, offset::FIELD_CACHE_SHAPE),
-            (name, offset::FIELD_CACHE_NAME),
-            (slot, offset::FIELD_CACHE_SLOT),
-        ] {
-            self.b.ins().store(CACHE, value, cache, field);
-        }
-        self.b.ins().jump(found, &[slot]);
+            .call_indirect(self.find_field_sig, callee, &[shape, name, cache]);
+        let slot = self.b.inst_results(call)[0];
+        let has_field = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::SignedGreaterThanOrEqual, slot, 0);
+        self.b.ins().brif(has_field, found, &[slot], slow, &[]);
 
         // The value at the slot: the shape says the instance has it.
         self.b.switch_to_block(found);

@@ -1,0 +1,3 @@
+fn describe : {
+    return "from a package";
+}

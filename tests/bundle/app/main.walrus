@@ -1,0 +1,20 @@
+// The program `tests/cli.rs` bundles with `walrus build`: its imports cover
+// a subdirectory, a file outside the entry's directory (through the
+// subdirectory), a package, an import inside a function and the standard
+// library.
+import "std/sys";
+import "lib/greet";
+import @pkgdemo as pkg;
+
+fn late_import : {
+    import "lib/greet" as again;
+    return again.greeting("again");
+}
+
+println(greet.greeting(f"{sys.args().len()} arguments"));
+println(late_import());
+println(pkg.describe());
+let args = sys.args();
+for i in 1..args.len() {
+    println(args[i]);
+}

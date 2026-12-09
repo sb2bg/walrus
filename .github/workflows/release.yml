@@ -79,7 +79,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --profile dist --locked
 
       - name: Package binary
         id: package
@@ -97,7 +97,7 @@ jobs:
           tag="${{ needs.detect-version.outputs.tag }}"
 
           mkdir -p dist
-          cp "target/release/${bin}" "dist/${bin}"
+          cp "target/dist/${bin}" "dist/${bin}"
 
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             archive="walrus-${tag}-${os_name}-${arch_name}.zip"

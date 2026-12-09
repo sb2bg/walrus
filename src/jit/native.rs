@@ -723,6 +723,8 @@ pub struct JitStats {
     pub failed: usize,
     /// Call sites with the callee's code inlined.
     pub inlined: usize,
+    /// Time the compiler threads spent compiling, failures included.
+    pub compile_time: std::time::Duration,
 }
 
 impl std::fmt::Display for JitStats {
@@ -731,6 +733,11 @@ impl std::fmt::Display for JitStats {
         writeln!(f, "Functions compiled: {}", self.compiled)?;
         writeln!(f, "Recompiled without type guesses: {}", self.recompiled)?;
         writeln!(f, "Call sites inlined: {}", self.inlined)?;
-        write!(f, "Failed to compile: {}", self.failed)
+        writeln!(f, "Failed to compile: {}", self.failed)?;
+        write!(
+            f,
+            "Time compiling: {:.1} ms",
+            self.compile_time.as_secs_f64() * 1000.0
+        )
     }
 }

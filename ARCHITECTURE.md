@@ -16,6 +16,7 @@ source ──► parser (LALRPOP) ──► AST ──► bytecode compiler ─�
 | `src/grammar.lalrpop`     | Grammar; LALRPOP generates the parser at build time             |
 | `src/ast.rs`              | Syntax tree                                                     |
 | `src/program.rs`          | Running a file, an imported module, or the REPL                 |
+| `src/bundle.rs`           | Programs bundled into an executable (`walrus build`)            |
 | `src/vm/compiler.rs`      | AST → bytecode (`BytecodeEmitter`)                              |
 | `src/vm/optimize.rs`      | Compile-time constant folding                                   |
 | `src/vm/opcode.rs`        | The instruction set                                             |
@@ -79,8 +80,10 @@ dictionary mode: it keeps its own names next to its values, under a shared
 `DICTIONARY` shape that no cache ever matches. Native code caches the
 slot a field had for a shape at each field access (`FieldCache` in
 `jit/native.rs`): when the instance's shape is the cached one, a field read
-or write is a compare and a load; otherwise it scans the shape's names
-inline and fills the cache.
+or write is a compare and a load; otherwise it calls a function
+(`find_field` in `jit/codegen.rs`) that scans the shape's names and fills
+the cache. The scan runs once per shape an access sees, so it is kept out of
+line, where it costs no compile time.
 
 A program owns exactly one heap. The compiler interns constants into it, the
 VM takes it over to run, and imported modules run on it too. There are no
@@ -275,6 +278,21 @@ imports are reported as errors.
 Every file implicitly starts with `import "std/core" as core`. A module does
 not re-export that implicit import.
 
+`walrus build` (`bundle.rs`) appends a program's sources to a copy of the
+running executable, followed by a footer that gives their offset and length.
+Every import is a string literal, so the build finds the files a program can
+import by walking each file's syntax tree. It resolves each import as the VM
+would, and records the importing file, the name and the file imported. At
+startup `main` looks for the footer before reading its arguments. When it
+finds one, it installs the bundle, and `resolve_module_path` and the source
+reader answer from that record instead of the file system. Files are named
+relative to the directory that holds them all, so errors show
+`lib/util.walrus` and not the path where the program was built. On macOS the
+build removes the runtime's signature, appends the bundle, and grows the
+`__LINKEDIT` segment over it. It then signs the file ad hoc, which puts the
+new signature after the footer. The code-signature load command says where
+the signature starts, so the runtime looks for the footer there.
+
 ## Async
 
 `async fn` calls create tasks; tasks are scheduled cooperatively on one
@@ -313,7 +331,10 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
 
 - **When.** A code unit counts its entries and loop iterations; at 1,000
   (`WALRUS_JIT_THRESHOLD` overrides it) it is analysed and queued for the
-  compiler thread (`jit/worker.rs`). The interpreter keeps running it
+  compiler threads (`jit/worker.rs`): one per core the interpreter leaves
+  free, up to four, so code units that become hot together are compiled
+  together. Each has its own Cranelift module and code memory, and results
+  install in whatever order they finish. The interpreter keeps running it
   meanwhile and installs the code once it is ready. A threshold of 0
   compiles everything at first sight and waits for it, for testing. The
   types of a function's locals on entry are profiled for the last 100
@@ -409,8 +430,8 @@ feature), whole functions are compiled to native code with Cranelift (`src/jit/`
 Code memory is never freed. Code that cannot be compiled (too large, or
 an analysis failure) stays interpreted. A panic in the compiler fails that
 one code unit, which stays interpreted, and the compiler thread carries on.
-`--jit-stats` reports how many code units were compiled and how many call
-sites were inlined; `WALRUS_JIT_DUMP=1` prints each unit's machine code to
+`--jit-stats` reports how many code units were compiled, how many call
+sites were inlined and the time spent compiling; `WALRUS_JIT_DUMP=1` prints each unit's machine code to
 stderr.
 
 ## Testing
