@@ -21,9 +21,10 @@ use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    self, AbiParam, AliasRegion, Block, InstBuilder, JumpTableData, MemFlags, SigRef,
-    StackSlotData, StackSlotKind, Value as IrValue,
+    self, AbiParam, AliasRegion, AliasRegionData, Block, BlockArg, InstBuilder, JumpTableData,
+    MemFlagsData, SigRef, StackSlotData, StackSlotKind, Value as IrValue,
 };
+use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -147,7 +148,11 @@ impl Compiler {
 
         let resume_points = {
             let builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_ctx);
-            Gen::new(builder, code, analysis, helpers, arity, caches, &plans).run()
+            let frontend = self.module.isa().frontend_config();
+            Gen::new(
+                builder, frontend, code, analysis, helpers, arity, caches, &plans,
+            )
+            .run()
         };
 
         let id = self
@@ -395,19 +400,36 @@ struct V {
     ty: Ty,
 }
 
-const TRUSTED: MemFlags = MemFlags::trusted();
+const TRUSTED: MemFlagsData = MemFlagsData::trusted();
 // Memory native code reads objects through falls into regions, so that
 // Cranelift can drop a load that repeats an earlier one with no store to the
 // same region (and no call, which may change anything) in between. Every
-// store native code makes to such memory carries its region.
+// store native code makes to such memory carries its region. `Gen::new`
+// registers the regions in each function, numbered as `REGIONS` lists them.
+const REGIONS: [&str; 3] = ["arena tables", "object contents", "field caches"];
+
 /// The heap's arena tables and their entries' versions and states, which
 /// only the runtime changes.
-const TABLE: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Table));
+fn table_memory() -> MemFlagsData {
+    TRUSTED.with_alias_region(Some(AliasRegion::from_u32(0)))
+}
+
 /// The contents of objects: an instance's shape and field values, a list's
 /// elements and length.
-const HEAP: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Heap));
+fn heap_memory() -> MemFlagsData {
+    TRUSTED.with_alias_region(Some(AliasRegion::from_u32(1)))
+}
+
 /// Field caches.
-const CACHE: MemFlags = TRUSTED.with_alias_region(Some(AliasRegion::Vmctx));
+fn cache_memory() -> MemFlagsData {
+    TRUSTED.with_alias_region(Some(AliasRegion::from_u32(2)))
+}
+
+/// The arguments of a jump to a block.
+fn block_args<const N: usize>(values: [IrValue; N]) -> [BlockArg; N] {
+    values.map(BlockArg::Value)
+}
+
 const VALUE_SIZE: i32 = std::mem::size_of::<Value>() as i32;
 
 /// Where native code finds objects in the heap (see `arena::layout`).
@@ -532,6 +554,7 @@ struct Gen<'a> {
     native_sig: SigRef,
     /// The signature of [`find_field`].
     find_field_sig: SigRef,
+    frontend: TargetFrontendConfig,
     heap: Option<&'static HeapLayout>,
     /// The code being generated.
     f: Frame<'a>,
@@ -556,8 +579,10 @@ struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mut b: FunctionBuilder<'a>,
+        frontend: TargetFrontendConfig,
         code: &'a CodeImage,
         an: &'a Analysis,
         helpers: fn(Helper) -> HelperFn,
@@ -574,7 +599,15 @@ impl<'a> Gen<'a> {
             vars += Frame::var_count(&plan.inlinee.code, &plan.analysis);
         }
         for index in 0..vars {
-            b.declare_var(Variable::new(index), I64);
+            let var = b.declare_var(I64);
+            debug_assert_eq!(var, Variable::new(index));
+        }
+        for (user_id, description) in (0..).zip(REGIONS) {
+            let region = b.func.dfg.alias_regions.insert(AliasRegionData {
+                user_id,
+                description: description.into(),
+            });
+            assert_eq!(region, AliasRegion::from_u32(user_id));
         }
 
         let mut helper_sig = ir::Signature::new(b.func.signature.call_conv);
@@ -606,6 +639,7 @@ impl<'a> Gen<'a> {
             helper_sig,
             native_sig,
             find_field_sig,
+            frontend,
             heap: heap_layout(),
             f: Frame::new(
                 code,
@@ -676,7 +710,7 @@ impl<'a> Gen<'a> {
         self.finish_entry_poll();
         self.finish_exits();
         self.b.seal_all_blocks();
-        self.b.finalize();
+        self.b.finalize(self.frontend);
         resume_points
     }
 
@@ -849,7 +883,7 @@ impl<'a> Gen<'a> {
     fn float(&mut self, value: IrValue) -> V {
         V {
             tag: self.b.ins().iconst(I64, Value::TAG_FLOAT as i64),
-            payload: self.b.ins().bitcast(I64, MemFlags::new(), value),
+            payload: self.b.ins().bitcast(I64, MemFlagsData::new(), value),
             ty: Ty::Float,
         }
     }
@@ -879,8 +913,8 @@ impl<'a> Gen<'a> {
     /// runtime runs, so this follows every call out of native code.
     fn reload_addresses(&mut self) {
         let stack = self.b.ins().load(I64, TRUSTED, self.ctx, offset::STACK);
-        let fp_bytes = self.b.ins().imul_imm(self.f.fp, i64::from(VALUE_SIZE));
-        let base_bytes = self.b.ins().imul_imm(self.f.base, i64::from(VALUE_SIZE));
+        let fp_bytes = self.b.ins().imul_imm_s(self.f.fp, i64::from(VALUE_SIZE));
+        let base_bytes = self.b.ins().imul_imm_s(self.f.base, i64::from(VALUE_SIZE));
         let locals = self.b.ins().iadd(stack, fp_bytes);
         let operands = self.b.ins().iadd(stack, base_bytes);
         let (locals_var, operands_var) = self.address_vars();
@@ -930,7 +964,7 @@ impl<'a> Gen<'a> {
             self.b.def_var(vars.0, tag);
             self.b.def_var(vars.1, payload);
             if let Some(expected) = state.locals[slot].tag() {
-                let matches = self.b.ins().icmp_imm(IntCC::Equal, tag, expected as i64);
+                let matches = self.b.ins().icmp_imm_s(IntCC::Equal, tag, expected as i64);
                 ok = Some(match ok {
                     Some(previous) => self.b.ins().band(previous, matches),
                     None => matches,
@@ -1026,7 +1060,7 @@ impl<'a> Gen<'a> {
                 local_payloads[index] = Some(payload);
             }
             if let Some(expected) = ty.tag() {
-                let matches = self.b.ins().icmp_imm(IntCC::Equal, tag, expected as i64);
+                let matches = self.b.ins().icmp_imm_s(IntCC::Equal, tag, expected as i64);
                 ok = Some(match ok {
                     Some(previous) => self.b.ins().band(previous, matches),
                     None => matches,
@@ -1056,7 +1090,7 @@ impl<'a> Gen<'a> {
                     } else {
                         IntCC::SignedGreaterThan
                     };
-                    Some(self.b.ins().icmp_imm(cc, value, than))
+                    Some(self.b.ins().icmp_imm_s(cc, value, than))
                 }
                 (None, _) => None,
             };
@@ -1190,7 +1224,7 @@ impl<'a> Gen<'a> {
 
     /// Whether `value` has the tag `tag`, which a value of type `ty` may.
     fn has_tag(&mut self, value: V, tag: u64) -> IrValue {
-        self.b.ins().icmp_imm(IntCC::Equal, value.tag, tag as i64)
+        self.b.ins().icmp_imm_s(IntCC::Equal, value.tag, tag as i64)
     }
 
     /// Continue in a new block if `status` is zero, else go to `otherwise`.
@@ -1217,19 +1251,22 @@ impl<'a> Gen<'a> {
         key: IrValue,
         slow: Block,
     ) -> IrValue {
-        let first = self.b.ins().load(I64, TABLE, entries, layout.ptr);
-        let len = self.b.ins().load(I64, TABLE, entries, layout.len);
+        let first = self.b.ins().load(I64, table_memory(), entries, layout.ptr);
+        let len = self.b.ins().load(I64, table_memory(), entries, layout.len);
         let index = self.b.ins().ireduce(I32, key);
         let index = self.b.ins().uextend(I64, index);
         let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
         self.continue_if(in_bounds, slow);
-        let offset = self.b.ins().imul_imm(index, entry_size);
+        let offset = self.b.ins().imul_imm_s(index, entry_size);
         let entry = self.b.ins().iadd(first, offset);
-        let version = self.b.ins().uload32(TABLE, entry, arena::layout::VERSION);
-        let wanted = self.b.ins().ushr_imm(key, 32);
+        let version = self
+            .b
+            .ins()
+            .uload32(table_memory(), entry, arena::layout::VERSION);
+        let wanted = self.b.ins().ushr_imm_s(key, 32);
         let live = self.b.ins().icmp(IntCC::Equal, version, wanted);
         self.continue_if(live, slow);
-        self.b.ins().iadd_imm(entry, i64::from(value_offset))
+        self.b.ins().iadd_imm_s(entry, i64::from(value_offset))
     }
 
     /// To `slow` unless native code may change the object at `object` (as
@@ -1238,12 +1275,17 @@ impl<'a> Gen<'a> {
     /// must be changed by the runtime, which remembers it (the write
     /// barrier; see `arena::Generation`).
     fn check_writable(&mut self, object: IrValue, (_, value_offset): (i64, i32), slow: Block) {
-        let state = self
+        let state = self.b.ins().uload8(
+            I64,
+            table_memory(),
+            object,
+            arena::layout::STATE - value_offset,
+        );
+        let unchanged_old = i64::from(arena::layout::UNCHANGED_OLD);
+        let writable = self
             .b
             .ins()
-            .uload8(I64, TABLE, object, arena::layout::STATE - value_offset);
-        let unchanged_old = i64::from(arena::layout::UNCHANGED_OLD);
-        let writable = self.b.ins().icmp_imm(IntCC::NotEqual, state, unchanged_old);
+            .icmp_imm_s(IntCC::NotEqual, state, unchanged_old);
         self.continue_if(writable, slow);
     }
 
@@ -1251,14 +1293,14 @@ impl<'a> Gen<'a> {
     /// counting from the end if negative; to `slow` if out of bounds.
     fn element(&mut self, vec: IrValue, index: IrValue, slow: Block) -> IrValue {
         let layout = self.heap.expect("heap layout").values;
-        let data = self.b.ins().load(I64, HEAP, vec, layout.ptr);
-        let len = self.b.ins().load(I64, HEAP, vec, layout.len);
-        let negative = self.b.ins().icmp_imm(IntCC::SignedLessThan, index, 0);
+        let data = self.b.ins().load(I64, heap_memory(), vec, layout.ptr);
+        let len = self.b.ins().load(I64, heap_memory(), vec, layout.len);
+        let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, index, 0);
         let from_end = self.b.ins().iadd(index, len);
         let index = self.b.ins().select(negative, from_end, index);
         let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
         self.continue_if(in_bounds, slow);
-        let offset = self.b.ins().imul_imm(index, i64::from(VALUE_SIZE));
+        let offset = self.b.ins().imul_imm_s(index, i64::from(VALUE_SIZE));
         self.b.ins().iadd(data, offset)
     }
 
@@ -1272,7 +1314,7 @@ impl<'a> Gen<'a> {
         let shape = self
             .b
             .ins()
-            .load(I64, HEAP, instance, structs::layout::SHAPE);
+            .load(I64, heap_memory(), instance, structs::layout::SHAPE);
         let found = self.b.create_block();
         self.b.append_block_param(found, I64);
         let search = self.b.create_block();
@@ -1281,19 +1323,21 @@ impl<'a> Gen<'a> {
         let cached_shape = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_SHAPE);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_SHAPE);
         let cached_name = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_NAME);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_NAME);
         let same_shape = self.b.ins().icmp(IntCC::Equal, shape, cached_shape);
         let same_name = self.b.ins().icmp(IntCC::Equal, name, cached_name);
         let hit = self.b.ins().band(same_shape, same_name);
         let cached_slot = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_SLOT);
-        self.b.ins().brif(hit, found, &[cached_slot], search, &[]);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_SLOT);
+        self.b
+            .ins()
+            .brif(hit, found, &block_args([cached_slot]), search, &[]);
 
         // Otherwise search the shape's names, out of line: this runs once
         // per shape the access sees, and inline it costs compile time.
@@ -1307,8 +1351,10 @@ impl<'a> Gen<'a> {
         let has_field = self
             .b
             .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, slot, 0);
-        self.b.ins().brif(has_field, found, &[slot], slow, &[]);
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, slot, 0);
+        self.b
+            .ins()
+            .brif(has_field, found, &block_args([slot]), slow, &[]);
 
         // The value at the slot: the shape says the instance has it.
         self.b.switch_to_block(found);
@@ -1316,9 +1362,12 @@ impl<'a> Gen<'a> {
         let values = self
             .b
             .ins()
-            .iadd_imm(instance, i64::from(structs::layout::VALUES));
-        let data = self.b.ins().load(I64, HEAP, values, layout.values.ptr);
-        let value_offset = self.b.ins().imul_imm(slot, i64::from(VALUE_SIZE));
+            .iadd_imm_s(instance, i64::from(structs::layout::VALUES));
+        let data = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), values, layout.values.ptr);
+        let value_offset = self.b.ins().imul_imm_s(slot, i64::from(VALUE_SIZE));
         self.b.ins().iadd(data, value_offset)
     }
 
@@ -1326,7 +1375,10 @@ impl<'a> Gen<'a> {
     /// to `slow` if none.
     fn instance(&mut self, instance: V, slow: Block) -> IrValue {
         let layout = self.heap.expect("heap layout");
-        let arena = self.b.ins().load(I64, TABLE, self.ctx, offset::INSTANCES);
+        let arena = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::INSTANCES);
         self.arena_object(
             arena,
             layout.instances,
@@ -1339,8 +1391,8 @@ impl<'a> Gen<'a> {
     /// The value of a field or element at `address`.
     fn load_heap_value(&mut self, address: IrValue) -> (IrValue, IrValue) {
         (
-            self.b.ins().load(I64, HEAP, address, 0),
-            self.b.ins().load(I64, HEAP, address, 8),
+            self.b.ins().load(I64, heap_memory(), address, 0),
+            self.b.ins().load(I64, heap_memory(), address, 8),
         )
     }
 
@@ -1352,8 +1404,8 @@ impl<'a> Gen<'a> {
     }
 
     fn store_value_at(&mut self, address: IrValue, value: V) {
-        self.b.ins().store(HEAP, value.tag, address, 0);
-        self.b.ins().store(HEAP, value.payload, address, 8);
+        self.b.ins().store(heap_memory(), value.tag, address, 0);
+        self.b.ins().store(heap_memory(), value.payload, address, 8);
     }
 
     /// A block taking a value, and the value it takes.
@@ -1392,8 +1444,14 @@ impl<'a> Gen<'a> {
             ok = self.b.ins().band(ok, is_int);
         }
         self.continue_if(ok, slow);
-        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
-        let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
+        let lists = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::LISTS);
+        let tuples = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::TUPLES);
         let arena = self.b.ins().select(is_list, lists, tuples);
         let items = self.arena_object(
             arena,
@@ -1404,11 +1462,13 @@ impl<'a> Gen<'a> {
         );
         let element = self.element(items, index.payload, slow);
         let (tag, payload) = self.load_heap_value(element);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
 
         self.b.switch_to_block(slow);
         let value = self.call_helper_out(Helper::Index, ip, 0, &[object, index]);
-        self.b.ins().jump(merge, &[value.tag, value.payload]);
+        self.b
+            .ins()
+            .jump(merge, &block_args([value.tag, value.payload]));
 
         self.b.switch_to_block(merge);
         self.block_value(merge)
@@ -1436,7 +1496,10 @@ impl<'a> Gen<'a> {
             self.b.ins().brif(ok, list, &[], not_list, &[]);
 
             self.b.switch_to_block(list);
-            let arena = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+            let arena = self
+                .b
+                .ins()
+                .load(I64, table_memory(), self.ctx, offset::LISTS);
             let items = self.arena_object(
                 arena,
                 layout.sequences,
@@ -1497,21 +1560,27 @@ impl<'a> Gen<'a> {
         let shape = self
             .b
             .ins()
-            .load(I64, HEAP, instance, structs::layout::SHAPE);
+            .load(I64, heap_memory(), instance, structs::layout::SHAPE);
         let from = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_FROM);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_ADD_FROM);
         let added = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_NAME);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_ADD_NAME);
         let values = self
             .b
             .ins()
-            .iadd_imm(instance, i64::from(structs::layout::VALUES));
-        let len = self.b.ins().load(I64, HEAP, values, layout.values.len);
-        let capacity = self.b.ins().load(I64, HEAP, values, layout.values.cap);
+            .iadd_imm_s(instance, i64::from(structs::layout::VALUES));
+        let len = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), values, layout.values.len);
+        let capacity = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), values, layout.values.cap);
         let same_shape = self.b.ins().icmp(IntCC::Equal, shape, from);
         let same_name = self.b.ins().icmp(IntCC::Equal, name.payload, added);
         let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
@@ -1521,19 +1590,24 @@ impl<'a> Gen<'a> {
 
         // The instance's shape has the field's slot next: it is `len`.
         self.b.switch_to_block(in_place);
-        let data = self.b.ins().load(I64, HEAP, values, layout.values.ptr);
-        let offset = self.b.ins().imul_imm(len, i64::from(VALUE_SIZE));
+        let data = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), values, layout.values.ptr);
+        let offset = self.b.ins().imul_imm_s(len, i64::from(VALUE_SIZE));
         let slot = self.b.ins().iadd(data, offset);
         self.store_value_at(slot, value);
-        let grown = self.b.ins().iadd_imm(len, 1);
-        self.b.ins().store(HEAP, grown, values, layout.values.len);
+        let grown = self.b.ins().iadd_imm_s(len, 1);
+        self.b
+            .ins()
+            .store(heap_memory(), grown, values, layout.values.len);
         let to = self
             .b
             .ins()
-            .load(I64, CACHE, cache, offset::FIELD_CACHE_ADD_TO);
+            .load(I64, cache_memory(), cache, offset::FIELD_CACHE_ADD_TO);
         self.b
             .ins()
-            .store(HEAP, to, instance, structs::layout::SHAPE);
+            .store(heap_memory(), to, instance, structs::layout::SHAPE);
         self.b.ins().jump(done, &[]);
 
         self.b.switch_to_block(through_helper);
@@ -1564,11 +1638,13 @@ impl<'a> Gen<'a> {
         let instance = self.instance(object, slow);
         let field = self.field(ip, instance, member.payload, slow);
         let (tag, payload) = self.load_heap_value(field);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
 
         self.b.switch_to_block(slow);
         let value = self.call_helper_out(Helper::GetMember, ip, 0, &[object, member]);
-        self.b.ins().jump(merge, &[value.tag, value.payload]);
+        self.b
+            .ins()
+            .jump(merge, &block_args([value.tag, value.payload]));
 
         self.b.switch_to_block(merge);
         self.block_value(merge)
@@ -1631,10 +1707,10 @@ impl<'a> Gen<'a> {
                 let callee = self.global_value(ip, index);
                 global = Some(callee);
                 let is_function = self.has_tag(callee, Value::TAG_FUNCTION);
-                let same = self
-                    .b
-                    .ins()
-                    .icmp_imm(IntCC::Equal, callee.payload, inlinee.key as i64);
+                let same =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, callee.payload, inlinee.key as i64);
                 self.b.ins().band(is_function, same)
             }
             (_, CallKind::Static) => {
@@ -1643,7 +1719,7 @@ impl<'a> Gen<'a> {
                 let same =
                     self.b
                         .ins()
-                        .icmp_imm(IntCC::Equal, receiver.payload, inlinee.key as i64);
+                        .icmp_imm_s(IntCC::Equal, receiver.payload, inlinee.key as i64);
                 self.b.ins().band(is_def, same)
             }
             _ => {
@@ -1655,7 +1731,9 @@ impl<'a> Gen<'a> {
                     .b
                     .ins()
                     .load(I64, TRUSTED, instance, structs::layout::DEFINITION);
-                self.b.ins().icmp_imm(IntCC::Equal, def, inlinee.key as i64)
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, def, inlinee.key as i64)
             }
         };
         let pending_len = self
@@ -1679,8 +1757,14 @@ impl<'a> Gen<'a> {
             .map(|index| self.operand_at(ip, index))
             .collect();
         let returned = self.value_block();
-        let fp = self.b.ins().iadd_imm(self.f.base, plan.frame_start as i64);
-        let stack_pointer = self.b.ins().iadd_imm(self.f.base, plan.result_index as i64);
+        let fp = self
+            .b
+            .ins()
+            .iadd_imm_s(self.f.base, plan.frame_start as i64);
+        let stack_pointer = self
+            .b
+            .ins()
+            .iadd_imm_s(self.f.base, plan.result_index as i64);
         let code = &inlinee.code;
         let field_caches =
             self.field_caches + plan.field_caches as i64 * i64::from(offset::FIELD_CACHE_SIZE);
@@ -1693,7 +1777,7 @@ impl<'a> Gen<'a> {
             self.plan_vars[index],
         );
         frame.fp = fp;
-        frame.base = self.b.ins().iadd_imm(fp, code.frame_size() as i64);
+        frame.base = self.b.ins().iadd_imm_s(fp, code.frame_size() as i64);
         frame.inlined = Some(Inlined {
             call_ip: ip,
             returned,
@@ -1755,7 +1839,7 @@ impl<'a> Gen<'a> {
             let record_offset = self
                 .b
                 .ins()
-                .imul_imm(pending_len, i64::from(offset::PENDING_SIZE));
+                .imul_imm_s(pending_len, i64::from(offset::PENDING_SIZE));
             let record = self.b.ins().iadd(pending, record_offset);
             let function = self.b.ins().iconst(I64, inlined.function as i64);
             let return_ip = self.b.ins().iconst(I64, inlined.call_ip as i64 + 1);
@@ -1767,7 +1851,7 @@ impl<'a> Gen<'a> {
             ] {
                 self.b.ins().store(TRUSTED, value, record, field);
             }
-            let pushed = self.b.ins().iadd_imm(pending_len, 1);
+            let pushed = self.b.ins().iadd_imm_s(pending_len, 1);
             self.b
                 .ins()
                 .store(TRUSTED, pushed, self.ctx, offset::PENDING_LEN);
@@ -1897,7 +1981,7 @@ impl<'a> Gen<'a> {
             let is_int = self
                 .b
                 .ins()
-                .icmp_imm(IntCC::Equal, value.tag, Value::TAG_INT as i64);
+                .icmp_imm_s(IntCC::Equal, value.tag, Value::TAG_INT as i64);
             self.exit_unless(ip, is_int);
         }
         V {
@@ -1934,9 +2018,9 @@ impl<'a> Gen<'a> {
             }
             BinaryOp::Divide => {
                 // Division by zero and `i64::MIN / -1` fail.
-                let zero = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
-                let min = self.b.ins().icmp_imm(IntCC::Equal, a, i64::MIN);
-                let minus_one = self.b.ins().icmp_imm(IntCC::Equal, b, -1);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                let min = self.b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
+                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                 let overflow = self.b.ins().band(min, minus_one);
                 let bad = self.b.ins().bor(zero, overflow);
                 let next = self.b.create_block();
@@ -1946,12 +2030,12 @@ impl<'a> Gen<'a> {
                 self.int(quotient)
             }
             BinaryOp::Modulo => {
-                let zero = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
                 let next = self.b.create_block();
                 self.b.ins().brif(zero, fail, &[], next, &[]);
                 self.b.switch_to_block(next);
                 // `x % -1` is 0, which `x % 1` gives without overflowing.
-                let minus_one = self.b.ins().icmp_imm(IntCC::Equal, b, -1);
+                let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
                 let one = self.b.ins().iconst(I64, 1);
                 let divisor = self.b.ins().select(minus_one, one, b);
                 let remainder = self.b.ins().srem(a, divisor);
@@ -1972,7 +2056,7 @@ impl<'a> Gen<'a> {
             BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
                 // A count outside 0..64 fails (a negative one is an error;
                 // a large one is rare), as does a left shift that loses bits.
-                let in_range = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, b, 64);
+                let in_range = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, b, 64);
                 let next = self.b.create_block();
                 self.b.ins().brif(in_range, next, &[], fail, &[]);
                 self.b.switch_to_block(next);
@@ -2004,11 +2088,17 @@ impl<'a> Gen<'a> {
     fn as_f64(&mut self, value: V) -> IrValue {
         match value.ty {
             Ty::Int => self.b.ins().fcvt_from_sint(F64, value.payload),
-            Ty::Float => self.b.ins().bitcast(F64, MemFlags::new(), value.payload),
+            Ty::Float => self
+                .b
+                .ins()
+                .bitcast(F64, MemFlagsData::new(), value.payload),
             _ => {
                 let is_int = self.has_tag(value, Value::TAG_INT);
                 let converted = self.b.ins().fcvt_from_sint(F64, value.payload);
-                let float = self.b.ins().bitcast(F64, MemFlags::new(), value.payload);
+                let float = self
+                    .b
+                    .ins()
+                    .bitcast(F64, MemFlagsData::new(), value.payload);
                 self.b.ins().select(is_int, converted, float)
             }
         }
@@ -2124,7 +2214,9 @@ impl<'a> Gen<'a> {
             let result = self
                 .int_binary(op, a.payload, b.payload, slow)
                 .expect("checked above");
-            self.b.ins().jump(merge, &[result.tag, result.payload]);
+            self.b
+                .ins()
+                .jump(merge, &block_args([result.tag, result.payload]));
             Some(not_ints)
         } else {
             None
@@ -2136,14 +2228,18 @@ impl<'a> Gen<'a> {
             let float = self.when_mixed_numbers(a, b, slow);
             self.b.switch_to_block(float);
             let result = self.float_binary(op, a, b).expect("checked above");
-            self.b.ins().jump(merge, &[result.tag, result.payload]);
+            self.b
+                .ins()
+                .jump(merge, &block_args([result.tag, result.payload]));
         } else {
             self.b.ins().jump(slow, &[]);
         }
 
         self.b.switch_to_block(slow);
         let result = self.binary_slow(ip, op, a, b);
-        self.b.ins().jump(merge, &[result.tag, result.payload]);
+        self.b
+            .ins()
+            .jump(merge, &block_args([result.tag, result.payload]));
 
         self.b.switch_to_block(merge);
         V {
@@ -2171,7 +2267,9 @@ impl<'a> Gen<'a> {
 
         self.b.switch_to_block(other);
         let result = self.call_helper_out(Helper::Binary, ip, binary_op_code(op), &[a, b]);
-        self.b.ins().jump(merge, &[result.tag, result.payload]);
+        self.b
+            .ins()
+            .jump(merge, &block_args([result.tag, result.payload]));
 
         // The method's frame starts where the operands were.
         self.b.switch_to_block(instance);
@@ -2182,9 +2280,9 @@ impl<'a> Gen<'a> {
         let args = self
             .b
             .ins()
-            .iadd_imm(operands, start as i64 * i64::from(VALUE_SIZE));
+            .iadd_imm_s(operands, start as i64 * i64::from(VALUE_SIZE));
         self.store_value_at(args, a);
-        let second = self.b.ins().iadd_imm(args, i64::from(VALUE_SIZE));
+        let second = self.b.ins().iadd_imm_s(args, i64::from(VALUE_SIZE));
         self.store_value_at(second, b);
 
         let slow = self.b.create_block();
@@ -2201,12 +2299,12 @@ impl<'a> Gen<'a> {
         let same_kind = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, kind, CallKind::Instance as i64);
+            .icmp_imm_s(IntCC::Equal, kind, CallKind::Instance as i64);
         let hit = self.b.ins().band(same_def, same_kind);
         self.b.ins().brif(hit, try_direct, &[], slow, &[]);
 
         self.b.switch_to_block(try_direct);
-        let frame_start = self.b.ins().iadd_imm(self.f.base, start as i64);
+        let frame_start = self.b.ins().iadd_imm_s(self.f.base, start as i64);
         let frame = CalleeFrame {
             args_start: frame_start,
             stack_pointer: frame_start,
@@ -2215,7 +2313,7 @@ impl<'a> Gen<'a> {
         self.direct_call_at(ip, cache, frame, slow, merge);
 
         self.b.switch_to_block(slow);
-        let exit_base = self.b.ins().iadd_imm(self.f.base, start as i64);
+        let exit_base = self.b.ins().iadd_imm_s(self.f.base, start as i64);
         self.b
             .ins()
             .store(TRUSTED, exit_base, self.ctx, offset::EXIT_BASE);
@@ -2245,7 +2343,7 @@ impl<'a> Gen<'a> {
             && a.ty == Ty::Int
             && self.f.an.state(ip).bounded(slot, step > 0)
         {
-            let stepped = self.b.ins().iadd_imm(a.payload, step);
+            let stepped = self.b.ins().iadd_imm_s(a.payload, step);
             return self.int(stepped);
         }
         let b = self.constant(constant);
@@ -2258,7 +2356,7 @@ impl<'a> Gen<'a> {
             (value.ty != Ty::Int).then(|| {
                 this.b
                     .ins()
-                    .icmp_imm(IntCC::Equal, value.tag, Value::TAG_INT as i64)
+                    .icmp_imm_s(IntCC::Equal, value.tag, Value::TAG_INT as i64)
             })
         };
         match (is_int(self, a), is_int(self, b)) {
@@ -2299,7 +2397,7 @@ impl<'a> Gen<'a> {
             self.b.ins().brif(both_int, ints, &[], not_ints, &[]);
             self.b.switch_to_block(ints);
             let holds = self.b.ins().icmp(int_cc(op), a.payload, b.payload);
-            self.b.ins().jump(merge, &[holds]);
+            self.b.ins().jump(merge, &block_args([holds]));
             Some(not_ints)
         } else {
             None
@@ -2313,14 +2411,14 @@ impl<'a> Gen<'a> {
             let x = self.as_f64(a);
             let y = self.as_f64(b);
             let holds = self.b.ins().fcmp(cc, x, y);
-            self.b.ins().jump(merge, &[holds]);
+            self.b.ins().jump(merge, &block_args([holds]));
         } else {
             self.b.ins().jump(slow, &[]);
         }
 
         self.b.switch_to_block(slow);
         let holds = self.compare_helper(ip, op, a, b);
-        self.b.ins().jump(merge, &[holds]);
+        self.b.ins().jump(merge, &block_args([holds]));
 
         self.b.switch_to_block(merge);
         self.b.block_params(merge)[0]
@@ -2359,12 +2457,15 @@ impl<'a> Gen<'a> {
 
         self.b.switch_to_block(fast);
         let cc = if equal { IntCC::Equal } else { IntCC::NotEqual };
-        let holds = self.b.ins().icmp_imm(cc, other.tag, Value::TAG_VOID as i64);
-        self.b.ins().jump(merge, &[holds]);
+        let holds = self
+            .b
+            .ins()
+            .icmp_imm_s(cc, other.tag, Value::TAG_VOID as i64);
+        self.b.ins().jump(merge, &block_args([holds]));
 
         self.b.switch_to_block(slow);
         let holds = self.compare_helper(ip, op, a, b);
-        self.b.ins().jump(merge, &[holds]);
+        self.b.ins().jump(merge, &block_args([holds]));
 
         self.b.switch_to_block(merge);
         Some(self.b.block_params(merge)[0])
@@ -2377,7 +2478,10 @@ impl<'a> Gen<'a> {
 
     /// The `i8` answer of a helper returning 0, 1, or 2 on failure.
     fn decided(&mut self, ip: usize, status: IrValue) -> IrValue {
-        let failed = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, status, 1);
+        let failed = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, status, 1);
         let exit = self.exit(ip);
         let next = self.b.create_block();
         self.b.ins().brif(failed, exit, &[], next, &[]);
@@ -2388,7 +2492,7 @@ impl<'a> Gen<'a> {
     /// Whether `value` is truthy (`i8`).
     fn truthy(&mut self, ip: usize, value: V) -> IrValue {
         match value.ty {
-            Ty::Bool => self.b.ins().icmp_imm(IntCC::NotEqual, value.payload, 0),
+            Ty::Bool => self.b.ins().icmp_imm_s(IntCC::NotEqual, value.payload, 0),
             Ty::Any | Ty::Bottom => {
                 let fast = self.b.create_block();
                 let slow = self.b.create_block();
@@ -2397,17 +2501,17 @@ impl<'a> Gen<'a> {
                 let is_bool =
                     self.b
                         .ins()
-                        .icmp_imm(IntCC::Equal, value.tag, Value::TAG_BOOL as i64);
+                        .icmp_imm_s(IntCC::Equal, value.tag, Value::TAG_BOOL as i64);
                 self.b.ins().brif(is_bool, fast, &[], slow, &[]);
 
                 self.b.switch_to_block(fast);
-                let truthy = self.b.ins().icmp_imm(IntCC::NotEqual, value.payload, 0);
-                self.b.ins().jump(merge, &[truthy]);
+                let truthy = self.b.ins().icmp_imm_s(IntCC::NotEqual, value.payload, 0);
+                self.b.ins().jump(merge, &block_args([truthy]));
 
                 self.b.switch_to_block(slow);
                 let status = self.call_helper(Helper::Truthy, ip, 0, &[value]);
                 let truthy = self.decided(ip, status);
-                self.b.ins().jump(merge, &[truthy]);
+                self.b.ins().jump(merge, &block_args([truthy]));
 
                 self.b.switch_to_block(merge);
                 self.b.block_params(merge)[0]
@@ -2462,7 +2566,7 @@ impl<'a> Gen<'a> {
             None => self.push(index),
         }
         // `current < end <= i64::MAX`: this cannot overflow.
-        let next = self.b.ins().iadd_imm(current.payload, 1);
+        let next = self.b.ins().iadd_imm_s(current.payload, 1);
         let next = self.int(next);
         self.write_vars(self.local_vars(counter as usize), next);
         let body = self.target(ip, body_target);
@@ -2543,7 +2647,7 @@ impl<'a> Gen<'a> {
                     let stepped = self
                         .b
                         .ins()
-                        .iadd_imm(value.payload, if up { 1 } else { -1 });
+                        .iadd_imm_s(value.payload, if up { 1 } else { -1 });
                     self.int(stepped)
                 } else {
                     let op = if up {
@@ -2630,7 +2734,10 @@ impl<'a> Gen<'a> {
                 self.b.ins().brif(status, other, &[], item, &[]);
 
                 self.b.switch_to_block(other);
-                let failed = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, status, 1);
+                let failed = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThan, status, 1);
                 let exit_block = self.exit(ip);
                 self.b.ins().brif(failed, exit_block, &[], done, &[]);
 
@@ -2638,7 +2745,7 @@ impl<'a> Gen<'a> {
                 let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
                 let tag = self.b.ins().load(I64, TRUSTED, out, 0);
                 let payload = self.b.ins().load(I64, TRUSTED, out, 8);
-                self.b.ins().jump(got, &[tag, payload]);
+                self.b.ins().jump(got, &block_args([tag, payload]));
 
                 self.b.switch_to_block(got);
                 let value = V {
@@ -2692,13 +2799,16 @@ impl<'a> Gen<'a> {
                 let a = self.operand(ip, 0);
                 let result = match a.ty {
                     Ty::Int => {
-                        let min = self.b.ins().icmp_imm(IntCC::NotEqual, a.payload, i64::MIN);
+                        let min = self
+                            .b
+                            .ins()
+                            .icmp_imm_s(IntCC::NotEqual, a.payload, i64::MIN);
                         self.exit_unless(ip, min);
                         let negated = self.b.ins().ineg(a.payload);
                         self.int(negated)
                     }
                     Ty::Float => {
-                        let flipped = self.b.ins().bxor_imm(a.payload, i64::MIN);
+                        let flipped = self.b.ins().bxor_imm_s(a.payload, i64::MIN);
                         V {
                             payload: flipped,
                             ..a
@@ -2721,7 +2831,7 @@ impl<'a> Gen<'a> {
             Opcode::Not => {
                 let a = self.operand(ip, 0);
                 let truthy = self.truthy(ip, a);
-                let negated = self.b.ins().bxor_imm(truthy, 1);
+                let negated = self.b.ins().bxor_imm_s(truthy, 1);
                 let result = self.boolean(negated);
                 self.f.depth -= 1;
                 self.push(result);
@@ -2927,7 +3037,7 @@ impl<'a> Gen<'a> {
         let is_function =
             self.b
                 .ins()
-                .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
+                .icmp_imm_s(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
         let same = self.b.ins().icmp(IntCC::Equal, callee.payload, key);
         let hit = self.b.ins().band(is_function, same);
         let not_cached = self.b.create_block();
@@ -2941,10 +3051,10 @@ impl<'a> Gen<'a> {
         // call machinery.
         self.b.switch_to_block(not_cached);
         let construct = self.b.create_block();
-        let is_def = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_STRUCT_DEF as i64);
+        let is_def =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, callee.tag, Value::TAG_STRUCT_DEF as i64);
         self.b.ins().brif(is_def, construct, &[], slow, &[]);
 
         self.b.switch_to_block(construct);
@@ -2954,18 +3064,18 @@ impl<'a> Gen<'a> {
         let args = self
             .b
             .ins()
-            .iadd_imm(operands, args_offset * i64::from(VALUE_SIZE));
+            .iadd_imm_s(operands, args_offset * i64::from(VALUE_SIZE));
         let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
         let status = self.call_helper_with(Helper::Construct, ip, argc, [def, args, out]);
         let made = self.b.create_block();
         self.b.ins().brif(status, slow, &[], made, &[]);
         self.b.switch_to_block(made);
         let (tag, payload) = self.load_value(out);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
 
         // Through the runtime, with the arguments on top of the stack.
         self.b.switch_to_block(slow);
-        let len = self.b.ins().iadd_imm(self.f.base, (depth - above) as i64);
+        let len = self.b.ins().iadd_imm_s(self.f.base, (depth - above) as i64);
         self.b
             .ins()
             .store(TRUSTED, len, self.ctx, offset::EXIT_BASE);
@@ -3004,7 +3114,7 @@ impl<'a> Gen<'a> {
         let items = self
             .b
             .ins()
-            .iadd_imm(operands, first as i64 * i64::from(VALUE_SIZE));
+            .iadd_imm_s(operands, first as i64 * i64::from(VALUE_SIZE));
         let unused = self.b.ins().stack_addr(I64, self.scratch[1], 0);
         let out = self.b.ins().stack_addr(I64, self.scratch[2], 0);
         let status = self.call_helper_with(helper, ip, immediate, [items, unused, out]);
@@ -3033,7 +3143,7 @@ impl<'a> Gen<'a> {
             self.b.ins().jump(generic, &[]);
         }
         self.b.switch_to_block(generic);
-        let deep = self.b.ins().icmp_imm(
+        let deep = self.b.ins().icmp_imm_s(
             IntCC::UnsignedGreaterThan,
             self.f.base,
             TAIL_CALL_STACK_LIMIT as i64,
@@ -3063,7 +3173,7 @@ impl<'a> Gen<'a> {
         let is_function =
             self.b
                 .ins()
-                .icmp_imm(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
+                .icmp_imm_s(IntCC::Equal, callee.tag, Value::TAG_FUNCTION as i64);
         let same = self.b.ins().icmp(IntCC::Equal, callee.payload, key);
         let hit = self.b.ins().band(is_function, same);
         let same_globals = self.same_globals(cache);
@@ -3081,7 +3191,7 @@ impl<'a> Gen<'a> {
             argc as u32,
             [callee_slot, cache, code],
         );
-        let reusable = self.b.ins().icmp_imm(IntCC::Equal, status, 0);
+        let reusable = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
         let same_globals = self.same_globals(cache);
         let reusable = self.b.ins().band(reusable, same_globals);
         self.b.ins().brif(reusable, fast, &[], generic, &[]);
@@ -3100,7 +3210,7 @@ impl<'a> Gen<'a> {
             let matches = self
                 .b
                 .ins()
-                .icmp_imm(IntCC::Equal, arg.tag, expected as i64);
+                .icmp_imm_s(IntCC::Equal, arg.tag, expected as i64);
             ok = Some(match ok {
                 Some(previous) => self.b.ins().band(previous, matches),
                 None => matches,
@@ -3142,8 +3252,8 @@ impl<'a> Gen<'a> {
         slow: Block,
         merge: Block,
     ) {
-        let args_start = self.b.ins().iadd_imm(self.f.base, args_offset);
-        let stack_pointer = self.b.ins().iadd_imm(self.f.base, stack_pointer_offset);
+        let args_start = self.b.ins().iadd_imm_s(self.f.base, args_offset);
+        let stack_pointer = self.b.ins().iadd_imm_s(self.f.base, stack_pointer_offset);
         let frame = CalleeFrame {
             args_start,
             stack_pointer,
@@ -3209,7 +3319,7 @@ impl<'a> Gen<'a> {
         let record_offset = self
             .b
             .ins()
-            .imul_imm(pending_len, i64::from(offset::PENDING_SIZE));
+            .imul_imm_s(pending_len, i64::from(offset::PENDING_SIZE));
         let record = self.b.ins().iadd(pending, record_offset);
         let function = self
             .b
@@ -3234,7 +3344,7 @@ impl<'a> Gen<'a> {
             record,
             offset::PENDING_STACK_POINTER,
         );
-        let pushed = self.b.ins().iadd_imm(pending_len, 1);
+        let pushed = self.b.ins().iadd_imm_s(pending_len, 1);
         self.b
             .ins()
             .store(TRUSTED, pushed, self.ctx, offset::PENDING_LEN);
@@ -3259,7 +3369,7 @@ impl<'a> Gen<'a> {
         let is_return = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, status, Status::Return as i64);
+            .icmp_imm_s(IntCC::Equal, status, Status::Return as i64);
         self.b
             .ins()
             .brif(is_return, returned, &[], not_returned, &[]);
@@ -3289,16 +3399,16 @@ impl<'a> Gen<'a> {
             .b
             .ins()
             .load(I64, TRUSTED, self.ctx, offset::RESULT + 8);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
 
         // The callee's arguments did not have the types it was compiled
         // for (nothing ran): call it through the runtime. Anything else
         // stops every native frame.
         self.b.switch_to_block(not_returned);
-        let guard_failed = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, status, Status::GuardFailed as i64);
+        let guard_failed =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, status, Status::GuardFailed as i64);
         self.b
             .ins()
             .brif(guard_failed, retry_slowly, &[], propagate, &[]);
@@ -3311,7 +3421,7 @@ impl<'a> Gen<'a> {
         let exited = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, status, Status::Exit as i64);
+            .icmp_imm_s(IntCC::Equal, status, Status::Exit as i64);
         let unwind = self.b.ins().iconst(I32, Status::Unwind as i64);
         let outward = self.b.ins().select(exited, unwind, status);
         self.b.ins().return_(&[outward]);
@@ -3358,17 +3468,19 @@ impl<'a> Gen<'a> {
         let is_def =
             self.b
                 .ins()
-                .icmp_imm(IntCC::Equal, receiver.tag, Value::TAG_STRUCT_DEF as i64);
+                .icmp_imm_s(IntCC::Equal, receiver.tag, Value::TAG_STRUCT_DEF as i64);
         self.b.ins().brif(is_def, static_call, &[], not_static, &[]);
         self.b.switch_to_block(static_call);
         let kind = self.b.ins().iconst(I64, CallKind::Static as i64);
-        self.b.ins().jump(compare, &[receiver.payload, kind]);
+        self.b
+            .ins()
+            .jump(compare, &block_args([receiver.payload, kind]));
 
         self.b.switch_to_block(not_static);
         let is_instance =
             self.b
                 .ins()
-                .icmp_imm(IntCC::Equal, receiver.tag, Value::TAG_STRUCT_INST as i64);
+                .icmp_imm_s(IntCC::Equal, receiver.tag, Value::TAG_STRUCT_INST as i64);
         let builtin = self.b.create_block();
         let other = match self.heap {
             Some(_) => self.b.create_block(),
@@ -3385,7 +3497,7 @@ impl<'a> Gen<'a> {
             let is_module =
                 self.b
                     .ins()
-                    .icmp_imm(IntCC::Equal, receiver.tag, Value::TAG_MODULE as i64);
+                    .icmp_imm_s(IntCC::Equal, receiver.tag, Value::TAG_MODULE as i64);
             self.continue_if(is_module, builtin);
             let key = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KEY);
             let cached_kind = self.b.ins().load(I64, TRUSTED, cache, offset::CACHE_KIND);
@@ -3393,7 +3505,7 @@ impl<'a> Gen<'a> {
             let is_member =
                 self.b
                     .ins()
-                    .icmp_imm(IntCC::Equal, cached_kind, CallKind::Module as i64);
+                    .icmp_imm_s(IntCC::Equal, cached_kind, CallKind::Module as i64);
             let hit = self.b.ins().band(same_module, is_member);
             self.continue_if(hit, builtin);
             let values = self
@@ -3404,7 +3516,10 @@ impl<'a> Gen<'a> {
                 .b
                 .ins()
                 .load(I64, TRUSTED, cache, offset::CACHE_MEMBER_SLOT);
-            let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+            let lists = self
+                .b
+                .ins()
+                .load(I64, table_memory(), self.ctx, offset::LISTS);
             let items = self.arena_object(
                 lists,
                 layout.sequences,
@@ -3413,24 +3528,24 @@ impl<'a> Gen<'a> {
                 builtin,
             );
             let address = self.element(items, slot, builtin);
-            let tag = self.b.ins().load(I64, HEAP, address, 0);
-            let payload = self.b.ins().load(I64, HEAP, address, 8);
+            let tag = self.b.ins().load(I64, heap_memory(), address, 0);
+            let payload = self.b.ins().load(I64, heap_memory(), address, 8);
             let function = self
                 .b
                 .ins()
                 .load(I64, TRUSTED, cache, offset::CACHE_MEMBER_FUNCTION);
-            let is_function = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, tag, Value::TAG_FUNCTION as i64);
+            let is_function =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, tag, Value::TAG_FUNCTION as i64);
             let same_function = self.b.ins().icmp(IntCC::Equal, payload, function);
             let same = self.b.ins().band(is_function, same_function);
             self.continue_if(same, builtin);
             // The module goes when it returns, as a definition does.
             let object_offset = (depth - argc_slots - 1) as i64;
             let frame = CalleeFrame {
-                args_start: self.b.ins().iadd_imm(self.f.base, object_offset + 1),
-                stack_pointer: self.b.ins().iadd_imm(self.f.base, object_offset),
+                args_start: self.b.ins().iadd_imm_s(self.f.base, object_offset + 1),
+                stack_pointer: self.b.ins().iadd_imm_s(self.f.base, object_offset),
                 result_slot: None,
             };
             self.direct_call_at(ip, cache, frame, slow, merge);
@@ -3439,7 +3554,7 @@ impl<'a> Gen<'a> {
         // A list's, string's or dict's method runs no program code: no frames.
         self.b.switch_to_block(builtin);
         let operands = self.operands();
-        let object = self.b.ins().iadd_imm(
+        let object = self.b.ins().iadd_imm_s(
             operands,
             (depth - argc_slots - 1) as i64 * i64::from(VALUE_SIZE),
         );
@@ -3450,9 +3565,9 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(done);
         let tag = self.b.ins().load(I64, TRUSTED, out, 0);
         let payload = self.b.ins().load(I64, TRUSTED, out, 8);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
         self.b.switch_to_block(not_done);
-        let other = self.b.ins().icmp_imm(IntCC::Equal, status, 1);
+        let other = self.b.ins().icmp_imm_s(IntCC::Equal, status, 1);
         let exit = self.exit(ip);
         self.b.ins().brif(other, slow, &[], exit, &[]);
 
@@ -3479,7 +3594,7 @@ impl<'a> Gen<'a> {
             }
         };
         let kind = self.b.ins().iconst(I64, CallKind::Instance as i64);
-        self.b.ins().jump(compare, &[def, kind]);
+        self.b.ins().jump(compare, &block_args([def, kind]));
 
         // Is it the method the cache holds?
         self.b.switch_to_block(compare);
@@ -3502,9 +3617,9 @@ impl<'a> Gen<'a> {
         let is_instance = self
             .b
             .ins()
-            .icmp_imm(IntCC::Equal, kind, CallKind::Instance as i64);
-        let args = self.b.ins().iadd_imm(self.f.base, object_offset + 1);
-        let object = self.b.ins().iadd_imm(self.f.base, object_offset);
+            .icmp_imm_s(IntCC::Equal, kind, CallKind::Instance as i64);
+        let args = self.b.ins().iadd_imm_s(self.f.base, object_offset + 1);
+        let object = self.b.ins().iadd_imm_s(self.f.base, object_offset);
         let args_start = self.b.ins().select(is_instance, object, args);
         let frame = CalleeFrame {
             args_start,
@@ -3515,7 +3630,7 @@ impl<'a> Gen<'a> {
 
         // Through the runtime.
         self.b.switch_to_block(slow);
-        let len = self.b.ins().iadd_imm(self.f.base, depth as i64);
+        let len = self.b.ins().iadd_imm_s(self.f.base, depth as i64);
         self.b
             .ins()
             .store(TRUSTED, len, self.ctx, offset::EXIT_BASE);
@@ -3545,13 +3660,19 @@ impl<'a> Gen<'a> {
     ) {
         let layout = self.heap.expect("heap layout");
         let is_list = self.has_tag(receiver, Value::TAG_LIST);
-        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+        let lists = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::LISTS);
         match method {
             ListMethod::Len => {
                 let is_tuple = self.has_tag(receiver, Value::TAG_TUPLE);
                 let sequence = self.b.ins().bor(is_list, is_tuple);
                 self.continue_if(sequence, generic);
-                let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
+                let tuples = self
+                    .b
+                    .ins()
+                    .load(I64, table_memory(), self.ctx, offset::TUPLES);
                 let arena = self.b.ins().select(is_list, lists, tuples);
                 let items = self.arena_object(
                     arena,
@@ -3560,9 +3681,12 @@ impl<'a> Gen<'a> {
                     receiver.payload,
                     generic,
                 );
-                let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
+                let len = self
+                    .b
+                    .ins()
+                    .load(I64, heap_memory(), items, layout.values.len);
                 let tag = self.b.ins().iconst(I64, Value::TAG_INT as i64);
-                self.b.ins().jump(merge, &[tag, len]);
+                self.b.ins().jump(merge, &block_args([tag, len]));
             }
             ListMethod::Push => {
                 let value = self.operand(ip, 0);
@@ -3576,19 +3700,21 @@ impl<'a> Gen<'a> {
                 );
                 self.check_writable(items, layout.sequence_entry, generic);
                 let values = layout.values;
-                let len = self.b.ins().load(I64, HEAP, items, values.len);
-                let capacity = self.b.ins().load(I64, HEAP, items, values.cap);
+                let len = self.b.ins().load(I64, heap_memory(), items, values.len);
+                let capacity = self.b.ins().load(I64, heap_memory(), items, values.cap);
                 let room = self.b.ins().icmp(IntCC::UnsignedLessThan, len, capacity);
                 self.continue_if(room, generic);
-                let data = self.b.ins().load(I64, HEAP, items, values.ptr);
-                let offset = self.b.ins().imul_imm(len, i64::from(VALUE_SIZE));
+                let data = self.b.ins().load(I64, heap_memory(), items, values.ptr);
+                let offset = self.b.ins().imul_imm_s(len, i64::from(VALUE_SIZE));
                 let slot = self.b.ins().iadd(data, offset);
                 self.store_value_at(slot, value);
-                let new_len = self.b.ins().iadd_imm(len, 1);
-                self.b.ins().store(HEAP, new_len, items, values.len);
+                let new_len = self.b.ins().iadd_imm_s(len, 1);
+                self.b
+                    .ins()
+                    .store(heap_memory(), new_len, items, values.len);
                 let tag = self.b.ins().iconst(I64, Value::TAG_VOID as i64);
                 let payload = self.b.ins().iconst(I64, 0);
-                self.b.ins().jump(merge, &[tag, payload]);
+                self.b.ins().jump(merge, &block_args([tag, payload]));
             }
             ListMethod::Pop => {
                 self.continue_if(is_list, generic);
@@ -3601,18 +3727,20 @@ impl<'a> Gen<'a> {
                 );
                 self.check_writable(items, layout.sequence_entry, generic);
                 let values = layout.values;
-                let len = self.b.ins().load(I64, HEAP, items, values.len);
+                let len = self.b.ins().load(I64, heap_memory(), items, values.len);
                 // Popping an empty list is an error the runtime reports.
-                let nonempty = self.b.ins().icmp_imm(IntCC::NotEqual, len, 0);
+                let nonempty = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
                 self.continue_if(nonempty, generic);
-                let new_len = self.b.ins().iadd_imm(len, -1);
-                let data = self.b.ins().load(I64, HEAP, items, values.ptr);
-                let offset = self.b.ins().imul_imm(new_len, i64::from(VALUE_SIZE));
+                let new_len = self.b.ins().iadd_imm_s(len, -1);
+                let data = self.b.ins().load(I64, heap_memory(), items, values.ptr);
+                let offset = self.b.ins().imul_imm_s(new_len, i64::from(VALUE_SIZE));
                 let slot = self.b.ins().iadd(data, offset);
-                let tag = self.b.ins().load(I64, HEAP, slot, 0);
-                let payload = self.b.ins().load(I64, HEAP, slot, 8);
-                self.b.ins().store(HEAP, new_len, items, values.len);
-                self.b.ins().jump(merge, &[tag, payload]);
+                let tag = self.b.ins().load(I64, heap_memory(), slot, 0);
+                let payload = self.b.ins().load(I64, heap_memory(), slot, 8);
+                self.b
+                    .ins()
+                    .store(heap_memory(), new_len, items, values.len);
+                self.b.ins().jump(merge, &block_args([tag, payload]));
             }
             ListMethod::IsEmpty => {
                 self.continue_if(is_list, generic);
@@ -3623,11 +3751,14 @@ impl<'a> Gen<'a> {
                     receiver.payload,
                     generic,
                 );
-                let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
-                let empty = self.b.ins().icmp_imm(IntCC::Equal, len, 0);
+                let len = self
+                    .b
+                    .ins()
+                    .load(I64, heap_memory(), items, layout.values.len);
+                let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
                 let payload = self.b.ins().uextend(I64, empty);
                 let tag = self.b.ins().iconst(I64, Value::TAG_BOOL as i64);
-                self.b.ins().jump(merge, &[tag, payload]);
+                self.b.ins().jump(merge, &block_args([tag, payload]));
             }
         }
     }
@@ -3654,8 +3785,14 @@ impl<'a> Gen<'a> {
         let is_tuple = self.has_tag(sequence, Value::TAG_TUPLE);
         let is_sequence = self.b.ins().bor(is_list, is_tuple);
         self.continue_if(is_sequence, other);
-        let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
-        let tuples = self.b.ins().load(I64, TABLE, self.ctx, offset::TUPLES);
+        let lists = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::LISTS);
+        let tuples = self
+            .b
+            .ins()
+            .load(I64, table_memory(), self.ctx, offset::TUPLES);
         let arena = self.b.ins().select(is_list, lists, tuples);
         let items = self.arena_object(
             arena,
@@ -3664,25 +3801,31 @@ impl<'a> Gen<'a> {
             sequence.payload,
             other,
         );
-        let len = self.b.ins().load(I64, HEAP, items, layout.values.len);
+        let len = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), items, layout.values.len);
         // The index starts at 0 and only grows, so it is never negative.
         let in_bounds = self
             .b
             .ins()
             .icmp(IntCC::UnsignedLessThan, position.payload, len);
         self.continue_if(in_bounds, done);
-        let data = self.b.ins().load(I64, HEAP, items, layout.values.ptr);
+        let data = self
+            .b
+            .ins()
+            .load(I64, heap_memory(), items, layout.values.ptr);
         let offset = self
             .b
             .ins()
-            .imul_imm(position.payload, i64::from(VALUE_SIZE));
+            .imul_imm_s(position.payload, i64::from(VALUE_SIZE));
         let slot = self.b.ins().iadd(data, offset);
-        let tag = self.b.ins().load(I64, HEAP, slot, 0);
-        let payload = self.b.ins().load(I64, HEAP, slot, 8);
-        let advanced = self.b.ins().iadd_imm(position.payload, 1);
+        let tag = self.b.ins().load(I64, heap_memory(), slot, 0);
+        let payload = self.b.ins().load(I64, heap_memory(), slot, 8);
+        let advanced = self.b.ins().iadd_imm_s(position.payload, 1);
         let advanced = self.int(advanced);
         self.write_local(ip, index, advanced);
-        self.b.ins().jump(got, &[tag, payload]);
+        self.b.ins().jump(got, &block_args([tag, payload]));
     }
 
     /// After a call through the runtime: on success go to `merge` with the
@@ -3696,14 +3839,14 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(done);
         let tag = self.b.ins().load(I64, TRUSTED, out, 0);
         let payload = self.b.ins().load(I64, TRUSTED, out, 8);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
     }
 
     fn return_value(&mut self, value: V) {
         if let Some(inlined) = self.f.inlined {
             self.b
                 .ins()
-                .jump(inlined.returned, &[value.tag, value.payload]);
+                .jump(inlined.returned, &block_args([value.tag, value.payload]));
             return;
         }
         self.b
@@ -3744,20 +3887,23 @@ impl<'a> Gen<'a> {
         let in_bounds = self
             .b
             .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThan, len, i64::from(index));
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, len, i64::from(index));
         self.continue_if(in_bounds, slow);
         let globals = self.b.ins().load(I64, TRUSTED, self.ctx, offset::GLOBALS);
         let address = self
             .b
             .ins()
-            .iadd_imm(globals, i64::from(index) * i64::from(VALUE_SIZE));
-        self.b.ins().jump(found, &[address]);
+            .iadd_imm_s(globals, i64::from(index) * i64::from(VALUE_SIZE));
+        self.b.ins().jump(found, &block_args([address]));
 
         self.b.switch_to_block(module);
         match self.heap {
             Some(layout) => {
-                let key = self.b.ins().iadd_imm(self.globals, -1);
-                let lists = self.b.ins().load(I64, TABLE, self.ctx, offset::LISTS);
+                let key = self.b.ins().iadd_imm_s(self.globals, -1);
+                let lists = self
+                    .b
+                    .ins()
+                    .load(I64, table_memory(), self.ctx, offset::LISTS);
                 let items =
                     self.arena_object(lists, layout.sequences, layout.sequence_entry, key, slow);
                 if write {
@@ -3765,7 +3911,7 @@ impl<'a> Gen<'a> {
                 }
                 let index = self.b.ins().iconst(I64, i64::from(index));
                 let address = self.element(items, index, slow);
-                self.b.ins().jump(found, &[address]);
+                self.b.ins().jump(found, &block_args([address]));
             }
             None => {
                 self.b.ins().jump(slow, &[]);
@@ -3794,7 +3940,7 @@ impl<'a> Gen<'a> {
             return value;
         }
         let tag = ty.tag().expect("a guessed type has a tag");
-        let matches = self.b.ins().icmp_imm(IntCC::Equal, value.tag, tag as i64);
+        let matches = self.b.ins().icmp_imm_s(IntCC::Equal, value.tag, tag as i64);
         let wrong = self.b.create_block();
         let right = self.b.create_block();
         self.b.ins().brif(matches, right, &[], wrong, &[]);
@@ -3802,7 +3948,7 @@ impl<'a> Gen<'a> {
         self.b.switch_to_block(wrong);
         let counter = self.b.ins().iconst(I64, self.misspeculations);
         let count = self.b.ins().load(I32, TRUSTED, counter, 0);
-        let count = self.b.ins().iadd_imm(count, 1);
+        let count = self.b.ins().iadd_imm_s(count, 1);
         self.b.ins().store(TRUSTED, count, counter, 0);
         let exit = self.exit(ip);
         self.b.ins().jump(exit, &[]);
@@ -3820,11 +3966,13 @@ impl<'a> Gen<'a> {
         let address = self.global_address(index, false, slow);
         let tag = self.b.ins().load(I64, TRUSTED, address, 0);
         let payload = self.b.ins().load(I64, TRUSTED, address, 8);
-        self.b.ins().jump(merge, &[tag, payload]);
+        self.b.ins().jump(merge, &block_args([tag, payload]));
 
         self.b.switch_to_block(slow);
         let value = self.call_helper_out(Helper::LoadGlobal, ip, index, &[]);
-        self.b.ins().jump(merge, &[value.tag, value.payload]);
+        self.b
+            .ins()
+            .jump(merge, &block_args([value.tag, value.payload]));
 
         self.b.switch_to_block(merge);
         V {

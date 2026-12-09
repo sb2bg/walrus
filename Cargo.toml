@@ -61,14 +61,14 @@ url = "2.5"
 regex = "1"
 
 # Cranelift JIT compilation (the default `jit` feature)
-cranelift-codegen = { version = "0.112", optional = true }
-cranelift-frontend = { version = "0.112", optional = true }
-# `selinux-fix` maps code memory with mmap rather than taking it from the
-# global allocator, which must not hand out (or purge) executable pages.
-cranelift-jit = { version = "0.112", optional = true, features = ["selinux-fix"] }
-cranelift-module = { version = "0.112", optional = true }
-cranelift-native = { version = "0.112", optional = true }
-target-lexicon = { version = "0.12", optional = true }
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+# Code memory is mapped with mmap, never taken from the global allocator,
+# which must not hand out (or purge) executable pages.
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
+target-lexicon = { version = "0.13", optional = true }
 
 # Not built for WebAssembly (the playground): the allocator, the event loop
 # behind std/net and std/http, and the language server's runtime.

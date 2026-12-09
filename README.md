@@ -82,7 +82,7 @@ before writing it.
 `walrus build main.walrus` writes an executable that runs the program on
 machines without Walrus. It holds a copy of the runtime and the source of
 every file the program imports (the standard library is built in), so it is
-about the size of `walrus` itself: around 9 MB. Every argument goes to the
+about the size of `walrus` itself: around 12 MB. Every argument goes to the
 program, and `sys.args()[0]` is the executable. The executable is named after
 the program (after its directory, for a `main.walrus`), and `-o` names it.
 

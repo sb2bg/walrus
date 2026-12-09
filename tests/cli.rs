@@ -107,11 +107,20 @@ fn a_built_program_names_its_files_in_errors() {
             .unwrap()
     };
 
-    // Named after the directory of its main.walrus, which is in the way.
+    // Named after the directory of its main.walrus, which is in the way
+    // (except on Windows, where the program is src.exe).
     let output = build();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("which is a directory"), "{stderr}");
+    if cfg!(windows) {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("which is a directory"), "{stderr}");
+    }
 
     // From where there is no `src` in the way.
     let output = Command::new(env!("CARGO_BIN_EXE_walrus"))
